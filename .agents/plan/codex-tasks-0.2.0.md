@@ -171,9 +171,11 @@
       从 9.8 到 65.8 毫秒（随块大小变）降到约 0.85 毫秒；heavy 8 并发每请求实例 CPU，forward 117 → 36 毫秒、retry 128 → 59
       毫秒（Windows，不能与服务器的数直接比）。附带修了一处：一次喂入超过 512 KiB 时开头的完整行不再被丢掉不判。
       服务器上的复测等 p02 做完再派；forward 剩下的约 36 毫秒里还有多少是 beta.1 新加的，要看复测与 S8 的剖析。
-    - t29（2026-11-29 派出，任务书 `.agents/codex.local/t29-tcp-nodelay.md`）：实例接受的连接设 `TCP_NODELAY`。起因是 p02 里
-      convert 的小请求每个都在响应头之后晚约 40 毫秒才到体（Linux 延迟确认的下限）。做完之后用发版演练出一个 Linux 构建，
-      在服务器上只复测 t28 与 t29 对应的几点。
+    - t29：实例接受的连接设 `TCP_NODELAY`（axum 的 `ListenerExt::tap_io`，设不上照常服务）。起因是 p02 里 convert 的小请求
+      每个都在响应头之后晚约 40 毫秒才到体（Linux 延迟确认的下限）。2026-11-29 做完并合入；本机 Windows 的回环上本来就看不到
+      这个停顿，改前改后一样。出站的 reqwest 默认就开着 `TCP_NODELAY`，没有地方关掉它。
+    - p03（任务书 `.agents/codex.local/p03-perf-candidate.md`）：在服务器上拿 master 的构建（发版演练 46182165429 的产物，
+      版本号填 `0.2.0-beta.1.perf.1`，不发布）与 beta.1 交替测 t28、t29 对应的点，外加几处防退化的点。
 15. **t13：W6 修复**。restart 的偶发失败（先让失败的断言打印 stdout 与 stderr，再查）、`install --from` 的降级检查、
     0.1.x 的 settings.json 迁移、0.1.0 skill 支线的防护（skills 资产换名、npm 包内路径换、crate 不带 `.claude/skills/`），
     以及 TODO 里「已知缺口」的各条。

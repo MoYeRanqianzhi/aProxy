@@ -392,7 +392,7 @@ fn crate_verifier_checks_translated_contents_and_original_marker() {
             header.set_size(b.len() as u64);
             header.set_mode(0o644);
             header.set_cksum();
-            tar.append_data(&mut header, format!("aproxy-1.0.0/.claude/skills/{k}"), b)
+            tar.append_data(&mut header, format!("aproxy-1.0.0/.agents/skills/{k}"), b)
                 .unwrap();
         }
         tar.into_inner().unwrap().finish().unwrap();

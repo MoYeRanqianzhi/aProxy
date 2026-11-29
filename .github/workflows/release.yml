@@ -515,7 +515,7 @@ jobs:
           path: artifacts
       # 保留 crate 的文档路径，只多带原包的清单；工作副本的 LF 由 .gitattributes 保证。
       - name: Include the verified skills manifest in the crate
-        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .claude/skills/manifest.json
+        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .agents/skills/manifest.json
       - name: Install WebKitGTK
         run: |
           sudo apt-get update
@@ -588,7 +588,7 @@ jobs:
           path: artifacts
       # 保留 crate 的文档路径，只多带原包的清单；工作副本的 LF 由 .gitattributes 保证。
       - name: Include the verified skills manifest in the crate
-        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .claude/skills/manifest.json
+        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .agents/skills/manifest.json
       - name: Install WebKitGTK
         run: |
           sudo apt-get update

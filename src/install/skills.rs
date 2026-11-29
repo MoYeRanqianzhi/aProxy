@@ -231,35 +231,56 @@ mod tests {
         assert!(super::skill_lock(h.path()).is_err());
     }
 
-    /// 随发布出去的每个 skill（仓库的 `.claude/skills/*/SKILL.md`），description 都不超过
+    /// 随发布出去的每个 skill（仓库的 `.agents/skills/*/SKILL.md`），description 都不超过
     /// 1024 个字符：这是 Agent Skills 规范与 skill-creator 校验的上限，按上限校验的客户端
     /// 会拒收或截断，整份 skill 可能加载失败。description 只写成单行（`description: …`）。
     #[test]
     fn shipped_skill_descriptions_fit_the_1024_character_limit() {
-        let skills = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".claude")
-            .join("skills");
-        let mut checked = 0;
-        for dir in std::fs::read_dir(&skills).unwrap().flatten() {
+        #[derive(serde::Deserialize)]
+        struct Header {
+            name: String,
+            description: String,
+        }
+
+        let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join(".agents/skills");
+        let mut checked = Vec::new();
+        for dir in fs::read_dir(skills).unwrap() {
+            let dir = dir.unwrap();
             if !dir.file_type().unwrap().is_dir() {
                 continue;
             }
             let doc_path = dir.path().join("SKILL.md");
             let doc = std::fs::read_to_string(&doc_path).unwrap();
-            let description = doc
+            let (front, _) = doc
+                .strip_prefix("---\n")
+                .and_then(|doc| doc.split_once("\n---\n"))
+                .unwrap_or_else(|| panic!("{} 没有 front matter", doc_path.display()));
+            let header: Header = serde_yaml::from_str(front)
+                .unwrap_or_else(|e| panic!("{} 的 front matter 无效：{e}", doc_path.display()));
+            assert_eq!(std::ffi::OsStr::new(&header.name), dir.file_name());
+            assert!(
+                !header.description.trim().is_empty(),
+                "{}",
+                doc_path.display()
+            );
+            let description = front
                 .lines()
                 .find_map(|line| line.strip_prefix("description:"))
                 .unwrap_or_else(|| panic!("{} 没有单行的 description", doc_path.display()))
                 .trim();
-            let chars = description.chars().count();
-            assert!(
-                chars <= 1024,
-                "{} 的 description 有 {chars} 个字符，超过 1024",
-                doc_path.display()
-            );
-            checked += 1;
+            for text in [description, &header.description] {
+                let chars = text.chars().count();
+                assert!(
+                    chars <= 1024,
+                    "{} 的 description 有 {chars} 个字符，超过 1024",
+                    doc_path.display()
+                );
+            }
+            checked.push(header.name);
         }
-        assert!(checked >= 2, "应至少检查 aproxy-cli 与 aproxy-format");
+        for name in ["aproxy", "aproxy-cli", "aproxy-format"] {
+            assert!(checked.iter().any(|s| s == name), "{name}");
+        }
     }
 }
 

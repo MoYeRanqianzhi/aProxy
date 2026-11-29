@@ -34,6 +34,7 @@ fn package(h: &TestHome, exe: &str, dir: &str) -> PathBuf {
     let out = h.path().join(dir);
     let cmd = h
         .cmd_with(exe)
+        .arg("-I")
         .arg(".github/scripts/package-skills.py")
         .arg(env!("CARGO_PKG_VERSION"))
         .arg(&out)
@@ -101,7 +102,7 @@ async fn packaged_index_installs_through_the_download_chain() {
     let report: serde_json::Value = serde_json::from_slice(&installed.stdout).unwrap();
     let result = h
         .cmd_with("git")
-        .args(["ls-files", "--stage", "-z", "--", ".claude/skills/"])
+        .args(["ls-files", "--stage", "-z", "--", ".agents/skills/"])
         .output()
         .report_exit()
         .unwrap();
@@ -118,7 +119,7 @@ async fn packaged_index_installs_through_the_download_chain() {
             .report_exit()
             .unwrap();
         assert!(raw.status.success());
-        let rel = Path::new(path).strip_prefix(".claude/skills").unwrap();
+        let rel = Path::new(path).strip_prefix(".agents/skills").unwrap();
         assert_eq!(fs::read(root.join(rel)).unwrap(), raw.stdout, "{path}");
         count += 1;
     }
@@ -178,7 +179,7 @@ fn fixture_checks_git_objects_attributes_and_zip_metadata() {
     let h = TestHome::new();
     let Some(py) = python(&h) else { return };
     let root = h.path().join("repo");
-    let dir = root.join(".claude/skills/s");
+    let dir = root.join(".agents/skills/s");
     fs::create_dir_all(&dir).unwrap();
     let script = root.join(".github/scripts/package-skills.py");
     fs::create_dir_all(script.parent().unwrap()).unwrap();
@@ -197,19 +198,19 @@ fn fixture_checks_git_objects_attributes_and_zip_metadata() {
     };
     git(&["init", "-q"]);
     fs::write(dir.join("z"), b"LF\r\n").unwrap();
-    git(&["add", "--", ".gitattributes", ".claude/skills/s/z"]);
+    git(&["add", "--", ".gitattributes", ".agents/skills/s/z"]);
     assert!(
-        git(&["check-attr", "eol", "--", ".claude/skills/s/z"])
+        git(&["check-attr", "eol", "--", ".agents/skills/s/z"])
             .trim_end()
             .ends_with("eol: lf")
     );
     // 故意绕开 clean 过滤器构造 CRLF blob，保证打包器读对象而非磁盘上的文件。
-    let oid = git(&["hash-object", "-w", "--no-filters", ".claude/skills/s/z"]);
+    let oid = git(&["hash-object", "-w", "--no-filters", ".agents/skills/s/z"]);
     git(&[
         "update-index",
         "--add",
         "--cacheinfo",
-        &format!("100755,{},.claude/skills/s/a", oid.trim()),
+        &format!("100755,{},.agents/skills/s/a", oid.trim()),
     ]);
     fs::write(dir.join("a"), b"changed").unwrap();
     fs::write(dir.join("z"), b"changed").unwrap();
@@ -265,7 +266,7 @@ fn fixture_checks_git_objects_attributes_and_zip_metadata() {
         "update-index",
         "--add",
         "--cacheinfo",
-        &format!("120000,{},.claude/skills/s/link", oid.trim()),
+        &format!("120000,{},.agents/skills/s/link", oid.trim()),
     ]);
     let result = run();
     assert!(!result.status.success());

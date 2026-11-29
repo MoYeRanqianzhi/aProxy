@@ -139,8 +139,8 @@ pub async fn fetch_build(
     match artifact {
         Artifact::Binary => {}
         Artifact::Skills => {
-            // skill 随 crate 分发：从 .crate 提取 .claude/skills/（include 白名单
-            // 打包进 .crate），只转换容器，再与其他来源一样按清单解包。
+            // skill 随 crate 分发：从 include 白名单中的 .agents/skills/ 提取，
+            // 只转换容器，再与其他来源一样按清单解包。
             return fetch_build_skills(ctx, dest).await;
         }
     }
@@ -219,7 +219,7 @@ async fn fetch_build_skills(ctx: &DownloadCtx, dest: &Path) -> Result<Fetched, I
 
 /// 发布前检查和在线安装使用完全相同的容器转换和解压预算。
 pub(crate) fn translate_skills(
-    input: impl std::io::Read,
+    input: impl std::io::Read + std::io::Seek,
     out: impl std::io::Write + std::io::Seek,
     version: &str,
 ) -> std::io::Result<()> {
@@ -228,17 +228,33 @@ pub(crate) fn translate_skills(
 
 /// 只转换容器，不改清单和文档的字节。从 tar 取原始路径名，不用本机的路径分隔符重拼。
 fn crate_skills_zip(
-    input: impl std::io::Read,
+    mut input: impl std::io::Read + std::io::Seek,
     out: impl std::io::Write + std::io::Seek,
     version: &str,
     tar_limit: u64,
 ) -> std::io::Result<()> {
     use crate::install::skills::manifest::{MAX_FILE, MAX_FILES, MAX_MANIFEST, MAX_TOTAL};
     use std::io::Read;
+    let current = format!("aproxy-{version}/.agents/skills/");
+    let marker = format!("{current}manifest.json");
+    // 按清单选择一棵文档树，不能混入另一棵树的内容。已经发布的旧 crate 仍用 .claude/skills/。
+    let mut prefix = format!("aproxy-{version}/.claude/skills/");
+    {
+        let mut tar = tar::Archive::new(super::TarBudget(
+            flate2::read::GzDecoder::new(&mut input).take(tar_limit),
+        ));
+        for entry in tar.entries()? {
+            let entry = entry?;
+            if entry.header().entry_type().is_file() && entry.path_bytes() == marker.as_bytes() {
+                prefix = current;
+                break;
+            }
+        }
+    }
+    input.rewind()?;
     let mut tar = tar::Archive::new(super::TarBudget(
         flate2::read::GzDecoder::new(input).take(tar_limit),
     ));
-    let prefix = format!("aproxy-{version}/.claude/skills/");
     let mut zip = zip::ZipWriter::new(out);
     let mut total = 0;
     let mut count = 0;
@@ -297,52 +313,61 @@ mod tests {
     #[test]
     fn crate_channel_preserves_the_shipped_manifest_and_bytes() {
         use std::io::{Cursor, Read};
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        for (name, body) in [
-            (".claude/skills/manifest.json", &b"original manifest"[..]),
-            (".claude/skills/s/SKILL.md", &b"text\r\n"[..]),
-            (".claude/skills-old/s/SKILL.md", b"skip"),
-            ("src/lib.rs", b"skip"),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(0o644);
-            h.set_size(body.len() as u64);
-            h.set_cksum();
-            tar.append_data(&mut h, format!("aproxy-1.0.0/{name}"), body)
-                .unwrap();
-        }
-        let data = tar.into_inner().unwrap().finish().unwrap();
-        let mut zip = Cursor::new(Vec::new());
-        // 正文都很小，限额只在读到后面的无关源码与 tar 填充时触发。
-        let err = crate_skills_zip(data.as_slice(), Cursor::new(Vec::new()), "1.0.0", 3 * 1024)
+        for (prefix, other) in [(".agents", ".claude"), (".claude", ".agents")] {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let mut files: Vec<(String, &[u8])> = vec![
+                (format!("{other}/skills/extra/SKILL.md"), b"skip"),
+                (
+                    format!("{prefix}/skills/manifest.json"),
+                    b"original manifest",
+                ),
+                (format!("{prefix}/skills/s/SKILL.md"), b"text\r\n"),
+                (format!("{prefix}/skills-old/s/SKILL.md"), b"skip"),
+                ("src/lib.rs".into(), b"skip"),
+            ];
+            if prefix == ".agents" {
+                files.insert(0, (".claude/skills/manifest.json".into(), b"skip"));
+            }
+            for (name, body) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_mode(0o644);
+                h.set_size(body.len() as u64);
+                h.set_cksum();
+                tar.append_data(&mut h, format!("aproxy-1.0.0/{name}"), body)
+                    .unwrap();
+            }
+            let data = tar.into_inner().unwrap().finish().unwrap();
+            let mut zip = Cursor::new(Vec::new());
+            // 即使已读到清单，无关源码和 tar 填充也受整包限额约束。
+            let err = crate_skills_zip(
+                Cursor::new(&data),
+                Cursor::new(Vec::new()),
+                "1.0.0",
+                3 * 1024,
+            )
             .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("uncompressed documentation tar exceeds the size limit")
-        );
-        crate_skills_zip(
-            data.as_slice(),
-            &mut zip,
-            "1.0.0",
-            super::super::MAX_SKILL_TAR,
-        )
-        .unwrap();
-        let mut archive = zip::ZipArchive::new(zip).unwrap();
-        assert_eq!(archive.len(), 2);
-        for (key, want) in [
-            ("manifest.json", "original manifest"),
-            ("s/SKILL.md", "text\r\n"),
-        ] {
-            let mut s = String::new();
-            archive
-                .by_name(key)
-                .unwrap()
-                .read_to_string(&mut s)
-                .unwrap();
-            assert_eq!(s, want);
+            assert!(
+                err.to_string()
+                    .contains("uncompressed documentation tar exceeds the size limit")
+            );
+            translate_skills(Cursor::new(&data), &mut zip, "1.0.0").unwrap();
+            let mut archive = zip::ZipArchive::new(zip).unwrap();
+            assert_eq!(archive.len(), 2);
+            for (key, want) in [
+                ("manifest.json", "original manifest"),
+                ("s/SKILL.md", "text\r\n"),
+            ] {
+                let mut s = String::new();
+                archive
+                    .by_name(key)
+                    .unwrap()
+                    .read_to_string(&mut s)
+                    .unwrap();
+                assert_eq!(s, want);
+            }
         }
     }
 

@@ -9,16 +9,16 @@
 The catalogs are the code blocks without a language tag in
 aproxy-audit-*/references/signals.md; lines starting with "#" inside them are comments. By default
 the script reads the catalogs that sit next to its own skill: in an aProxy checkout that is
-.claude/skills/, where a contributor's changes are. --skills DIR points somewhere else.
+.agents/skills/, where a contributor's changes are. --skills DIR points somewhere else.
 
 The patterns are written for ripgrep. Python's re reads them the same way except for "\\x{HHHH}"
 escapes, which are translated here; lookaround, which plain ripgrep rejects, is accepted by both
 re and `rg -P`. Files are read as data, at most 8 MiB each, and never executed. Run the script with
 python -I from outside any directory you are checking, so nothing in it can be imported.
 
-  python -I .claude/skills/aproxy-contribute-security/scripts/signal_patterns.py check
-  python -I .claude/skills/aproxy-contribute-security/scripts/signal_patterns.py match /tmp/excerpt.js
-  python -I .claude/skills/aproxy-contribute-security/scripts/signal_patterns.py try '\\bfetch\\s*\\(' aproxy-desktop/ui/src
+  python -I .agents/skills/aproxy-contribute-security/scripts/signal_patterns.py check
+  python -I .agents/skills/aproxy-contribute-security/scripts/signal_patterns.py match /tmp/excerpt.js
+  python -I .agents/skills/aproxy-contribute-security/scripts/signal_patterns.py try '\\bfetch\\s*\\(' aproxy-desktop/ui/src
 """
 import argparse
 import glob

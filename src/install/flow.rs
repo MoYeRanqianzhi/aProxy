@@ -1086,9 +1086,20 @@ async fn run_forward_from_staged(
         .cloned()
         .collect();
     if !fresh.is_empty() {
+        if let Err(e) = check_restartable(home)
+            .await
+            .and_then(|_| precheck_snapshot(run_dir, &fresh))
+        {
+            state.halted = true;
+            return Err(e);
+        }
         super::broadcast::broadcast_prepare_swap(home, run_dir, &fresh, state)
             .await
             .map_err(|e| e.context(|e| FlowIssue::Fresh { e: Box::new(e) }))?;
+        // ACK 会让实例进入更换阶段；同一份快照须持久化给滚动、终验和可能的续作。
+        state.instance_snapshot.extend(fresh);
+        state.instance_snapshot.sort_unstable();
+        state.instance_snapshot.dedup();
     }
     super::state::advance_in(home, state, InstallPhase::Swapping)?;
     // 改 bin/ 期间持有安装锁（永久兼容契约 C4）：强制安装先结束全部安装者再拿这把锁，

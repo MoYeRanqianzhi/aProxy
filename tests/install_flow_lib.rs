@@ -704,6 +704,58 @@ fn start_instance(
     (port, cfg, child)
 }
 
+/// 广播期间新启动的实例也要滚动，不能停在 swap 阶段。
+#[tokio::test(flavor = "current_thread")]
+async fn install_restarts_instances_discovered_during_broadcast() {
+    use aproxy::install::state::{self, OBSERVER, Observer};
+    use std::{cell::RefCell, rc::Rc};
+    thread_local! {
+        static HOME: RefCell<Option<Rc<TestHome>>> = const { RefCell::new(None) };
+        static LATE: RefCell<Option<(u16, u32)>> = const { RefCell::new(None) };
+    }
+    let _serial = LIVE_TEST_LOCK.lock().await;
+    let h = Rc::new(live_home());
+    let home = h.path();
+    let run_dir = home.join("run");
+    let bin = aproxy::install::swap::bin_path_in(home);
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::copy(common::APROXY, &bin).unwrap();
+    make_exec(&bin);
+    let (_first, _, _child) = start_instance(&h, &bin, "first");
+    let staged =
+        aproxy::install::staging::stage_from_in(home, &bin, env!("CARGO_PKG_VERSION")).unwrap();
+    let mut install = crash_state(InstallPhase::Downloaded, &bin, Some(&staged.path));
+    install.target_version = env!("CARGO_PKG_VERSION").into();
+    let install = state::create_new_in(home, install).unwrap();
+    HOME.replace(Some(h.clone()));
+    let result = OBSERVER
+        .scope(
+            Observer {
+                id: (std::process::id(), aproxy::watchdog::now_millis()),
+                state: |state| {
+                    if state.phase == InstallPhase::Broadcasting
+                        && let Some(h) = HOME.take()
+                    {
+                        let bin = aproxy::install::swap::bin_path_in(h.path());
+                        let (port, _, child) = start_instance(&h, &bin, "late");
+                        LATE.replace(Some((port, child.id())));
+                    }
+                },
+                progress: |_, _| {},
+            },
+            aproxy::install::flow::continue_install(home, &run_dir, Some(install.installer_pid)),
+        )
+        .await;
+    HOME.take();
+    result.unwrap();
+    let (port, original_pid) = LATE.take().unwrap();
+    let info = aproxy::daemon::ipc_ping_in(&run_dir, &port.to_string())
+        .await
+        .unwrap();
+    assert_eq!(info.state, aproxy::daemon::InstanceState::Serving);
+    assert_ne!(info.instance.pid, original_pid);
+}
+
 /// 模拟 swap 之后的现场：运行中的规范 bin 改名为一个唯一的旧二进制名（Windows
 /// 允许 rename 运行中镜像；unix 同理），bin 换成 `new_bin` 的内容。返回旧路径。
 fn simulate_swap(home: &Path, new_bin: impl FnOnce(&Path)) -> std::path::PathBuf {

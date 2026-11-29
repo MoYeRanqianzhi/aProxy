@@ -590,6 +590,62 @@ async fn expired_check_does_not_install_or_verify_and_releases_its_stage() {
         0
     );
 }
+/// 仓库事实对应安装时的包，不对应同一个目录名下后来换进去的文件。
+#[tokio::test]
+async fn package_provenance_requires_the_installed_tree() {
+    let h = TestHome::new();
+    let host = host(&h);
+    let checked = host
+        .package_check_file("local.zip".into(), archive(&members("extension"), ""))
+        .await
+        .unwrap();
+    host.package_install(checked.token, true).await.unwrap();
+    let desktop = h.path().join("desktop");
+    let ledger = desktop.join("packages.json");
+    let mut records: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    // 把已核对的来源作为账本夹具，不联网。
+    let record = &mut records["packages"]["sample.one"];
+    record["github"] = json!({
+        "state": "checked",
+        "repo": {
+            "fullName": "ab-c/repo", "url": "https://github.com/ab-c/repo", "stars": 12,
+            "forks": 0, "createdAt": 0, "pushedAt": 0, "archived": false,
+            "isFork": false, "license": null, "renamed": false
+        },
+        "release": {"state": "match", "tag": "v1.2.0", "asset": "local.zip", "url": "https://github.com/ab-c/repo/releases/download/v1.2.0/local.zip"}
+    });
+    fs::write(&ledger, serde_json::to_vec(&records).unwrap()).unwrap();
+    let entry = host.package_list().await.unwrap().remove(0);
+    assert!(entry.source.is_some());
+    assert!(matches!(
+        entry.github,
+        Some(GithubFacts::Checked {
+            release: ReleaseFacts::Match { .. },
+            ..
+        })
+    ));
+
+    let dir = desktop.join("extensions/sample.one");
+    let asset = dir.join("assets/a.PNG");
+    // 改动插件的资产，不动清单、入口文件或资产长度。
+    fs::write(&asset, [1, 0]).unwrap();
+    let entry = host.package_list().await.unwrap().remove(0);
+    assert!(entry.enabled && entry.issue.is_none());
+    assert!(entry.source.is_none() && entry.github.is_none() && entry.installed_at.is_none());
+
+    fs::write(&asset, [0, 1]).unwrap();
+    assert!(host.package_list().await.unwrap()[0].source.is_some());
+    fs::create_dir(dir.join("assets/extra")).unwrap();
+    assert!(host.package_list().await.unwrap()[0].source.is_none());
+    fs::remove_dir(dir.join("assets/extra")).unwrap();
+    let mut updated = manifest("extension");
+    updated["version"] = json!("1.2.1");
+    fs::write(dir.join("manifest.json"), updated.to_string()).unwrap();
+    let entry = host.package_list().await.unwrap().remove(0);
+    assert_eq!(entry.manifest.unwrap().version, "1.2.1");
+    assert!(entry.source.is_none() && entry.github.is_none());
+}
+
 #[tokio::test]
 async fn lifecycle_preserves_data_order_and_provenance_but_not_removed_code() {
     let h = TestHome::new();

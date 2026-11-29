@@ -181,6 +181,10 @@
     以及 TODO 里「已知缺口」的各条。
 16. **v 系列：发布前的全量审查**。按维度分给几个审查会话（安全、并发、契约、升级路径、Windows 与 Linux 的平台差异），
     结论由主代理裁定。
+    2026-11-29 派出四个会话，审 `df95c5c5`（只读的工作树 `.worktrees/review-rc1`）：v30 安全、v31 并发与生命周期、v32 升级与兼容
+    （含 C1–C8 契约）、v33 平台差异。共用规则在 `.agents/codex.local/v30-rc1-common.md`，各自的检查清单在 `v30-security.md`、
+    `v31-concurrency.md`、`v32-upgrade.md`、`v33-platform.md`，报告写进同名的 `.report.md`。已定的事（契约冻结项、扩展不设沙箱、
+    过载与历史预算另定、文案归主代理）写在共用规则里，不当成发现。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

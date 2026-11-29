@@ -185,6 +185,12 @@
     （含 C1–C8 契约）、v33 平台差异。共用规则在 `.agents/codex.local/v30-rc1-common.md`，各自的检查清单在 `v30-security.md`、
     `v31-concurrency.md`、`v32-upgrade.md`、`v33-platform.md`，报告写进同名的 `.report.md`。已定的事（契约冻结项、扩展不设沙箱、
     过载与历史预算另定、文案归主代理）写在共用规则里，不当成发现。
+    - v30 安全：Codex 的会话被服务端的内容过滤拦下（把威胁模型当成了风险内容），改由 Claude 子代理按同一份任务书审完。
+      没有 P1，1 条 P2、7 条 P3，逐条对照代码核实，全部采纳：Windows 上 `config set` 改写家目录外的配置时文件的 ACL 换成所在
+      目录的（P2，改写时沿用原文件的安全描述符）；没有 `Origin` 的浏览器 GET 能带着用户的 key 发到上游（按 `Sec-Fetch-Site`
+      拒掉跨站的无 Origin 请求；对外监听时警告里要讲 `allowed_hosts` 防 DNS 重绑定，文案归主代理）；上游错误体的日志预览没有
+      替换已知密钥；安装出错时回显带凭据的源地址；npm 缺 integrity 时不校验、binstall 不校验（文档说都校验）；SECURITY.md 说扩展
+      能改 format 的 `command`，实际不能（文案归主代理）；已装的包文件被换之后仍显示已核验；ZIP 里的目录条目不计入条目上限。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

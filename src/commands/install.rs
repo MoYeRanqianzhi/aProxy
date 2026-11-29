@@ -1076,14 +1076,17 @@ mod tests {
     #[tokio::test]
     async fn terminal_publish_between_state_and_exit_probe_wins() {
         use aproxy::install::state::{self, InstallPhase, InstallSource, InstallState};
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
         for success in [false, true] {
+            // 失败分支保留现场给等待者；成功分支不接管这份现场。
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
             let mut st = InstallState::new_marking("x", InstallSource::From);
             st.phase = InstallPhase::Verifying;
-            st.installer_pid = 1;
+            let other_pid = std::process::id().wrapping_add(1);
+            st.installer_pid = other_pid;
             let mut st = state::create_new_in(home, st).unwrap();
-            let result = wait_for_outcome(home, |_| {
+            let result = wait_for_outcome(home, |pid| {
+                assert_eq!(pid, other_pid);
                 if success {
                     state::remove_in(home, &st).unwrap();
                 } else {

@@ -145,7 +145,29 @@ pub(crate) fn rewrite_locked<E: From<EditError>>(
         if read_optional(&file).map_err(EditError::Io)? != before {
             continue;
         }
-        write_with_retry(&file, new.as_bytes(), private).map_err(EditError::Io)?;
+        let replace = if private {
+            crate::fsx::write_atomic_private
+        } else {
+            crate::fsx::write_atomic
+        };
+        // 用真实路径判断归属：配置路径可能含 `..` 或经过符号链接。
+        #[cfg(windows)]
+        if !private && before.is_some() {
+            let target = file.canonicalize().map_err(EditError::Io)?;
+            if !target.starts_with(home.canonicalize().map_err(EditError::Io)?) {
+                write_with_retry(
+                    &target,
+                    new.as_bytes(),
+                    crate::fsx::write_atomic_preserving_acl,
+                )
+                .map_err(EditError::Io)?;
+                return Ok(Applied {
+                    file,
+                    changed: true,
+                });
+            }
+        }
+        write_with_retry(&file, new.as_bytes(), replace).map_err(EditError::Io)?;
         return Ok(Applied {
             file,
             changed: true,
@@ -357,14 +379,11 @@ fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
 
 /// 原子写。Windows 上目标被别的进程短暂开着（编辑器、杀毒软件）时 rename 会被拒绝，
 /// 退避着重试几次。
-fn write_with_retry(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
-    let write = |path: &Path, bytes: &[u8]| {
-        if private {
-            crate::fsx::write_atomic_private(path, bytes)
-        } else {
-            crate::fsx::write_atomic(path, bytes)
-        }
-    };
+fn write_with_retry(
+    path: &Path,
+    bytes: &[u8],
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut delay = Duration::from_millis(20);
     for _ in 0..5 {
         match write(path, bytes) {

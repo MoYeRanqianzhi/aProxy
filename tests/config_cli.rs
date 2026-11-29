@@ -58,6 +58,41 @@ fn write_config(home: &TestHome, name: &str, extra: &str) -> PathBuf {
     path
 }
 
+/// home 外已有的配置可以比其所在目录更私密，写回时不能把它改回继承权限。
+#[cfg(windows)]
+#[test]
+fn changing_an_external_config_keeps_its_protected_dacl() {
+    let home = TestHome::new();
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("outside.toml");
+    std::fs::write(
+        &file,
+        format!("base_url = \"https://api.example.com\"\napi_key = \"{SECRET}\"\n"),
+    )
+    .unwrap();
+    let acl = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .env("APROXY_TEST_ACL_PATH", &file)
+        .arg(concat!(
+            "$ErrorActionPreference='Stop'; ",
+            "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ",
+            "$acl=[IO.File]::GetAccessControl($env:APROXY_TEST_ACL_PATH); ",
+            "$acl.SetSecurityDescriptorSddlForm(('D:P(A;;FA;;;{0})' -f $sid), ",
+            "[System.Security.AccessControl.AccessControlSections]::Access); ",
+            "[IO.File]::SetAccessControl($env:APROXY_TEST_ACL_PATH,$acl)"
+        ))
+        .output()
+        .unwrap();
+    assert!(acl.status.success(), "{}", text(&acl.stderr));
+    let expected = aproxy::fsx::dacl_sddl(&file).unwrap();
+    assert!(expected.starts_with("D:P"), "{expected}");
+    let out = config(&home, &file, &["set", "disk_cache", "false"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let changed = std::fs::read_to_string(&file).unwrap();
+    assert!(changed.contains("disk_cache = false") && changed.contains(SECRET));
+    assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
+}
+
 /// 值的写法：字符串类型的键收原文，以引号开头时按字面量解析；其余的键只收 TOML 值。
 #[test]
 fn text_keys_take_raw_text_and_other_keys_take_toml() {

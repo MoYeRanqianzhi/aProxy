@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// unix 上临时文件一创建就是 0600：这些记录可能含密钥（期望状态记录里有拉起规格，其中可能有
 /// `--api-key`），rename 之前也不能被别的用户读到。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_with(path, bytes, false)
+    write_atomic_with(path, bytes, false, |tmp, dest| std::fs::rename(tmp, dest))
 }
 
 /// 同 [`write_atomic`]，给含密钥的文件用：Windows 上临时文件创建时就带着只含当前用户、
@@ -36,10 +36,40 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// 带着它；文件默认继承所在目录的 ACL，配置放在别人读得到的目录里时，密钥就跟着可读。
 /// unix 上临时文件本来就是 0600，与 [`write_atomic`] 相同。
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_with(path, bytes, true)
+    write_atomic_with(path, bytes, true, |tmp, dest| std::fs::rename(tmp, dest))
 }
 
-fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+/// 原子改写已有的文件并保留目标的 DACL。临时文件在交换前也不继承目录许可，免得密钥提前可读。
+#[cfg(windows)]
+pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    write_atomic_with(path, bytes, true, |tmp, dest| {
+        let dest = wide(dest);
+        let tmp = wide(tmp);
+        // SAFETY: 两个路径都以 0 结尾；不留备份，不忽略 DACL 合并错误。
+        let replaced = unsafe {
+            ReplaceFileW(
+                dest.as_ptr(),
+                tmp.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if replaced == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -54,7 +84,7 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> std::io::Resul
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    replace(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }

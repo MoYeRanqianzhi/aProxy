@@ -642,7 +642,7 @@ async fn run_tail(
                     port,
                     outcome: "skipped".into(),
                 });
-                write_in(home, state).map_err(|e| FileIssue::WriteState { e: e.to_string() })?;
+                write_in(home, state)?;
             }
             continue;
         }
@@ -680,7 +680,7 @@ async fn run_tail(
             }
         }
         // 每实例重启后推进状态文件（进度可观察 + updated_at 保活）
-        write_in(home, state).map_err(|e| FileIssue::WriteState { e: e.to_string() })?;
+        write_in(home, state)?;
     }
 
     // ---- verifying：全实例版本==target 且已退出更换阶段。不满足（restarting
@@ -739,6 +739,7 @@ async fn run_tail(
     // 删 bin/ 里的文件也是改 bin/，持有安装锁（永久兼容契约 C4）。
     // 相位守卫：Cleaning 残留的续作重入不重复迁移
     let _lock = lock_install(home).await?;
+    super::state::ensure_owner(home, state)?;
     if state.phase < InstallPhase::Cleaning {
         super::state::advance_in(home, state, InstallPhase::Cleaning)?;
     }
@@ -757,19 +758,11 @@ async fn run_tail(
             swap::sweep_residue_in(home, old);
             super::state::advance_in(home, state, InstallPhase::Done)?;
             // 等待者见到 done 才退出。此后只重试本次的唯一旧名，不再碰状态或 staging。
-            if let Some(id) = state.report_to
-                && id.0 != std::process::id()
-                && crate::process::process_exited(id.0) != Some(true)
-            {
-                // 等待者还来不及读到结局时也能清场：原子移动同一份状态，由它读完再删。
-                std::fs::rename(
-                    super::state::state_path_in(home),
-                    super::state::outcome_path(home, id),
-                )
-                .map_err(|e| format!("install/state.json: {e}"))?;
-            } else {
-                super::state::remove_in(home);
-            }
+            let waiter = state.report_to.filter(|id| {
+                id.0 != std::process::id() && crate::process::process_exited(id.0) != Some(true)
+            });
+            // 等待者还来不及读到结局时也能清场：原子移动同一份状态，由它读完再删。
+            super::state::finish_in(home, state, waiter)?;
         }
         if old_gone && staging_gone {
             break;
@@ -875,7 +868,7 @@ pub async fn continue_install(
     };
     if state.phase.is_terminal() {
         // done/aborted 残留（正常结束但清文件前崩溃）→ 清文件即完成
-        super::state::remove_in(home);
+        super::state::remove_in(home, &state)?;
         return Ok(FlowExit::Completed);
     }
     // 实例级失败后中止的安装不自动重试：原因（多为新版本不接受现有配置）
@@ -889,7 +882,7 @@ pub async fn continue_install(
         // 一次注定被拒的续作，`install latest` 又报「已是最新」
         if fleet_already_on_target(home, run_dir, &state).await {
             tracing::info!(target = %state.target_version, "All instances in the failed installation are running the target version; cleaning up");
-            super::state::remove_in(home);
+            super::state::remove_in(home, &state)?;
             return Ok(FlowExit::Completed);
         }
         let mut error = InstallFailure::recorded(
@@ -916,20 +909,8 @@ pub async fn continue_install(
     // （installer_pid 相同）。CLI 入口与看护者拉起的续作不带这个参数，不会与
     // 指名的接手者抢同一个安装。
     let named = handover_from.is_some_and(|pid| pid == state.installer_pid);
-    if !named && !super::state::is_takeable(home, run_dir, &state, crate::watchdog::now_secs()) {
-        return Err(InstallFailure::because(
-            "install_in_progress",
-            FlowIssue::InProgress {
-                phase: state.phase,
-                pid: state.installer_pid,
-            }
-            .into(),
-        ));
-    }
+    super::state::take_over_in(home, run_dir, &mut state, named)?;
     tracing::info!(phase = ?state.phase, target = %state.target_version, named, "Resuming interrupted installation");
-    state.installer_pid = std::process::id();
-    state.installer_version = Some(env!("CARGO_PKG_VERSION").into());
-    write_in(home, &mut state).map_err(|e| FileIssue::WriteState { e: e.to_string() })?;
     let announcer = spawn_announcer(home, run_dir);
     // skill 支线：交到手里的安装，skill 归交出它的那个进程（它还活着、带着
     // 用户的 --no-skills/--download-proxy 在跑），这里不再跑一遍；接管死掉的
@@ -1068,7 +1049,7 @@ async fn run_forward_from_staged(
     // snapshot_with_pending）
     let (live, snapshot) = snapshot_with_pending(run_dir, state).await;
     state.instance_snapshot = snapshot.clone();
-    write_in(home, state).map_err(|e| FileIssue::WriteState { e: e.to_string() })?;
+    write_in(home, state)?;
 
     if let Err(e) = precheck_snapshot(run_dir, &snapshot) {
         state.halted = true;
@@ -1113,6 +1094,7 @@ async fn run_forward_from_staged(
     // 改 bin/ 期间持有安装锁（永久兼容契约 C4）：强制安装先结束全部安装者再拿这把锁，
     // 拿到之后才动 bin/，两边不会同时改。交换一完就放：之后的滚动重启只读 bin
     let lock = lock_install(home).await?;
+    super::state::ensure_owner(home, state)?;
     // 续作时上一次尝试可能已让旧二进制让位（Windows 上 bin 此刻缺失，unix 上 bin 可能已是
     // 新二进制），它的唯一名记在状态里，是回滚要用的旧二进制：清残留时保留它，swap_in 认出
     // 这是续作重入，不再让位——否则落位之后中断的那一次，新二进制会被当成旧的记下来
@@ -1121,7 +1103,7 @@ async fn run_forward_from_staged(
     swap::swap_for_install(home, staged_path, &target, keep.as_deref(), |old| {
         // 让位之前落盘：让位之后、写状态之前崩溃，续作就找不到回滚用的旧二进制
         state.old_path = Some(old.display().to_string());
-        write_in(home, state).map_err(|e| FileIssue::WriteState { e: e.to_string() }.into())
+        write_in(home, state).map_err(InstallFailure::into_cause)
     })
     .map_err(|e| e.context(|e| FileIssue::Swap { e: Box::new(e) }))?;
     drop(lock);

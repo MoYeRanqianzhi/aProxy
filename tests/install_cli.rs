@@ -72,7 +72,7 @@ fn downloaded(h: &TestHome) {
     st.staged_path = Some(staged.display().to_string());
     st.installer_pid = u32::MAX;
     st.installer_version = None;
-    state::write_in(h.path(), &mut st).unwrap();
+    state::create_new_in(h.path(), st).unwrap();
 }
 
 /// 活进程写合法台账，却没有可读的实例记录。守卫只终止自己创建的这个子进程。
@@ -409,7 +409,7 @@ fn status_does_not_resume_a_leftover_install() {
     let h = TestHome::new();
     let mut st = InstallState::new_marking("x", InstallSource::From);
     st.phase = InstallPhase::Aborted;
-    state::write_in(h.path(), &mut st).unwrap();
+    state::create_new_in(h.path(), st).unwrap();
     let path = state::state_path_in(h.path());
     let before = fs::read(&path).unwrap();
     run(&h, &["status"], 0);
@@ -428,7 +428,7 @@ async fn restore_does_not_spawn_a_continuation_for_a_halted_install() {
     st.halted = true;
     st.instance_snapshot.push(p.to_string());
     st.installer_pid = u32::MAX;
-    state::write_in(h.path(), &mut st).unwrap();
+    state::create_new_in(h.path(), st).unwrap();
     let path = state::state_path_in(h.path());
     let before = fs::read(&path).unwrap();
     run(&h, &["restore"], 0);

@@ -582,7 +582,7 @@ fn abort_rolls_back_cleanly_before_swap() {
     std::fs::write(&staged, b"staged-content").unwrap();
     state.phase = aproxy::install::state::InstallPhase::Downloaded;
     state.staged_path = Some(staged.display().to_string());
-    aproxy::install::state::write_in(&home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(&home, state).unwrap();
 
     let out = env
         .install_cmd(&["--abort"])
@@ -609,7 +609,7 @@ fn abort_rejected_after_swap_phase() {
         aproxy::install::state::InstallSource::From,
     );
     state.phase = aproxy::install::state::InstallPhase::Swapped;
-    aproxy::install::state::write_in(&home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(&home, state).unwrap();
 
     let out = env
         .install_cmd(&["--abort"])

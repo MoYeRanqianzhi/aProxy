@@ -952,26 +952,11 @@ async fn run_plan(
 
 /// --abort：显式回滚（仅 swapping 前可完全回滚，此后只进不退）。
 fn handle_abort(home: &std::path::Path) {
-    let Some(state) = aproxy::install::state::load_in(home) else {
-        println!("{}", text::no_installation(terminal_lang()));
-        return;
-    };
-    // swapping 及之后只进不退（运行实例可能已开始滚动）——拒绝并说明
-    if state.phase >= aproxy::install::state::InstallPhase::Swapping {
-        fail(InstallFailure::because(
-            "install_failed",
-            Cause::CannotAbort(state.phase),
-        ));
+    match aproxy::install::state::abort_in(home) {
+        Ok(true) => println!("{}", text::aborted(terminal_lang())),
+        Ok(false) => println!("{}", text::no_installation(terminal_lang())),
+        Err(e) => fail(e),
     }
-    // swapping 前：二进制未动，干净回滚 = 清现场（staging + 状态文件）
-    if let Some(staged) = &state.staged_path {
-        let _ = std::fs::remove_file(staged);
-    }
-    if let Some(v) = Some(state.target_version.clone()) {
-        let _ = std::fs::remove_dir_all(aproxy::install::staging::staging_dir_in(home, &v));
-    }
-    aproxy::install::state::remove_in(home);
-    println!("{}", text::aborted(terminal_lang()));
 }
 
 #[cfg(test)]
@@ -1011,10 +996,10 @@ mod tests {
             let mut st = InstallState::new_marking("x", InstallSource::From);
             st.phase = InstallPhase::Verifying;
             st.installer_pid = 1;
-            state::write_in(home, &mut st).unwrap();
+            let mut st = state::create_new_in(home, st).unwrap();
             let result = wait_for_outcome(home, |_| {
                 if success {
-                    state::remove_in(home);
+                    state::remove_in(home, &st).unwrap();
                 } else {
                     state::fail_in(
                         home,
@@ -1041,7 +1026,7 @@ mod tests {
         let home = dir.path();
         let mut st = InstallState::new_marking("x", InstallSource::From);
         st.phase = InstallPhase::Cleaning;
-        state::write_in(home, &mut st).unwrap();
+        let mut st = state::create_new_in(home, st).unwrap();
         let publish = async {
             tokio::task::yield_now().await;
             state::fail_in(

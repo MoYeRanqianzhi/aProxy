@@ -16,6 +16,47 @@ use std::time::{Duration, Instant};
 /// 所有 live 测试。
 static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// 同时看到残留现场的两个安装者至多有一个接管；旧副本也不能再覆盖归属。
+#[test]
+fn stale_install_state_has_exactly_one_successor() {
+    use aproxy::install::state::{self, InstallSource, InstallState};
+    let home = TestHome::new();
+    let path = home.path();
+    let mut old = InstallState::new_marking("0.2.0-beta.1", InstallSource::From);
+    old.installer_pid = 0;
+    let mut old = state::create_new_in(path, old).unwrap();
+    let start = std::sync::Barrier::new(3);
+    let (left, right) = std::thread::scope(|scope| {
+        let claim = |target| {
+            start.wait();
+            state::create_new_in(path, InstallState::new_marking(target, InstallSource::From))
+        };
+        let left = scope.spawn(move || claim("0.2.0-rc.1"));
+        let right = scope.spawn(move || claim("0.2.0-rc.2"));
+        start.wait();
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let actual = state::load_in(path).unwrap();
+    assert_ne!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
+    let claimed = match (left, right) {
+        (Ok(claimed), Err(other)) | (Err(other), Ok(claimed)) => {
+            assert_eq!(other.code, "install_in_progress");
+            claimed
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(actual, claimed);
+    assert_eq!(
+        state::write_in(path, &mut old).unwrap_err().code,
+        "install_in_progress"
+    );
+    assert_eq!(
+        state::remove_in(path, &old).unwrap_err().code,
+        "install_in_progress"
+    );
+    assert_eq!(state::load_in(path).unwrap(), claimed);
+}
+
 /// Windows 接力交棒：continue_install 返回 `HandedOver` 时状态文件**留给
 /// 接棒者**继续完成，命令返回 ≠ 完成——轮询等待其收敛（接棒者要做完整
 /// 交换 + 滚动重启，窗口给足 90s）。此前测试在交棒返回后立即断言状态
@@ -119,7 +160,7 @@ async fn continue_from_restarting_reclaims_instance() {
     state.installer_pid = u32::MAX - 7; // 不存在的 pid（原安装者已死）
     state.updated_at =
         aproxy::watchdog::now_secs().saturating_sub(aproxy::install::state::STALE_AFTER_SECS + 60);
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let t0 = Instant::now();
     let result = tokio::time::timeout(
@@ -263,7 +304,7 @@ async fn continue_from_swapping_with_live_instance_redoes_swap() {
     state.installer_pid = u32::MAX - 7;
     state.updated_at =
         aproxy::watchdog::now_secs().saturating_sub(aproxy::install::state::STALE_AFTER_SECS + 60);
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let result = tokio::time::timeout(
         Duration::from_secs(90),
@@ -354,7 +395,7 @@ async fn crash_during_downloading_redownloads() {
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::fs::write(&staged, b"truncated").unwrap();
     let state = crash_state(InstallPhase::Downloading, &from, Some(&staged));
-    aproxy::install::state::write_in(home, &mut state.clone()).unwrap();
+    aproxy::install::state::create_new_in(home, state.clone()).unwrap();
 
     aproxy::install::flow::continue_install(home, &run_dir, None)
         .await
@@ -402,7 +443,7 @@ async fn crash_during_swapping_recovers_from_staging() {
     }
     let mut state = crash_state(InstallPhase::Swapping, &from, Some(&staged));
     state.old_path = Some(old.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     aproxy::install::flow::continue_install(home, &run_dir, None)
         .await
@@ -438,7 +479,7 @@ async fn crash_after_swap_finishes_tail() {
     std::fs::write(&old, b"old-binary").unwrap();
     let mut state = crash_state(InstallPhase::Swapped, &from, None);
     state.old_path = Some(old.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     aproxy::install::flow::continue_install(home, &run_dir, None)
         .await
@@ -519,7 +560,7 @@ async fn crash_during_cleaning_resumes_without_backward_move() {
     std::fs::write(&old, b"old-binary-residual").unwrap();
     let mut state = crash_state(InstallPhase::Cleaning, &from, None);
     state.old_path = Some(old.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     aproxy::install::flow::continue_install(home, &run_dir, None)
         .await
@@ -537,7 +578,7 @@ async fn done_residue_is_cleared() {
     let run_dir = home.join("run");
     std::fs::create_dir_all(&run_dir).unwrap();
     let state = crash_state(InstallPhase::Done, &usable_from(home), None);
-    aproxy::install::state::write_in(home, &mut state.clone()).unwrap();
+    aproxy::install::state::create_new_in(home, state.clone()).unwrap();
     aproxy::install::flow::continue_install(home, &run_dir, None)
         .await
         .expect("done 残留应被清理");
@@ -565,7 +606,7 @@ async fn only_the_named_successor_takes_over_a_live_install() {
     state.phase = InstallPhase::Downloaded;
     state.from_path = Some(from.display().to_string());
     state.staged_path = Some(staged.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     for handover_from in [None, Some(u32::MAX - 3)] {
         let err = aproxy::install::flow::continue_install(home, &run_dir, handover_from)
@@ -702,7 +743,7 @@ fn swapped_state(home: &Path, port: u16, old: &Path, bin: &Path) {
     state.installer_pid = u32::MAX - 7;
     state.updated_at =
         aproxy::watchdog::now_secs().saturating_sub(aproxy::install::state::STALE_AFTER_SECS + 60);
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 }
 
 /// `port` 的期望状态记录里的拉起规格；没有记录时为 None
@@ -941,7 +982,7 @@ async fn halted_failure_is_cleaned_up_when_the_fleet_already_runs_the_target() {
     state.last_error = Some("核验时找不到实例".into());
     state.instance_snapshot = vec![port.to_string()];
     state.installer_pid = u32::MAX - 7;
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let exit = aproxy::install::flow::continue_install(home, &run_dir, None)
         .await
@@ -1084,7 +1125,7 @@ async fn continue_restores_instance_stopped_mid_restart() {
     make_exec(&staged);
     let mut state = crash_state(InstallPhase::Swapping, &bin, Some(&staged));
     state.instance_snapshot = vec![port.to_string()];
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let exit = tokio::time::timeout(
         Duration::from_secs(120),

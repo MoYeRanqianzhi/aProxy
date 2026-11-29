@@ -274,6 +274,8 @@ pub async fn restart_instance(
         .as_ref()
         .and_then(|i| crate::process::process_image_path(i.instance.pid));
 
+    super::state::ensure_owner(home, state)
+        .map_err(|e| RestartError::NotRestarted(Box::new(e.into_cause())))?;
     if live.is_some() {
         stop_and_wait(run_dir, port, Duration::from_secs(20))
             .await

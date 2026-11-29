@@ -152,13 +152,13 @@ fn control_evidence<S: serde::Serializer>(
 }
 message!(sources(asset:&str,errors:&str),en:"All download sources failed (asset {asset}):\n  {errors}",zh:"下载链条全失败（asset {asset}）:\n  {errors}");
 impl Cause {
-    /// 只保留可安全记录的文档下载参数；未知的嵌套类型回退到已打码的英文证据。
-    pub(crate) fn scrub_skill_urls(&mut self, clean: &impl Fn(&mut String)) {
+    /// 只保留可安全记录的下载参数；未知的嵌套类型回退到已打码的英文证据。
+    pub(crate) fn scrub_download_urls(&mut self, clean: &impl Fn(&mut String)) {
         match self {
             Self::Sources { asset, failures } => {
                 clean(asset);
                 for (_, e) in failures {
-                    e.scrub_skill_urls(clean);
+                    e.scrub_download_urls(clean);
                 }
             }
             Self::Download(e) => e.scrub(clean),

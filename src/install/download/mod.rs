@@ -687,13 +687,21 @@ pub async fn fetch_artifact(
     } else {
         "install_download_failed"
     };
-    Err(super::InstallFailure::because(
-        code,
-        super::reason::Cause::Sources {
-            asset,
-            failures: errors,
-        },
-    ))
+    let mut cause = super::reason::Cause::Sources {
+        asset,
+        failures: errors,
+    };
+    // 记下可重译的原因之前去掉整个地址：URL 的 userinfo、路径或查询都可能含凭据。
+    cause.scrub_download_urls(&scrub_url);
+    Err(super::InstallFailure::because(code, cause))
+}
+
+fn scrub_url(value: &mut String) {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)[a-z][a-z0-9+.\-]*://\S+").unwrap());
+    if let std::borrow::Cow::Owned(s) = URL.replace_all(value, "[URL redacted]") {
+        *value = s;
+    }
 }
 
 /// url 模板通道：填充模板下载产物；能拼出 `<产物url>.sha256` 则强校验，
@@ -1080,6 +1088,41 @@ mod tests {
                     assert_eq!(SAMPLE.with(|s| s.get()), Some((3, total)));
                 })
                 .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_download_failure_redacts_urls_in_messages_and_state() {
+        use crate::install::state::{self, InstallSource, InstallState};
+        let ctx = DownloadCtx {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            version: "0.2.0".into(),
+            target: runtime_target(),
+            variant: crate::install::force::VARIANT_HEADLESS,
+            cpu_suffix: "",
+        };
+        let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = bound.local_addr().unwrap();
+        drop(bound);
+        let secret = "fixture_private_query_token";
+        let chain = [ChainStep::Url {
+            url: format!("http://{addr}/{{asset}}?key={secret}"),
+        }];
+        let home = tempfile::tempdir().unwrap();
+        let error = fetch_artifact(&ctx, &chain, Artifact::Binary, home.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "install_download_failed");
+        let mut install = state::create_new_in(
+            home.path(),
+            InstallState::new_marking("0.2.0", InstallSource::Url),
+        )
+        .unwrap();
+        state::fail_in(home.path(), &mut install, &error);
+        let state = std::fs::read_to_string(state::state_path_in(home.path())).unwrap();
+        for msg in [error.message, state] {
+            assert!(!msg.contains(secret), "{msg}");
+            assert!(msg.contains("[URL redacted]"), "{msg}");
         }
     }
 

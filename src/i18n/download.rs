@@ -3,7 +3,7 @@ use crate::install::{InstallFailure, reason::Cause};
 use aproxy_ipc::{i18n::Lang, message};
 use serde::{Deserialize, Serialize};
 
-// 渠道标识、版本、路径和外部诊断均以文字存储。渲染只借用；skill 故障落盘前逐参数去除 URL。
+// 渠道标识、版本、路径和外部诊断均以文字存储。渲染只借用；下载故障落盘前逐参数去除 URL。
 macro_rules! phrase {
     ($l:ident,(),$en:literal,$zh:literal)=>{{message!(sentence(),en:$en,zh:$zh);sentence($l).to_owned()}};
     ($l:ident,($($v:ident:$t:ident),+),$en:literal,$zh:literal)=>{{message!(sentence($($v:&str),+),en:$en,zh:$zh);sentence($l,$($v),+)}};

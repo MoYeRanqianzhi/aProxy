@@ -241,31 +241,39 @@ pub async fn latest_version(
     ctx: &DownloadCtx,
     channel: super::Channel,
 ) -> Result<Option<String>, Issue> {
-    let registry = registry_from_npmrc();
-    let url = format!("{registry}/@meowo/aproxy");
-    let resp = ctx
-        .client
-        .get(&url)
-        .header("Accept", "application/vnd.npm.install-v1+json")
-        .send()
-        .await
-        .map_err(|e| Issue::RegistryRequest {
-            registry: registry.to_string(),
-            e: e.to_string(),
-        })?
-        .error_for_status()
-        .map_err(|e| Issue::RegistryMain {
-            registry: registry.to_string(),
-            e: e.to_string(),
-        })?;
-    let meta: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| Issue::RegistryJson { e: e.to_string() })?;
-    if !meta["dist-tags"].is_object() {
-        return Err(Issue::Tags);
+    // 选版早于 fetch_artifact，也可能向终端转交原始 registry 与请求诊断。
+    let result: Result<_, Issue> = async {
+        let registry = registry_from_npmrc();
+        let url = format!("{registry}/@meowo/aproxy");
+        let resp = ctx
+            .client
+            .get(&url)
+            .header("Accept", "application/vnd.npm.install-v1+json")
+            .send()
+            .await
+            .map_err(|e| Issue::RegistryRequest {
+                registry: registry.to_string(),
+                e: e.to_string(),
+            })?
+            .error_for_status()
+            .map_err(|e| Issue::RegistryMain {
+                registry: registry.to_string(),
+                e: e.to_string(),
+            })?;
+        let meta: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| Issue::RegistryJson { e: e.to_string() })?;
+        if !meta["dist-tags"].is_object() {
+            return Err(Issue::Tags);
+        }
+        Ok(pick_from_dist_tags(&meta["dist-tags"], channel))
     }
-    Ok(pick_from_dist_tags(&meta["dist-tags"], channel))
+    .await;
+    result.map_err(|mut issue| {
+        issue.scrub(&super::scrub_url);
+        issue
+    })
 }
 
 /// npm 通道获取：元数据 → tgz 下载 + integrity 强校验 → 解包提取产物。

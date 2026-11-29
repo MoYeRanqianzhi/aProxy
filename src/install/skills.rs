@@ -178,28 +178,7 @@ pub async fn install(
         .map_err(|e| Issue::Stage(Box::new(Issue::from_io(&e))))?
         .keep();
     let result = async {
-        let fetched = download::fetch_artifact(ctx, chain, Artifact::Skills, &stage)
-            .await
-            .map_err(|e| {
-                // 链条的文字可能已经拼接了多个来源。整段地址去掉，保留渠道与失败原因；
-                // 同一错误也可能写入普通安装的状态文件，不能只在 CLI 打印时做遮盖。
-                static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                    regex::Regex::new(r"(?i)[a-z][a-z0-9+.\-]*://\S+").unwrap()
-                });
-                let mut e = e;
-                let clean = |value: &mut String| {
-                    if let std::borrow::Cow::Owned(s) = URL.replace_all(value, "[URL redacted]") {
-                        *value = s;
-                    }
-                };
-                if let Some(cause) = &mut e.cause {
-                    cause.scrub_skill_urls(&clean);
-                    e.message = cause.render(aproxy_ipc::i18n::Lang::En);
-                } else {
-                    clean(&mut e.message);
-                }
-                e
-            })?;
+        let fetched = download::fetch_artifact(ctx, chain, Artifact::Skills, &stage).await?;
         let (manifest, ignored) = archive::publish(&root, &stage, &fetched.path, &ctx.version)
             .map_err(|e| Issue::Install(Box::new(Issue::from_io(&e))))?;
         if ignored != 0 {

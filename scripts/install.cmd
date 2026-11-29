@@ -1,9 +1,10 @@
 @echo off
-rem aProxy bootstrap installer (cmd fallback, English-only output).
+rem aProxy bootstrap installer (cmd fallback).
 rem
 rem WHY ASCII: cmd parses batch files with the active OEM code page; UTF-8
 rem Chinese comments/strings get mis-tokenized even after `chcp 65001`
 rem (byte-level line-splitting artifacts, observed on Win11 26200). The
+rem architecture and probe errors are decoded by PowerShell instead. The
 rem primary installers with localized output are scripts/install.ps1 and
 rem scripts/install.sh - use those unless PowerShell is unavailable.
 rem
@@ -127,7 +128,19 @@ if not defined TAG (
 )
 echo Installing aProxy %TAG%
 
-set "ASSET=aproxy-x86_64-pc-windows-msvc.exe"
+rem A WOW or emulated shell reports its own architecture in PROCESSOR_ARCHITECTURE.
+rem Baseline names are also the names used by the single-variant 0.1.x releases.
+set "ARCH=!PROCESSOR_ARCHITEW6432!"
+if not defined ARCH set "ARCH=!PROCESSOR_ARCHITECTURE!"
+set "ASSET="
+if /i "!ARCH!"=="AMD64" set "ASSET=aproxy-x86_64-pc-windows-msvc.exe"
+if /i "!ARCH!"=="x86" set "ASSET=aproxy-i686-pc-windows-msvc.exe"
+if /i "!ARCH!"=="ARM64" set "ASSET=aproxy-aarch64-pc-windows-msvc.exe"
+if defined ASSET goto :asset_selected
+set "BOOTSTRAP_ERROR_VALUE=!ARCH!"
+call :bootstrap_error "5peg5rOV6K+G5Yir6L+Z5Y+w5py65Zmo55qE5aSE55CG5Zmo5p625p6E77yIezB977yJ77yM5rKh5pyJ5a6J6KOF5Lu75L2V5Lic6KW/44CC"
+exit /b 1
+:asset_selected
 set "BASE=https://github.com/%REPO%/releases/download/%TAG%"
 
 rem ---- The home will hold plaintext keys, logs and cached request bodies, so
@@ -157,7 +170,8 @@ mkdir "%TMP_DIR%" 2>nul
 
 rem ---- Download binary + verify + place ----
 echo Downloading %ASSET% ...
-powershell -NoProfile -Command "try { Invoke-WebRequest -Uri '%BASE%/%ASSET%' -OutFile '%TMP_DIR%\aproxy.exe' -UserAgent '%UA%' } catch { exit 1 }"
+powershell -NoProfile -Command "try { Invoke-WebRequest -Uri '%BASE%/%ASSET%' -OutFile '%TMP_DIR%\aproxy.exe' -UserAgent '%UA%' } catch { if ($env:TAG -like 'v0.1.*' -and $_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { exit 2 }; exit 1 }"
+if errorlevel 2 goto :legacy_asset_unavailable
 if errorlevel 1 (
     echo Download failed 1>&2
     rd /s /q "%TMP_DIR%" 2>nul
@@ -180,6 +194,11 @@ if /i not "%ACTUAL%"=="%EXPECTED%" (
     rd /s /q "%TMP_DIR%" 2>nul
     exit /b 1
 )
+
+rem A matching checksum does not establish that this machine can run the image.
+"!TMP_DIR!\aproxy.exe" --version <nul >nul 2>nul
+if errorlevel 1 goto :cannot_run
+if not errorlevel 0 goto :cannot_run
 
 move /y "%TMP_DIR%\aproxy.exe" "%BIN_DIR%\aproxy.exe" >nul
 
@@ -218,3 +237,20 @@ echo   aproxy start    ^(or full path "%BIN_DIR%\aproxy.exe" start^)
 echo Status: aproxy status    Upgrade: aproxy install
 endlocal
 exit /b 0
+
+:legacy_asset_unavailable
+set "BOOTSTRAP_ERROR_VALUE=!ARCH!"
+call :bootstrap_error "djAuMS54IOayoeacieWPkeW4g+i/meenjeaetuaehO+8iHswfe+8ieeahOeJiOacrO+8jOayoeacieWuieijheS7u+S9leS4nOilv+OAgg=="
+goto :staging_failed
+
+:cannot_run
+set "BOOTSTRAP_ERROR_VALUE=!ASSET!"
+call :bootstrap_error "5LiL6L2955qEIGFwcm94eSDlnKjov5nlj7DmnLrlmajkuIrov5DooYzkuI3kuobvvIh7MH3vvInvvIzmsqHmnInlronoo4Xku7vkvZXkuJzopb/jgII="
+:staging_failed
+rd /s /q "!TMP_DIR!" 2>nul
+exit /b 1
+
+:bootstrap_error
+rem UTF-8 message template in base64; keep the substitution out of the PowerShell command.
+powershell -NoProfile -Command "$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%~1')) -f $env:BOOTSTRAP_ERROR_VALUE; $before=[Console]::OutputEncoding; try { [Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Error.WriteLine($text) } finally { [Console]::OutputEncoding=$before }"
+exit /b

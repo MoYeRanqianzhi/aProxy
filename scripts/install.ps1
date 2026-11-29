@@ -155,7 +155,14 @@ function Install-AProxy {
     Write-Host "安装 aProxy $tag"
 
     # 本脚本不探测 AVX2（保守拉 baseline）；指令集变体选择由 `aproxy install` 做
-    $asset = "aproxy-x86_64-pc-windows-msvc.exe"
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    # 0.1.x 也使用未加前缀的 baseline 名称；早期 tag 可能没有为这个架构发布文件。
+    $asset = switch ($arch) {
+        'AMD64' { 'aproxy-x86_64-pc-windows-msvc.exe' }
+        'x86'   { 'aproxy-i686-pc-windows-msvc.exe' }
+        'ARM64' { 'aproxy-aarch64-pc-windows-msvc.exe' }
+        default { throw "无法识别这台机器的处理器架构（$arch），没有安装任何东西。" }
+    }
     $base = "https://github.com/$Repo/releases/download/$tag"
 
     # home 里会有明文密钥、日志与落盘的请求内容，只让属主访问：新建它时换上不继承上级的
@@ -176,9 +183,24 @@ function Install-AProxy {
         Write-Host "下载二进制 $asset ..."
         $binTmp = Join-Path $TmpDir "aproxy.exe"
         $shaTmp = Join-Path $TmpDir "aproxy.exe.sha256"
-        Get-File "$base/$asset" $binTmp
+        try {
+            Get-File "$base/$asset" $binTmp
+        } catch {
+            if ($tag -like 'v0.1.*' -and $_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+                throw "v0.1.x 没有发布这种架构（$arch）的版本，没有安装任何东西。"
+            }
+            throw
+        }
         Get-File "$base/$asset.sha256" $shaTmp
         Test-Sha256 $binTmp $shaTmp
+        # 校验摘要不代表本机能加载这个镜像；自检成功才允许进入 bin。
+        try {
+            & $binTmp --version 2>$null | Out-Null
+            $runnable = $LASTEXITCODE -eq 0
+        } catch {
+            $runnable = $false
+        }
+        if (-not $runnable) { throw "下载的 aproxy 在这台机器上运行不了（$asset），没有安装任何东西。" }
         Move-Item $binTmp $exePath -Force
 
         # 入口兜底脚本（aproxy.bat）不在这里写：本脚本只做首装，`aproxy install` 每次

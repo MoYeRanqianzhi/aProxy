@@ -290,7 +290,11 @@ desktop_blocker() {
 # asset_for <desktop|headless> <目标三元组去掉架构的部分，如 unknown-linux-gnu>：发布资产名
 asset_for() {
     prefix="aproxy-"
-    [ "$1" = headless ] && prefix="aproxy-headless-"
+    # 0.1.x 只有一个变体；0.2.0 的预发布已经使用两套资产名。
+    case "$TAG:$1" in
+        v0.[01].*:*) ;;
+        *:headless) prefix="aproxy-headless-" ;;
+    esac
     echo "${prefix}${rust_arch}-$2${EXE_SUFFIX}"
 }
 
@@ -420,7 +424,8 @@ main() {
     # ---- 下载二进制 + 校验 + 自证 + 落位 ----
     ASSET=$(asset_for "$VARIANT" "$platform")
     download_binary "$ASSET"
-    if ! self_test "$STAGED" && [ "$variant_auto" = 1 ]; then
+    if ! self_test "$STAGED" && [ "$variant_auto" = 1 ] \
+        && [ "$ASSET" != "$(asset_for headless "$platform")" ]; then
         # 没指定变体时，带界面的版本跑不起来（WebKitGTK 低于 2.40、缺别的界面库）就改装无界面的
         why=$("$STAGED" --version </dev/null 2>&1 | head -n 1 || true)
         echo "带桌面界面的版本在本机起不来（${why:-原因未知}），改装无界面的 headless 版本 ..." >&2

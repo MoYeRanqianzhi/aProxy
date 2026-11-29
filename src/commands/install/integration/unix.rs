@@ -4,7 +4,7 @@ use std::{
     env, fs,
     io::{self, Write},
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn printable(path: &Path) -> io::Result<&str> {
@@ -57,10 +57,18 @@ pub(super) fn path(step: &mut Step, home: &Path) -> io::Result<()> {
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     });
-    profiles(step, home, &profile, zsh, fish)
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    profiles(step, home, &profile, zsh, fish, xdg.as_deref())
 }
 
-fn profiles(step: &mut Step, home: &Path, profile: &Path, zsh: bool, fish: bool) -> io::Result<()> {
+fn profiles(
+    step: &mut Step,
+    home: &Path,
+    profile: &Path,
+    zsh: bool,
+    fish: bool,
+    config_home: Option<&Path>,
+) -> io::Result<()> {
     let env_file = home.join("env");
     let bin = home.join("bin");
     let bin = printable(&bin)?;
@@ -99,12 +107,24 @@ fn profiles(step: &mut Step, home: &Path, profile: &Path, zsh: bool, fish: bool)
     if fish {
         // fish 单引号内仍解释反斜杠；不用 fish_add_path 的 universal 变量，以免额外持久化。
         let q = format!("'{}'", bin.replace('\\', "\\\\").replace('\'', "\\'"));
-        add_line(
-            step,
-            &profile.join(".config/fish/conf.d/aproxy.fish"),
-            &format!("contains -- {q} $PATH; or set -gx PATH {q} $PATH # aProxy"),
-            &[],
-        )?;
+        let line = format!("contains -- {q} $PATH; or set -gx PATH {q} $PATH # aProxy");
+        let default = profile.join(".config");
+        let name = "fish/conf.d/aproxy.fish";
+        let hook = config_home
+            .filter(|p| p.is_absolute())
+            .unwrap_or(&default)
+            .join(name);
+        let legacy = default.join(name);
+        add_line(step, &hook, &line, &[])?;
+        // 先确保 fish 实际读到的钩子已就位。只收拾原样的独占旧文件，保留用户的字节与链接。
+        if hook != legacy
+            && fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_file())
+            && hook.canonicalize()? != legacy.canonicalize()?
+            && fs::read(&legacy)? == format!("{line}\n").as_bytes()
+        {
+            fs::remove_file(&legacy)?;
+            step.touched.push(legacy.display().to_string());
+        }
     }
     Ok(())
 }
@@ -210,7 +230,7 @@ mod tests {
             format!(". \"{}/env\"\n", home.display()),
         )
         .unwrap();
-        let run = || Step::run(|s| profiles(s, &home, profile, true, true));
+        let run = || Step::run(|s| profiles(s, &home, profile, true, true, None));
         assert_eq!(run().touched.len(), 5);
         assert_eq!(run().status, "unchanged");
         assert!(
@@ -230,7 +250,7 @@ mod tests {
             format!("{}:/usr/bin", home.join("bin").display()).as_bytes()
         );
         let bare = tempfile::tempdir().unwrap();
-        let step = Step::run(|s| profiles(s, &home, bare.path(), false, false));
+        let step = Step::run(|s| profiles(s, &home, bare.path(), false, false, None));
         assert_eq!(step.touched.len(), 1);
         assert!(!bare.path().join(".bashrc").exists());
     }

@@ -61,6 +61,50 @@ fn run(h: &TestHome, args: &[&str], code: i32) -> Output {
     out
 }
 
+/// fish 读的是当前配置目录，收编不能因默认路径里已有旧钩子就跳过它。
+#[cfg(unix)]
+#[test]
+fn fish_hook_follows_absolute_xdg_config_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = TestHome::new();
+    let profile = h.path().join("profile");
+    let tools = h.path().join("tools");
+    let xdg = profile.join("xdg-config");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    let fish = tools.join("fish");
+    fs::write(&fish, b"").unwrap();
+    fs::set_permissions(fish, fs::Permissions::from_mode(0o700)).unwrap();
+    let exe = swap::bin_path_in(h.path());
+    binary(&exe);
+    let run = |config: &Path| {
+        let out = h
+            .cmd_with(&exe)
+            .args(["install", "--adopt", "--integrate-only", "--no-shortcut"])
+            .env("HOME", &profile)
+            .env("PATH", &tools)
+            .env("XDG_CONFIG_HOME", config)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let name = "fish/conf.d/aproxy.fish";
+    let legacy = profile.join(".config").join(name);
+    let actual = xdg.join(name);
+    run(Path::new("relative"));
+    let hook = fs::read(&legacy).unwrap();
+    run(&xdg);
+    assert_eq!(fs::read(&actual).unwrap(), hook);
+    assert!(!legacy.exists());
+
+    // 用户如果在旧位置写了其他内容，不能让重装删掉它。
+    let with_user_line = [hook.as_slice(), b"# user \xff\n"].concat();
+    fs::write(&legacy, &with_user_line).unwrap();
+    run(&xdg);
+    assert_eq!(fs::read(&legacy).unwrap(), with_user_line);
+    assert_eq!(fs::read(&actual).unwrap(), hook);
+}
+
 /// 已退出的安装者留在 downloaded 相位；不用模拟旧进程，也不引入在线安装。
 fn downloaded(h: &TestHome) {
     let v = env!("CARGO_PKG_VERSION");

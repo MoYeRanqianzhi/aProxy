@@ -219,6 +219,10 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   restore 退出 1，断言没打印 stdout 与 stderr，原因查不了，先让它打印）。2026-11-28 本机 Windows 全量跑又见一条，单跑即过：
   `install_cli` 的 `continuation_fails_before_broadcast_with_foreground_instances`（`tests/install_cli.rs:302`），停掉前台
   实例之后的本地安装在暂存复制时撞上共享冲突（Windows 错误 32，`src/install/staging.rs:259`），像是被停的进程还没放开文件
+  （t30 已让暂存复制在共享冲突时短暂重试，占用者是谁没查清）。2026-11-29 CI run 46211678249 的 windows (headless)：
+  `restart_integration` 的 `incompatible_ping_refuses_targeted_commands_and_preserves_restore` 第二轮以
+  `first_pipe_instance(true)` 重建冒充的命名管道时报 Access denied（上一轮 abort 掉的管道句柄还压在 IOCP 里），t30 终验时
+  本机也撞上一次；已改为每种应答用独立的 home 与端点（a443aaf4）。不是产品代码的问题
 - [ ] **看门狗二期（可选）**：挂死不杀进程原地救（scoped runtime 注入 spike）、实例数极大时线程池死亡等待（unix 死亡等待已实装为轮询，见 unix-testing.md）
 
 ## macOS 支持（必须完成——用户 2026-09-12 定调）

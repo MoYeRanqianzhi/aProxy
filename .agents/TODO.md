@@ -18,7 +18,9 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
 
 - [ ] **W2 契约实现**（按设计稿 §14）：全部做完（B10a–B10d、B11、W2c 随 alpha.4 发出）；剩实现落地后重写永久接口清单
 - [ ] **性能**（用户 2026-11-20）：在服务器上严格测出基线，功能都接入之后重测，rc.1 之前做优化。见
-  [plan/perf-0.2.0.md](plan/perf-0.2.0.md)
+  [plan/perf-0.2.0.md](plan/perf-0.2.0.md)。基线（p01）、重测（p02）做完；修了两处（大响应的错误检查、入站连接的
+  `TCP_NODELAY`），服务器复测（p03）确认有效。待用户定：请求历史的默认预算是否从 64 MiB 降到 16 MiB；高负载内存超限与
+  F2 在不限速小请求下没过 B10d 是否放到 0.2.1。优化之后的数字要写进 `docs/` 的新基准文档，替换两份旧的
 - [ ] **Windows 上 `aproxy start` 以堆损坏（`0xC0000374`）退出**：CI 上出现过一次（run 44732134169，
   `second_start_waits_for_failed_hello_and_prepare_swap_changes_nothing`），没有复现。已把启动失败的退出改成先收回运行时，
   但没能证明这就是原因。再出现时：留下那个进程的 stderr，考虑在 CI 的 Windows 任务上开 page heap 跑这一个测试
@@ -72,14 +74,8 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   - 撤回预发布期的措辞（`--pre` / `@next` / `--version`、「目前只有预发布」）。2026-10-13 文档终审列的位置：README.md 31、60–63，
     README_EN.md 81、135–142、183，docs/INSTALL_AGENT.md 54–58、156，compatibility.md 步骤 3，CHANGELOG.md 24；
     「演示数据、预览版」的说法已在 2026-11-24 随真实数据改掉（README、architecture、aproxy-cli skill）。行号会漂，按内容找。
-  - **0.1.x 的 settings.json 与 config.toml 怎么过渡**（B3 留下，rc.1 之前做完）：0.2.0 只认分节的 settings.json 与新键名的
-    config.toml，0.1.x 的文件会让多数命令以退出码 3 结束，现在只有 compatibility.md 里的手工对照表。原先倾向在 `install` 换版
-    时迁，但 0.1.x 根本不能原地装 0.2.0（它拒绝），用户是重装过来的，`install` 碰不到这一步。**2026-11-24 主代理定：**加一个
-    一次性的 `aproxy migrate [--dry-run]`：按 compatibility.md 的两张表改写 settings.json 与 home 认得的每份配置（别名、
-    `default_config`、`config_dirs`、`<home>/*.toml`），每个文件先留 `<文件>.0.1.bak` 备份；能机械对应的才改，碰到
-    `[request_transform]` 一类、`extra`、不认识的键就整份不动、列出要人来改的地方；改完按 `start` 的规则校验。命令在读到
-    0.1.x 形状的文件时提示 `aproxy migrate`。`upgrade_from_0_1_0` 的 CI 测试在重装后跑它再跑一条要读 settings 的命令。
-    排在 t10d 之后交给 Codex（t13）；用户可以改这个决定。
+  - 0.1.x 的 settings.json 与 config.toml 的过渡：`aproxy migrate [--dry-run]` 已做完（t13），见 [release-0.2.0](plan/release-0.2.0.md)
+    W7 一节与记忆 migration-validation-boundary。
 
 - [ ] **链路视图其余部分**（用户 2026-11-26 定下命令划分）：`config show --chain` 的 overrides 与 formats 已做完（2026-11-26）；
   `config check` 与其余链路（source、programs、spec，其后 network、headers、retry）未做。用户允许：若拖住 0.2.0，可移到 0.2.1。

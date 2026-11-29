@@ -38,14 +38,15 @@ param(
     [switch]$NoPath,            # 不配置当前用户的 PATH
     [switch]$NoSkills,          # 跳过 skill 文档下载
     [string]$DownloadProxy = "", # 下载代理（仅本次；与上游请求代理完全无关）
-    [switch]$Pre                # 允许安装预发布（取版本号最大的 v* release）
+    [switch]$Pre,               # 允许安装预发布（取版本号最大的 v* release）
+    [switch]$NoAgentSkills
 )
 
 # 主体全部放进函数：`irm | iex` 在用户自己的会话里执行，顶层 exit 会直接关掉
 # 用户的 PowerShell 窗口，顶层设置的 $ErrorActionPreference 也会泄漏到会话里。
 # 函数内用 return/throw 收场，$ErrorActionPreference 随函数作用域结束自动还原。
 function Install-AProxy {
-    param([string]$Version, [bool]$NoPath, [bool]$NoSkills, [string]$DownloadProxy, [bool]$Pre)
+    param([string]$Version, [bool]$NoPath, [bool]$NoSkills, [string]$DownloadProxy, [bool]$Pre, [bool]$NoAgentSkills)
 
     $ErrorActionPreference = "Stop"
     # Windows PowerShell 5.1 在较老的系统上默认只启用 TLS 1.0/1.1，访问 GitHub 会
@@ -207,6 +208,7 @@ function Install-AProxy {
         # 交换二进制之前都会自己写好它——只有交换期间 aproxy.exe 才可能短暂缺席
 
         # ---- skill 文档（非强制：失败不影响安装）----
+        $skillsPublished = $false
         if (-not $NoSkills) {
             try {
                 Write-Host "下载 skill 文档 aproxy-skills.zip ..."
@@ -216,6 +218,7 @@ function Install-AProxy {
                 Get-File "$base/aproxy-skills.zip.sha256" $zipSha
                 Test-Sha256 $zipTmp $zipSha
                 Expand-Archive $zipTmp $SkillsDir -Force
+                $skillsPublished = $true
                 Write-Host "skill 文档已就位 $SkillsDir（按所用 agent 的方式链接/复制到其 skills 目录）"
             } catch {
                 Write-Host "skill 文档下载失败（不影响安装，可稍后用 aproxy install --skills-only 重试）: $_"
@@ -230,6 +233,9 @@ function Install-AProxy {
     Write-Host "aProxy 已安装: $exePath"
     $integrationArgs = @('install', '--adopt', '--integrate-only')
     if ($NoPath) { $integrationArgs += '--no-path' }
+    if ($NoAgentSkills) { $integrationArgs += '--no-agent-skills' }
+    # 没有发布文档时，即使 home 里有旧文件，也不能用它们注册指路 skill。
+    if (-not $skillsPublished) { $integrationArgs += '--no-skills' }
     try {
         & $exePath @integrationArgs
         if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" }
@@ -250,4 +256,5 @@ Install-AProxy `
     -NoPath ([bool]($NoPath -or $env:APROXY_NO_PATH -eq "1")) `
     -NoSkills ([bool]($NoSkills -or $env:APROXY_NO_SKILLS -eq "1")) `
     -DownloadProxy $(if ($DownloadProxy) { $DownloadProxy } else { $env:APROXY_DL_PROXY }) `
-    -Pre ([bool]($Pre -or $env:APROXY_PRE -eq "1"))
+    -Pre ([bool]($Pre -or $env:APROXY_PRE -eq "1")) `
+    -NoAgentSkills ([bool]($NoAgentSkills -or $env:APROXY_NO_AGENT_SKILLS -eq "1"))

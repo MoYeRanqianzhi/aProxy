@@ -218,6 +218,13 @@ if errorlevel 1 (
     goto :done
 )
 
+rem Only the pointer is integrated here; keep cmd's PATH and shortcuts unchanged.
+if not exist "!SKILLS_DIR!\aproxy\SKILL.md" goto :done
+set "AGENT_SKILLS_ARG="
+if "!APROXY_NO_AGENT_SKILLS!"=="1" set "AGENT_SKILLS_ARG=--no-agent-skills"
+set "APROXY_HOME=!HOME_DIR!"
+"!BIN_DIR!\aproxy.exe" install --adopt --integrate-only --no-path --no-shortcut !AGENT_SKILLS_ARG! <nul
+
 :done
 rd /s /q "%TMP_DIR%" 2>nul
 

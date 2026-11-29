@@ -315,12 +315,14 @@ download_binary() {
 
 main() {
     no_path="${APROXY_NO_PATH:-0}"
+    no_agent_skills="${APROXY_NO_AGENT_SKILLS:-0}"
     want_pre="${APROXY_PRE:-0}"
     VARIANT="${APROXY_VARIANT:-}"
     TAG=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --no-path) no_path=1 ;;
+            --no-agent-skills) no_agent_skills=1 ;;
             --pre) want_pre=1 ;;
             --variant)
                 # 放在最后又没给值：先报错，不然下面的 shift 在 dash 里报「can't shift」、
@@ -328,7 +330,7 @@ main() {
                 [ $# -ge 2 ] || { echo "--variant 需要一个值（desktop 或 headless）" >&2; exit 1; }
                 shift; VARIANT="$1" ;;
             --variant=*) VARIANT="${1#--variant=}" ;;
-            -*) echo "未知参数: $1（可用: --no-path、--pre、--variant desktop|headless、tag）" >&2; exit 1 ;;
+            -*) echo "未知参数: $1（可用: --no-path、--no-agent-skills、--pre、--variant desktop|headless、tag）" >&2; exit 1 ;;
             *) TAG="$1" ;;
         esac
         shift
@@ -462,6 +464,7 @@ main() {
     mv "$STAGED" "$BIN_DIR/$BIN_NAME"
 
     # ---- skill 文档（非强制：失败不影响安装）----
+    skills_published=0
     if [ "${APROXY_NO_SKILLS:-}" != "1" ]; then
         if fetch "$BASE/aproxy-skills.zip" "$TMP_DIR/aproxy-skills.zip" 2>/dev/null \
             && fetch "$BASE/aproxy-skills.zip.sha256" "$TMP_DIR/aproxy-skills.zip.sha256" 2>/dev/null; then
@@ -478,7 +481,7 @@ main() {
                 else
                     false
                 fi \
-                    && echo "skill 文档已就位 $SKILLS_DIR（按所用 agent 的方式链接/复制到其 skills 目录）" \
+                    && { skills_published=1; echo "skill 文档已就位 $SKILLS_DIR（按所用 agent 的方式链接/复制到其 skills 目录）"; } \
                     || echo "skill 文档解压失败（需要 unzip 或 python3），跳过（不影响安装）"
             else
                 echo "skill 文档 SHA256 校验失败，跳过（不影响安装）"
@@ -506,6 +509,9 @@ main() {
     # 文件已落位，复用二进制的环境集成；显式选了旧版、不认识该入口时仍是成功首装。
     set -- install --adopt --integrate-only
     if [ "$no_path" = 1 ]; then set -- "$@" --no-path; fi
+    if [ "$no_agent_skills" = 1 ]; then set -- "$@" --no-agent-skills; fi
+    # 没有发布文档时，即使 home 里有旧文件，也不能用它们注册指路 skill。
+    if [ "$skills_published" != 1 ]; then set -- "$@" --no-skills; fi
     if ! APROXY_HOME="$APROXY_HOME" "$BIN_DIR/$BIN_NAME" "$@"; then
         echo "未能配置用户环境；二进制已安装。" >&2
         if [ "$no_path" != 1 ]; then echo "请手动将 $BIN_DIR 加入当前用户的 PATH，然后打开新终端。" >&2; fi

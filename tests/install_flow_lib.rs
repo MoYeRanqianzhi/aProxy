@@ -90,7 +90,7 @@ fn staged_copy_retries_a_windows_sharing_violation() {
 /// alpha.12 / alpha.15 两次发版被它卡住 Release 的 test 门禁（留档预警
 /// 应验后才定位到真正根因：不是超时竞态，是 HandedOver 语义未被测试跟上）。
 async fn wait_handed_over_done(home: &std::path::Path, exit: &aproxy::install::flow::FlowExit) {
-    if matches!(exit, aproxy::install::flow::FlowExit::HandedOver) {
+    if matches!(exit, aproxy::install::flow::FlowExit::HandedOver { .. }) {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         while aproxy::install::state::state_path_in(home).exists() {
             if std::time::Instant::now() > deadline {

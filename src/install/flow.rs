@@ -268,30 +268,25 @@ fn release_announcer(guard: Option<AnnounceGuard>) {
 }
 
 /// 结局对应的宣告收尾：交棒是释放，其余（完成）是撤销。
-fn end_announcer(guard: Option<AnnounceGuard>, exit: FlowExit) {
+fn end_announcer(guard: Option<AnnounceGuard>, exit: &FlowExit) {
     match exit {
-        FlowExit::HandedOver => release_announcer(guard),
+        FlowExit::HandedOver { .. } => release_announcer(guard),
         FlowExit::Completed => stop_announcer(guard),
     }
 }
 
 /// 流程退出方式：正常完成（done）或交棒（接手者继续完成剩余阶段，本进程
 /// 只剩等待并转告结局，见 commands/install.rs 的 await_handover）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum FlowExit {
     Completed,
-    HandedOver,
+    /// 技能更新仍归发起者，它带着本次的下载代理等待同一事务落位。
+    HandedOver {
+        skill_version: Option<String>,
+    },
 }
 
-/// 三入口共用的外壳：skill 支线并行任务 + 唯一同步点 join + 终态落盘。
-///
-/// `download_proxy`：本次安装的生效下载代理（CLI --download-proxy 优先于
-/// settings 的归一结果，续作入口传 settings 值）——skill 支线与二进制链
-/// 同一代理语义，避免「CLI 参数只管二进制、skill 悄悄走别路」的分裂。
-///
-/// skill 非强制：任务失败不影响 fut 的结果；终态只在 install.state 仍存在
-/// 时补写（安装成功场景 state 已被 done 清掉，skill 状态随之不持久——
-/// 「安装成功 ⇒ skill 已尽力更新」是合理推断；failed 现场保留时终态可查）。
+/// 失败的二进制事务不触碰已安装的技能。交棒时由发起者在看到该事务的终态后更新。
 async fn drive_with_skill(
     home: &Path,
     version: &str,
@@ -299,49 +294,33 @@ async fn drive_with_skill(
     download_proxy: Option<&str>,
     fut: impl std::future::Future<Output = Result<FlowExit, InstallFailure>>,
 ) -> Result<FlowExit, InstallFailure> {
-    let settings = crate::settings::load();
-    let mut skill_handle = None;
-    if skill_enabled && settings.skill_auto_update {
-        let ctx = super::download::DownloadCtx::build(version, download_proxy, None);
-        let chain = super::download::effective_chain(&settings);
-        let home_buf = home.to_path_buf();
-        skill_handle = Some(tokio::spawn(async move {
-            super::skills::install(&ctx?, &chain, &home_buf).await
-        }));
-    }
-
-    let result = fut.await;
-
-    if let Some(handle) = skill_handle {
-        // 唯一同步点：join 支线收尾（计划定调），但**有预算**（90s）——
-        // 支线非强制，网络挂死不得阻塞安装进程退出（HTTP 客户端超时之外
-        // 的兜底；超时即放弃终态落盘，任务随进程终止消亡）
-        let joined = tokio::time::timeout(std::time::Duration::from_secs(90), handle).await;
-        // 只在状态文件仍归本进程时补写：交棒之后它归接手者，这里的「读出 → 改
-        // skill → 写回」会用旧内容盖掉接手者刚推进的阶段
-        let phase = match joined {
-            Ok(Ok(Ok(_))) => super::state::SkillPhase::Done,
-            Ok(Ok(Err(e))) => {
-                tracing::warn!(error=%e,"Skills were not updated. Binary installation is unaffected. Run aproxy skill install to retry.");
-                super::state::SkillPhase::Failed
-            }
-            _ => {
-                tracing::warn!("Skill update did not finish. Run aproxy skill install to retry.");
-                return result;
-            }
-        };
-        if let Some(mut st) = super::state::load_in(home)
-            && st.installer_pid == std::process::id()
-        {
-            st.skill = Some(super::state::SkillState {
-                status: phase,
-                attempt: 1,
-                version: version.to_owned(),
-            });
-            let _ = super::state::write_in(home, &mut st);
+    let enabled = skill_enabled && crate::settings::load().skill_auto_update;
+    let mut exit = fut.await?;
+    if enabled {
+        match &mut exit {
+            FlowExit::Completed => update_installed_skills(home, version, download_proxy).await,
+            FlowExit::HandedOver { skill_version } => *skill_version = Some(version.to_owned()),
         }
     }
-    result
+    Ok(exit)
+}
+
+/// 只在已确认二进制落位后调用。文档是可选的，网络故障不能改变二进制安装的结局。
+pub async fn update_installed_skills(home: &Path, version: &str, download_proxy: Option<&str>) {
+    let update = async {
+        let ctx = super::download::DownloadCtx::build(version, download_proxy, None)?;
+        let chain = super::download::effective_chain(&crate::settings::load());
+        super::skills::install(&ctx, &chain, home).await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(90), update).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error=%e,"Skills were not updated. Binary installation is unaffected. Run aproxy skill install to retry.");
+        }
+        Err(_) => {
+            tracing::warn!("Skill update did not finish. Run aproxy skill install to retry.");
+        }
+    }
 }
 
 /// 一次完整安装（--from/--adopt 流水线）。`home`/`run_dir` 显式传入
@@ -372,7 +351,7 @@ pub async fn run_install(
         async {
             match run_forward(home, run_dir, &mut state, &plan.from, true).await {
                 Ok(exit) => {
-                    end_announcer(announcer, exit);
+                    end_announcer(announcer, &exit);
                     Ok(exit)
                 }
                 Err(e) => {
@@ -577,7 +556,9 @@ async fn hand_over(home: &Path, exe: &Path) -> Result<FlowExit, FlowIssue> {
     let deadline = std::time::Instant::now() + TAKEOVER_TIMEOUT;
     let outcome = loop {
         if taken() {
-            break Ok(FlowExit::HandedOver);
+            break Ok(FlowExit::HandedOver {
+                skill_version: None,
+            });
         }
         let gave_up = if successor.exited() {
             FlowIssue::GaveUp {
@@ -597,7 +578,9 @@ async fn hand_over(home: &Path, exe: &Path) -> Result<FlowExit, FlowIssue> {
         };
         // 它退出之前的最后一次写可能正是接手
         break if taken() {
-            Ok(FlowExit::HandedOver)
+            Ok(FlowExit::HandedOver {
+                skill_version: None,
+            })
         } else {
             Err(gave_up)
         };
@@ -808,7 +791,7 @@ pub async fn run_install_online(
         .await;
         match result {
             Ok(exit) => {
-                end_announcer(announcer, exit);
+                end_announcer(announcer, &exit);
                 Ok(exit)
             }
             Err(e) => {
@@ -982,7 +965,7 @@ pub async fn continue_install(
 
             match result {
                 Ok(exit) => {
-                    end_announcer(announcer, exit);
+                    end_announcer(announcer, &exit);
                     Ok(exit)
                 }
                 Err(e) => {

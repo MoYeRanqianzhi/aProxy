@@ -101,6 +101,20 @@ pub(crate) async fn handle_install_cmd(args: InstallArgs) {
     if args.json && !args.check {
         return events::stream(install(args)).await;
     }
+    if !args.check && !args.abort && !args.skills_only && args.handover_from.is_none() {
+        // 非 JSON 的发起者也需要本轮的终态；接手的进程沿用它的标识，不另建观察者。
+        use aproxy::install::state::{OBSERVER, Observer};
+        return OBSERVER
+            .scope(
+                Observer {
+                    id: (std::process::id(), aproxy::watchdog::now_millis()),
+                    state: |_| {},
+                    progress: |_, _| {},
+                },
+                install(args),
+            )
+            .await;
+    }
     install(args).await;
 }
 
@@ -172,8 +186,16 @@ async fn install(args: InstallArgs) {
             aproxy::install::flow::continue_install(&home, &run_dir, args.handover_from).await;
         // 无指名的续作也有自己的调用者：转交后等最终退出码。指名接手者应尽早释放 staging 镜像。
         let result = match result {
-            Ok(aproxy::install::flow::FlowExit::HandedOver) if args.handover_from.is_none() => {
-                await_handover(&home).await
+            Ok(aproxy::install::flow::FlowExit::HandedOver { skill_version })
+                if args.handover_from.is_none() =>
+            {
+                let settings = aproxy::settings::load();
+                finish_handover(
+                    &home,
+                    skill_version.as_deref(),
+                    settings.download_proxy.as_deref(),
+                )
+                .await
             }
             other => other.map(|_| ()),
         };
@@ -716,7 +738,7 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
         proxy,
     )
     .await;
-    report_outcome(home, result, None).await;
+    report_outcome(home, result, None, proxy).await;
 }
 
 /// 安装结局的用户可见输出与退出码（三个安装入口共用）。**一律硬退**：
@@ -730,11 +752,12 @@ async fn report_outcome(
     home: &std::path::Path,
     result: Result<aproxy::install::flow::FlowExit, InstallFailure>,
     adopt: Option<&InstallArgs>,
+    download_proxy: Option<&str>,
 ) -> ! {
     let result = match result {
-        Ok(aproxy::install::flow::FlowExit::HandedOver) => {
+        Ok(aproxy::install::flow::FlowExit::HandedOver { skill_version }) => {
             events::say(text::handoff(terminal_lang()));
-            await_handover(home).await
+            finish_handover(home, skill_version.as_deref(), download_proxy).await
         }
         other => other.map(|_| ()),
     };
@@ -780,7 +803,20 @@ const HANDOVER_WAIT_SECS: u64 = aproxy::install::state::STALE_AFTER_SECS;
 /// 清场）或 phase 为 done。cleaning 的持锁与状态写入仍可能失败，不能把它当成成功；
 /// 等待者退出才删得掉的 Windows 旧镜像由接手者在写成 done 后重试。失败判据：phase=failed、
 /// 接手进程已死而安装未终结、等待超时。
-async fn await_handover(home: &std::path::Path) -> Result<(), InstallFailure> {
+async fn finish_handover(
+    home: &std::path::Path,
+    skill_version: Option<&str>,
+    download_proxy: Option<&str>,
+) -> Result<(), InstallFailure> {
+    if await_handover(home).await?
+        && let Some(version) = skill_version
+    {
+        aproxy::install::flow::update_installed_skills(home, version, download_proxy).await;
+    }
+    Ok(())
+}
+
+async fn await_handover(home: &std::path::Path) -> Result<bool, InstallFailure> {
     let mut owner = OwnerExit::default();
     wait_for_outcome(home, |pid| owner.observe(pid)).await
 }
@@ -833,18 +869,18 @@ impl OwnerExit {
 async fn wait_for_outcome(
     home: &std::path::Path,
     mut exited: impl FnMut(u32) -> Option<Option<u32>>,
-) -> Result<(), InstallFailure> {
+) -> Result<bool, InstallFailure> {
     use aproxy::install::state::{ExitEvidence, InstallPhase, load_in, state_path_in};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(HANDOVER_WAIT_SECS);
     loop {
         if events::take_outcome(home)? {
-            return Ok(());
+            return Ok(true);
         }
         match load_in(home).inspect(events::observe) {
             None if !state_path_in(home).exists() => {
                 // rename 可能恰在两次读取之间完成。
-                events::take_outcome(home)?;
-                return Ok(());
+                // 不存在也可能是 --abort 或老二进制清场，不能据此发布文档。
+                return events::take_outcome(home);
             }
             // 文件在但读不出（状态损坏）：不臆断，继续等到超时
             None => {}
@@ -855,7 +891,13 @@ async fn wait_for_outcome(
                             .try_with(|o| o.id == id)
                             .unwrap_or(false)
                     }) && exited(s.installer_pid).is_none() => {}
-                InstallPhase::Done => return Ok(()),
+                InstallPhase::Done => {
+                    return Ok(s.report_to.is_some_and(|id| {
+                        aproxy::install::state::OBSERVER
+                            .try_with(|o| o.id == id)
+                            .unwrap_or(false)
+                    }));
+                }
                 InstallPhase::Failed => {
                     return Err(match &s.last_error {
                         Some(reason) => InstallFailure::recorded(&s, reason.clone()),
@@ -947,7 +989,7 @@ async fn run_plan(
     let result =
         aproxy::install::flow::run_install(home, run_dir, &plan, skill_enabled, download_proxy)
             .await;
-    report_outcome(home, result, adopt).await;
+    report_outcome(home, result, adopt, download_proxy).await;
 }
 
 /// --abort：显式回滚（仅 swapping 前可完全回滚，此后只进不退）。

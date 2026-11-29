@@ -445,6 +445,9 @@ pub(super) fn take_over_in(
     }
     state.installer_pid = std::process::id();
     state.installer_version = Some(env!("CARGO_PKG_VERSION").into());
+    if !named && let Ok(id) = OBSERVER.try_with(|o| o.id) {
+        state.report_to = Some(id);
+    }
     save_in(home, state, lock)
 }
 

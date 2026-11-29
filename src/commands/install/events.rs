@@ -80,7 +80,7 @@ pub(super) fn take_outcome(home: &Path) -> Result<bool, aproxy::install::Install
     let state: InstallState = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     observe(&state);
     std::fs::remove_file(path).map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(state.phase == InstallPhase::Done && state.report_to == Some(id))
 }
 
 /// 收编只在镜像落位并完成交接后报告用户环境，其他安装结果的形状不变。

@@ -305,6 +305,61 @@ async fn continuation_fails_before_broadcast_with_foreground_instances() {
     );
 }
 
+/// 即使本地下载源立刻给出新文档，预检失败也不得动现有技能。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_docs_are_published_only_after_binary_installation() {
+    use std::io::Write;
+    let (h, from, bin) = fixture();
+    binary(&bin);
+    let (_p, _child) = instance(&h, &bin, false).await;
+    let cfg = h.path().join("instance.toml");
+    let valid = fs::read(&cfg).unwrap();
+    let file = "aproxy-cli/SKILL.md";
+    let manifest = |version, body: &[u8]| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "version": version,
+            "files": {file: {"size": body.len(),
+                "sha256": aproxy::install::download::sha256_bytes(body)}}
+        }))
+        .unwrap()
+    };
+    let root = h.path().join("skills");
+    fs::create_dir_all(root.join("aproxy-cli")).unwrap();
+    fs::write(root.join(file), b"old docs").unwrap();
+    fs::write(root.join("manifest.json"), manifest("0.1.0", b"old docs")).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("manifest.json", opts).unwrap();
+    zip.write_all(&manifest(env!("CARGO_PKG_VERSION"), b"new docs"))
+        .unwrap();
+    zip.start_file(file, opts).unwrap();
+    zip.write_all(b"new docs").unwrap();
+    let bytes = axum::body::Bytes::from(zip.finish().unwrap().into_inner());
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/{{asset}}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/aproxy-skills.zip",
+        axum::routing::get(move || async move { bytes }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    h.settings(&serde_json::json!({"watchdog":{"enabled":false},"update":{"download_chain":[{"url":url}],"skill_auto_update":true}}).to_string());
+    fs::write(&cfg, b"not_a_config_key = true").unwrap();
+    let args = ["install", "--from", from.to_str().unwrap()];
+    run(&h, &args, 3);
+    assert_eq!(fs::read(root.join(file)).unwrap(), b"old docs");
+    fs::write(&cfg, valid).unwrap();
+    let completed = run(&h, &args, 0);
+    assert_eq!(
+        fs::read(root.join(file)).unwrap(),
+        b"new docs",
+        "{completed:?}"
+    );
+    server.abort();
+}
+
 /// 无效 settings 在安装入口只是告警，但目标版本不能拿它去停掉仍在服务的实例。
 #[tokio::test]
 async fn install_precheck_failure_changes_nothing() {

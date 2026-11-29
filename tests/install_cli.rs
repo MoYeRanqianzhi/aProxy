@@ -728,7 +728,11 @@ fn private_install_causes_survive_handover_and_unknown_ids_fall_back() {
     use aproxy::install::{InstallFailure, reason::Cause, state::ExitEvidence};
     use aproxy_ipc::i18n::Lang;
     let h = TestHome::new();
-    let mut st = InstallState::new_marking("test", InstallSource::From);
+    let mut st = state::create_new_in(
+        h.path(),
+        InstallState::new_marking("test", InstallSource::From),
+    )
+    .unwrap();
     let failure =
         InstallFailure::because("install_unmanaged_instances", Cause::Unmanaged(vec![77]));
     state::fail_in(h.path(), &mut st, &failure);

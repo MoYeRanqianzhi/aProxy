@@ -408,11 +408,7 @@ mod tests {
     /// 会拒收或截断，整份 skill 可能加载失败。description 只写成单行（`description: …`）。
     #[test]
     fn shipped_skill_descriptions_fit_the_1024_character_limit() {
-        #[derive(serde::Deserialize)]
-        struct Header {
-            name: String,
-            description: String,
-        }
+        use yaml_rust2::{Yaml, YamlLoader};
 
         let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join(".agents/skills");
         let mut checked = Vec::new();
@@ -427,20 +423,36 @@ mod tests {
                 .strip_prefix("---\n")
                 .and_then(|doc| doc.split_once("\n---\n"))
                 .unwrap_or_else(|| panic!("{} 没有 front matter", doc_path.display()));
-            let header: Header = serde_yaml::from_str(front)
+            let docs = YamlLoader::load_from_str(front)
                 .unwrap_or_else(|e| panic!("{} 的 front matter 无效：{e}", doc_path.display()));
-            assert_eq!(std::ffi::OsStr::new(&header.name), dir.file_name());
-            assert!(
-                !header.description.trim().is_empty(),
-                "{}",
-                doc_path.display()
-            );
-            let description = front
+            let [Yaml::Hash(fields)] = docs.as_slice() else {
+                panic!(
+                    "{} 的 front matter 无效：必须恰好有一个 YAML 映射文档",
+                    doc_path.display()
+                );
+            };
+            let get_str = |key: &str| {
+                fields
+                    .get(&Yaml::String(key.to_owned()))
+                    .and_then(Yaml::as_str)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} 的 front matter 无效：{key} 必须是字符串",
+                            doc_path.display()
+                        )
+                    })
+            };
+            let name = get_str("name");
+            let description = get_str("description");
+            assert_eq!(std::ffi::OsStr::new(name), dir.file_name());
+            assert!(!description.trim().is_empty(), "{}", doc_path.display());
+            let raw_description = front
                 .lines()
                 .find_map(|line| line.strip_prefix("description:"))
                 .unwrap_or_else(|| panic!("{} 没有单行的 description", doc_path.display()))
                 .trim();
-            for text in [description, &header.description] {
+            // 引号、转义和折叠会改变长度；原文和解码后的正文分别受限。
+            for text in [raw_description, description] {
                 let chars = text.chars().count();
                 assert!(
                     chars <= 1024,
@@ -448,7 +460,7 @@ mod tests {
                     doc_path.display()
                 );
             }
-            checked.push(header.name);
+            checked.push(name.to_owned());
         }
         for name in ["aproxy", "aproxy-cli", "aproxy-format"] {
             assert!(checked.iter().any(|s| s == name), "{name}");

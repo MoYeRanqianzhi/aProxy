@@ -182,7 +182,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 # 放在这里既让 `cargo test` 拿得到，又让常规/release 构建完全不编译编码器。
 brotli = "9.0.0"
 # 用 YAML 解码发布文档的 front matter，而不是把引号和转义当作描述正文。
-serde_yaml = "0.9"
+yaml-rust2 = { version = "0.13", default-features = false }
 
 # release 优化：代理是网络 IO 密集型（转发时间花在等上游/等客户端，CPU 占比
 # 极低），speed 与 size 基本不冲突，可兼得：

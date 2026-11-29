@@ -224,10 +224,12 @@
       `APROXY_NO_AGENT_SKILLS` 关掉。四个提交审过合入（`8381f26c`..`54ba172b`）。合入后主代理：skill 分版本文件夹
       （aproxy-cli 与 aproxy-format 都有 `latest/`、`0.1.x/`、`0.1.x-to-0.2.x/`），写 0.1.x 文档与迁移指南、指路 skill
       的说明，README 写 npx 安装，脚本注释与提示，指路 skill 的 home 段落改成一行（非默认 home 那句原来插在句子中间）。
-    - t33（2026-11-29 启动，gpt-6.2-sol，任务书 `codex.local/t33-followups.md`）：A 把 t32 引入的 dev-dependency
-      `serde_yaml`（带出 `unsafe-libyaml`，RUSTSEC-2024-0449，review.yml 的 cargo-deny 会红）换成纯 safe Rust 的解析器；
-      B 把 `aproxy migrate` 的 `section` 改指 `0.1.x-to-0.2.x/`，代码与测试共用一份列表并加锚点测试（技能文字已按新值写）；
-      C 查清并修 t31 之后 Windows runner 上的两个失败，顺带 macOS 的端口竞态。合入后看 CI 再定 rc.1。
+    - t33（2026-11-29 至 11-30，gpt-6.2-sol，三轮 Revision）：做完，main 的 CI 与 Review 全绿（run 46284765117）。
+      A：测试依赖 `serde_yaml`（带出已停止维护的 `unsafe-libyaml`）换成 `yaml-rust2`（关默认特性）；Codex 先选的 `oneyaml`
+      发布两个月、下载约 2300 次，退回重做（`92126fef`）。B：`aproxy migrate` 的 `section` 改指 `0.1.x-to-0.2.x/`，文字、
+      JSON 与按 GitHub 规则核对文件和标题的测试共用一张表（`3a733cae`）。C：两轮诊断（`fc5dd418`、`0f2830a0`）查明
+      Windows Server 2025 上 DACL 与属主、标签等同一次查询会清掉 ACE 的继承标志，改为 DACL 单独查询、同口径校验
+      （`2c6612d2`，见记忆 windows-dacl-query）；macOS 端口竞态改为绑定端口 0。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

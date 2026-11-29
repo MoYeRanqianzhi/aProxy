@@ -56,3 +56,4 @@
 - [Launch provenance](memory/launch-provenance.md) -- Why one-start evidence belongs outside the spec even when an older binary receives it.
 - [Desktop card display context](memory/desktop-card-display-context.md) -- Why source-redacted run text still needs a matching desktop survey.
 - [Request poll stack](memory/request-poll-stack.md) -- Distinguish a Windows instance stack overflow during response delivery from a startup or clock race.
+- [Windows DACL query](memory/windows-dacl-query.md) -- Windows Server 2025 上 DACL 与属主、标签等放进同一次查询会清掉 ACE 的继承标志（ID）；DACL 必须单独查询、同口径比较

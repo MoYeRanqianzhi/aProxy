@@ -585,6 +585,17 @@ pub struct RestartEvent {
     pub ok: bool,
 }
 
+/// 退避队列的跨进程快照。进程内用单调时钟等候，只有交接用 Unix 毫秒。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingRetryRecord {
+    pub port: u16,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    pub failures: u32,
+    pub retry_at: u64,
+}
+
 /// 看护者记录（`run/watchdog.json`，一行 JSON）：谁在任、多久扫一次、最近一次扫描在什么
 /// 时候、最近重拉过谁。在任的看护者每个步进周期整份重写它；别的进程据此判断有没有看护者
 /// 在任（见 `watchdog_in_effect_in`），status 与界面据此展示。
@@ -608,6 +619,9 @@ pub struct WatchdogRecord {
     /// 最近 [`RESTARTS_KEPT`] 次重拉，旧的在前
     #[serde(default)]
     pub restarts: Vec<RestartEvent>,
+    /// 只在队列非空时写出，旧记录未携带队列时按空处理。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_retries: Vec<PendingRetryRecord>,
 }
 
 impl WatchdogRecord {
@@ -624,6 +638,7 @@ impl WatchdogRecord {
             created_at: now,
             last_scan_at: now,
             restarts: Vec::new(),
+            pending_retries: Vec::new(),
         }
     }
 

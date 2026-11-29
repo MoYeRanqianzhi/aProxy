@@ -630,6 +630,78 @@ fn release_asset_named_instance_is_adopted_respawned_and_force_stoppable() {
     );
 }
 
+/// 更换看护者后保留慢速重试，但已明确停止的实例不可被再拉起。
+#[test]
+fn replacement_watchdog_keeps_slow_retries() {
+    let ports = [free_port(), free_port()];
+    let h = TestHome::new();
+    let home = h.path();
+    let exe = built_exe();
+    let rt = runtime();
+    let log = home.join("first-watchdog.log");
+    let configs = ports.map(|p| home.join(format!("{p}.toml")));
+    let mut children = ports
+        .iter()
+        .zip(&configs)
+        .map(|(&p, cfg)| {
+            write_cfg(cfg, &format!("127.0.0.1:{p}"));
+            h.stop_on_drop(p);
+            let child = spawn_daemon_with(&h, &exe, cfg);
+            assert!(wait_daemon_ready(&rt, p, home));
+            child
+        })
+        .collect::<Vec<_>>();
+    let mut first = spawn_watchdog(&h, &exe, &log);
+    h.settings(r#"{"watchdog":{"enabled":true,"max_restarts":1}}"#);
+    assert!(
+        wait_for(Duration::from_secs(15), || ports.iter().all(|p| {
+            log_has(&log, &["Watchdog adopted instance", &p.to_string()])
+        })),
+        "{}",
+        read_text(&log)
+    );
+    for (child, cfg) in children.iter_mut().zip(&configs) {
+        std::fs::remove_file(cfg).unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+    }
+    let path = aproxy::watchdog::record_path_in(&home.join("run"));
+    let read = || serde_json::from_str::<serde_json::Value>(&read_text(&path)).unwrap_or_default();
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            read()["pending_retries"]
+                .as_array()
+                .is_some_and(|p| p.len() == 2)
+        }),
+        "{}\n{}",
+        read_text(&log),
+        read_text(&path)
+    );
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let stop = run_cli(&h, &exe, &["stop", &ports[1].to_string()]);
+    assert!(stop.status.success(), "{stop:?}");
+    for (p, cfg) in ports.iter().zip(&configs) {
+        write_cfg(cfg, &format!("127.0.0.1:{p}"));
+    }
+    // 不必真的等 300 秒；只拨快已经持久化的重试时刻，接任者走真实到期路径。
+    let mut record = read();
+    for retry in record["pending_retries"].as_array_mut().unwrap() {
+        assert!(retry["retry_at"].as_u64().unwrap() > aproxy::watchdog::now_millis() + 60_000);
+        retry["retry_at"] = aproxy::watchdog::now_millis().into();
+    }
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let log = home.join("next-watchdog.log");
+    let _second = spawn_watchdog(&h, &exe, &log);
+    assert!(
+        wait_daemon_ready(&rt, ports[0], home),
+        "{}",
+        read_text(&log)
+    );
+    assert!(!has_restore(home, ports[1]));
+    assert!(ipc_ping_in_dir(&rt, ports[1], home).is_err());
+}
+
 // ---------------------------------------------------------------------------
 // 8. 看护者重拉到新端口（改了配置端口但没 restart）：旧端口记录被清理，
 //    stop 新端口后不再复活（watchdog-01）

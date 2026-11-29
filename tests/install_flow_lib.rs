@@ -57,6 +57,32 @@ fn stale_install_state_has_exactly_one_successor() {
     assert_eq!(state::load_in(path).unwrap(), claimed);
 }
 
+/// 同版本的旧 staging 文件仍被占用时，只等短暂的共享冲突。
+#[cfg(windows)]
+#[test]
+fn staged_copy_retries_a_windows_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = TestHome::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let staging = aproxy::install::staging::staging_dir_in(h.path(), version);
+    std::fs::create_dir_all(&staging).unwrap();
+    let target = staging.join(aproxy::install::staging::binary_name());
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&target)
+        .unwrap();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        aproxy::install::staging::stage_from_in(h.path(), Path::new(common::APROXY), version)
+    });
+    assert_eq!(result.unwrap().path, target);
+}
+
 /// Windows 接力交棒：continue_install 返回 `HandedOver` 时状态文件**留给
 /// 接棒者**继续完成，命令返回 ≠ 完成——轮询等待其收敛（接棒者要做完整
 /// 交换 + 滚动重启，窗口给足 90s）。此前测试在交棒返回后立即断言状态

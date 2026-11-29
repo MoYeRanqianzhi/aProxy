@@ -276,6 +276,37 @@ async fn layouts_paths_links_and_formats_do_not_expand_the_install_surface() {
         "link"
     );
 }
+/// 中央目录预算也计入空目录和本来会忽略的项目。
+#[tokio::test]
+async fn zip_entry_budget_counts_directories_and_ignored_entries() {
+    let h = TestHome::new();
+    let host = host(&h);
+    let zip = |dirs| {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, body) in &members("extension")[..2] {
+            w.start_file(name, options).unwrap();
+            w.write_all(body).unwrap();
+        }
+        for i in 0..dirs {
+            let parent = if i % 2 == 0 { "assets" } else { "__MACOSX" };
+            w.add_directory(format!("{parent}/d{i}/"), options).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    };
+    host.package_check_file("at-limit.zip".into(), zip(1998))
+        .await
+        .unwrap();
+    let issue = check_error(
+        host.package_check_file("over-limit.zip".into(), zip(1999))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(issue.reason, "limit");
+    assert_eq!(issue.limit.as_deref(), Some("files"));
+    assert_eq!(issue.max, Some(2000));
+}
+
 /// 只变更两个头的对应字段，不生成巨型压缩样本；实际解压长度独立核验。
 #[tokio::test]
 async fn zip_headers_do_not_override_resource_and_content_checks() {

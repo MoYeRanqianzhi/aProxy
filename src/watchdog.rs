@@ -1183,11 +1183,18 @@ async fn respawn_instance(
     // 实测坑）。spawn_from_spec 只读注册表、不做 list_instances_in 那种验活清理：后者的副作用
     // 会在轮询里顺带删掉同注册表其他死实例的记录，其死亡事件随后被混合态误判为优雅退出、静默
     // 失去自动恢复（P6 死亡风暴实测）。新实例启动即死时立即返回，不空等到时限，退避照常推进。
+    let Some(launch) = cause.launch().restoring(&entry) else {
+        return Err(RespawnError::NoRecord);
+    };
+    if !matches!(crate::spec::read_restore_in(run_dir, port), Ok(Some(current)) if current == entry)
+    {
+        return Err(RespawnError::NoRecord);
+    }
     match crate::spawn::spawn_from_spec(
         home,
         &exe,
         &entry.spec,
-        &cause.launch(),
+        &launch,
         crate::spawn::READY_TIMEOUT,
     )
     .await

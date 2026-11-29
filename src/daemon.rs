@@ -226,7 +226,11 @@ impl ControlState {
 
     /// 写本实例的期望状态记录。已经收到过不带 `keep_restore` 的 shutdown 时不写，返回
     /// `Ok(false)`。
-    pub fn write_restore(&self, spec: &crate::spec::InstanceSpec) -> io::Result<bool> {
+    pub fn write_restore(
+        &self,
+        spec: &crate::spec::InstanceSpec,
+        claim: Option<&crate::spec::RestoreClaim>,
+    ) -> io::Result<bool> {
         let stopped = self
             .stop_requested
             .lock()
@@ -234,8 +238,12 @@ impl ControlState {
         if *stopped {
             return Ok(false);
         }
-        crate::spec::write_restore_in(std::path::Path::new(&self.run_dir), self.port(), spec)?;
-        Ok(true)
+        crate::spec::publish_restore_in(
+            std::path::Path::new(&self.run_dir),
+            self.port(),
+            spec,
+            claim,
+        )
     }
 
     /// 兑现不带 `keep_restore` 的 shutdown：记下「用户要它停下」，删掉期望状态记录。
@@ -2219,17 +2227,17 @@ mod tests {
 
         // 启动时写入
         let state = make();
-        assert!(state.write_restore(&spec).unwrap());
+        assert!(state.write_restore(&spec, None).unwrap());
         assert!(path.is_file());
         // stop：记录删掉，之后的写入被拒（启动途中收到 stop 的实例不会把记录写回来）
         state.forget_restore();
         assert!(!path.exists());
-        assert!(!state.write_restore(&spec).unwrap());
+        assert!(!state.write_restore(&spec, None).unwrap());
         assert!(!path.exists());
 
         // 带 keep_restore 的 shutdown 不走 forget_restore：经真实的请求处理验证
         let state = Arc::new(make());
-        assert!(state.write_restore(&spec).unwrap());
+        assert!(state.write_restore(&spec, None).unwrap());
         let (client, server) = tokio::io::duplex(4096);
         let handler = tokio::spawn(handle_conn(server, state.clone()));
         let line = IpcOp::STOP_KEEPING_RESTORE.request_line();

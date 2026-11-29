@@ -40,7 +40,10 @@ pub(crate) async fn handle_restore_cmd(
     }
     let exe = std::env::current_exe().expect("cannot locate the current executable");
     for entry in entries {
-        match restore_entry_in(home, &entry, &exe, &launch).await {
+        let Some(result) = restore_entry_in(home, &entry, &exe, &launch).await else {
+            continue;
+        };
+        match result {
             Restore::AlreadyRunning => {
                 say(json, restore_text::running(current(), &entry.port));
                 results.ok(&entry.port, "already_running", None);

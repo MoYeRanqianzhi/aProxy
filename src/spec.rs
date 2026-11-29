@@ -39,6 +39,9 @@ pub struct Launch {
     // 安装者只观察到上一个进程的版本；目标、ACK 收敛或回退究竟跑了哪个版本，以接收方自身为准。
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_version: Option<String>,
+    /// 恢复只授权拉起读到的那一代，不把授权写回可重放的规格。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreClaim>,
 }
 
 impl Launch {
@@ -48,6 +51,7 @@ impl Launch {
             reason: reason.into(),
             note: None,
             previous_version: None,
+            restore: None,
         }
     }
 
@@ -57,6 +61,15 @@ impl Launch {
             previous_version: previous.filter(|v| !v.is_empty()).map(str::to_owned),
             ..Self::new("upgrade")
         }
+    }
+
+    pub(crate) fn restoring(mut self, entry: &RestoreEntry) -> Option<Self> {
+        self.restore = Some(RestoreClaim {
+            port: entry.port.parse().ok()?,
+            written_at: entry.written_at,
+            generation: entry.generation,
+        });
+        Some(self)
     }
 
     /// 命令行与交接槽共用同一条界限，按 UTF-8 字节而不是字符计数。
@@ -117,6 +130,15 @@ impl InstanceSpec {
     }
 }
 
+/// 读到的原端口和代际；旧记录没有代际时仍比较它原有的写入时间。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreClaim {
+    port: u16,
+    written_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+}
+
 /// 期望状态记录的落盘形式。
 #[derive(Serialize, Deserialize)]
 struct RestoreRecord {
@@ -124,6 +146,8 @@ struct RestoreRecord {
     pub spec: InstanceSpec,
     /// 写下的时刻（Unix 毫秒）
     pub written_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
 }
 
 /// 交接文件的文件名后缀：`<纳秒>-<pid>.spec.json`。
@@ -228,6 +252,8 @@ pub struct RestoreEntry {
     pub spec: InstanceSpec,
     /// 写下的时刻（Unix 毫秒）
     pub written_at: u64,
+    /// 新记录以随机代际区分同一毫秒内的不同发布。
+    pub generation: Option<u64>,
 }
 
 /// 一条读不懂的记录：在哪、为什么。
@@ -256,14 +282,32 @@ pub(crate) fn restore_lock(run_dir: &Path) -> std::io::Result<crate::install::In
 
 /// 写（或覆盖）一个端口的期望状态记录。
 pub fn write_restore_in(run_dir: &Path, port: &str, spec: &InstanceSpec) -> std::io::Result<()> {
+    publish_restore_in(run_dir, port, spec, None).map(|_| ())
+}
+
+/// 与 stop 在同一把锁内比较原代际并发布新记录；这样即使恢复到了另一个端口也不会复活旧意图。
+pub(crate) fn publish_restore_in(
+    run_dir: &Path,
+    port: &str,
+    spec: &InstanceSpec,
+    claim: Option<&RestoreClaim>,
+) -> std::io::Result<bool> {
     let _lock = restore_lock(run_dir)?;
+    if let Some(claim) = claim
+        && !matches!(read_restore_in(run_dir, &claim.port.to_string()), Ok(Some(current))
+            if current.generation == claim.generation && current.written_at == claim.written_at)
+    {
+        return Ok(false);
+    }
     let record = RestoreRecord {
         schema: SCHEMA,
         spec: spec.clone(),
         written_at: now_millis(),
+        generation: Some(getrandom::u64().map_err(|e| std::io::Error::other(e.to_string()))?),
     };
     let json = serde_json::to_string(&record).expect("desired-state records must serialize");
-    crate::fsx::write_atomic_private(&restore_path_in(run_dir, port), json.as_bytes())
+    crate::fsx::write_atomic_private(&restore_path_in(run_dir, port), json.as_bytes())?;
+    Ok(true)
 }
 
 /// 删除一个端口的期望状态记录；没有时什么都不做。这是「用户要它停下」的落盘动作，只有
@@ -286,6 +330,7 @@ pub fn read_restore_in(run_dir: &Path, port: &str) -> Result<Option<RestoreEntry
         port: port.to_string(),
         spec: record.spec,
         written_at: record.written_at,
+        generation: record.generation,
     }))
 }
 
@@ -310,6 +355,7 @@ pub fn list_restore_in(run_dir: &Path) -> RestoreListing {
                 port,
                 spec: record.spec,
                 written_at: record.written_at,
+                generation: record.generation,
             }),
             // 清点与删除之间没有锁：记录恰在这一刻被 stop 删掉不算读不懂
             Err(Unreadable::Io(_)) if !path.exists() => {}

@@ -85,3 +85,41 @@ async fn launch_slot_and_fallback_are_compatible_across_writers() {
         );
     }
 }
+
+/// stop 落在拉起者读到记录之后时，尚未发布的子进程不得把该记录写回来。
+#[tokio::test]
+async fn stopped_restore_generation_cannot_be_published_by_a_late_child() {
+    let home = TestHome::new();
+    let port = common::free_port();
+    let port_str = port.to_string();
+    let run = home.path().join("run");
+    let spec = spec::capture(
+        None,
+        Overrides {
+            base_url: Some("http://localhost".into()),
+            listen_addr: Some(format!("127.0.0.1:{port}")),
+            ..Overrides::default()
+        },
+        &home.path().join("instance.log"),
+    );
+    spec::write_restore_in(&run, &port_str, &spec).unwrap();
+    let path = spec::restore_path_in(&run, &port_str);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let launch = serde_json::from_value(serde_json::json!({
+        "reason":"restore", "note":null,
+        "restore": {"port":port, "written_at":record["written_at"], "generation":record["generation"]}
+    })).unwrap();
+    let stop = home.cmd().args(["stop", &port_str]).output().unwrap();
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(!path.exists());
+    let result = spawn_from_spec(
+        home.path(),
+        &PathBuf::from(common::APROXY),
+        &spec,
+        &launch,
+        READY_TIMEOUT,
+    )
+    .await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(!path.exists());
+}

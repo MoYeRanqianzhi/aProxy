@@ -196,28 +196,14 @@ pub(crate) async fn serve_forever(
     // 信号订阅从握手一直保持到退出，避免从 starting 转入 serving 时漏掉终止通知。
     use futures_util::FutureExt as _;
     let stopping = stop_signal(stop_rx).shared();
-    if !state.config.formats.is_empty() {
-        let outcome = tokio::select! {
+    let mut outcome = if state.config.formats.is_empty() {
+        Some(Ok(()))
+    } else {
+        tokio::select! {
             result=state.handshake_formats()=>Some(result),
             _=stopping.clone()=>None,
-        };
-        if !matches!(outcome, Some(Ok(()))) {
-            if let Some(Err(error)) = &outcome
-                && let Err(e) =
-                    aproxy::spawn::publish_startup_failure(&daemon::run_dir(), &info, error)
-            {
-                tracing::warn!(error=%e,"could not save format startup diagnosis for observers");
-            }
-            state.retire_formats().await;
-            ipc_task.abort();
-            let _ = ipc_task.await;
-            daemon::remove_registry_files(&actual_addr);
-            if let Some(dir) = &state.spool_dir {
-                daemon::remove_spool_dir(dir);
-            }
-            return outcome.unwrap_or(Ok(())).map_err(ServeFailure::Format);
         }
-    }
+    };
 
     // 期望状态记录：后台实例到这里就算「应当在运行」，把拉起规格记下来。之后进程不在而
     // 记录还在（崩溃、断电、系统重启），restore 与看护者据此把它拉回来；只有 stop 删它。
@@ -227,16 +213,39 @@ pub(crate) async fn serve_forever(
     //
     // 必须写在发布 serving 之前，否则紧跟着的 restart 可能读不到记录。握手期间收到的 stop
     // 通过 write_restore 共用的锁阻止记录复活，不能用一次无锁的就绪检查代替它。
-    if let Some(mut spec) = spec {
+    if matches!(outcome, Some(Ok(())))
+        && let Some(mut spec) = spec
+    {
         if daemon::port_of(&listen_addr) == "0" {
             spec.pinned_port = port.parse().ok();
         }
-        match control.write_restore(&spec) {
-            Ok(_) => {}
+        match control.write_restore(&spec, launch.restore.as_ref()) {
+            Ok(true) => {}
+            Ok(false) => outcome = None,
+            Err(e) if launch.restore.is_some() => {
+                tracing::warn!(error = %e, "Failed to write the desired-state record");
+                outcome = None;
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "Could not write the desired-state record; proxy traffic is unaffected")
+                tracing::warn!(error = %e, "Could not write the desired-state record; proxy traffic is unaffected");
             }
         }
+    }
+
+    if !matches!(outcome, Some(Ok(()))) {
+        if let Some(Err(error)) = &outcome
+            && let Err(e) = aproxy::spawn::publish_startup_failure(&daemon::run_dir(), &info, error)
+        {
+            tracing::warn!(error=%e,"could not save format startup diagnosis for observers");
+        }
+        state.retire_formats().await;
+        ipc_task.abort();
+        let _ = ipc_task.await;
+        daemon::remove_registry_files(&actual_addr);
+        if let Some(dir) = &state.spool_dir {
+            daemon::remove_spool_dir(dir);
+        }
+        return outcome.unwrap_or(Ok(())).map_err(ServeFailure::Format);
     }
 
     state

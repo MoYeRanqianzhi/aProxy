@@ -1,58 +1,47 @@
 ---
 name: aproxy-cli-skill-versioning
-description: 改 aproxy-cli skill 或发大版本之前读——latest 直改、大版本才留存的版本化策略，两次例外，以及持续更新义务
+description: 改 skill、搬 skill 目录或发大版本之前读——skill 放在 .agents/skills、latest 放最新版、旧的不兼容版本各占一个目录、迁移指南单独一个目录，以及持续更新义务
 metadata:
   type: project
-  scope: .claude/skills/aproxy-cli/ 的全部文档；每次发版
+  scope: 仓库的 .agents/skills/ 下全部随版发布的 skill；每次发版
   status: active
-  last_verified: 2026-10-13
+  last_verified: 2026-11-29
 ---
 
-# aproxy-cli skill 版本化文档策略
+# skill 的位置与版本化
 
-skill 位置：`.claude/skills/aproxy-cli/`（项目内、git 管理）。
+## 位置（用户 2026-11-29 定）
 
-## 目录结构与版本策略（2026-09-07 用户定调）
+随版发布的 skill 放在仓库的 `.agents/skills/`（原来是 `.claude/skills/`）。Claude Code 以外的 harness 基本都从 `.agents`
+目录加载 skill，Claude Code 读 `.claude/skills`；仓库里只放一份，不复制。用户原话：「这只是一个移动位置任务而已，不要想的
+太复杂，当然确实对CI、打包、发布、下载等部分全都有些影响」。
 
-- 最新版文档在 `references/latest/`（commands / config-toml / settings-json / behaviors / clients /
-  troubleshooting / compatibility 七个分文件 + SKILL.md 导航）。
-- **小版本（0.1.x 内）直接修改 latest/ 下的文档**，不新建目录、不留存。
-- **只有大版本更替**（如 0.1 → 0.2、alpha → stable）才把整个 `latest/` 复制为
-  `references/<旧版本号>/` 留存，再重建 latest。目的：用户可能还在用旧版本，
-  旧版行为文档必须可查。
-- **每个留存版本一个 compatibility.md** 专门描述该版本大概兼容什么、与新版差异。
-- SKILL.md 的导航路径 `references/latest/` 不随版本变化（留存目录从 compatibility
-  链可达）。
+安装时 aProxy 把一个极简的指路 skill `aproxy` 装进用户级的 agent 目录（`~/.agents/skills/aproxy/` 与
+`~/.claude/skills/aproxy/`，可用参数关掉），里面只写 aProxy 的 home 与完整 skill 所在位置，让任何 agent 都找得到
+`<home>/skills/` 里的文档（任务 t32）。完整的 skill 仍装在 `<home>/skills/`，随 `aproxy install` 与二进制同版本更新；
+不往 agent 目录复制整份，免得多份副本与二进制版本对不上。`npx skills add` 也会同时装到这两处。
 
-**Why**：不是每个小版本都值得一份完整文档拷贝（膨胀且维护成本高）；但大版本
-行为断层会让持有旧二进制的用户查到错误行为。折中即「latest 直改 + 大版本留存」。
+## 版本目录（用户 2026-09-07 定，2026-11-29 修订）
 
-**0.1.0 例外（2026-10-04）**：alpha.17 → 0.1.0 **不**整份留存 references。依据是
-审查记录 `.agents/review/2026-10-04-0.1.0发布前-13维审查.md` 的决策 14 推荐 (b)：
-0.1.0 相对 alpha.17 没有使旧文档误导用户的行为断层。用户 2026-10-04
-答复「同意你的建议」，这一推荐随之生效。2026-10-06 起用户把 0.1.0 定为真正的第一版、
-alpha 不再支持：compatibility.md 只讲版本判定与「0.1.0 vs 开发线」的差异表，alpha 逐版
-差异已删（git 历史可查）；skill 全部改为英文并按 skill-creator 标准重写（AGENTS.md
-project_conventions）。
+- `references/latest/` 放最新版的文档；小版本直接改 latest。
+- 旧的不兼容版本各占一个目录，与 latest 同级：`references/0.1.0/`。内容取自对应 tag（`git show v0.1.0:`），不复制当时的
+  latest。0.1.0 的原文是中文，按 AGENTS.md 的 skill 标准重写成英文时只改语言与结构，不改它描述的行为。
+- 两个版本之间的迁移指南单独一个目录，与 latest、0.1.0 同级（`references/0.1.0-to-0.2.0/`）：迁移不是哪一个版本的
+  内容，是两个版本共有的。latest 里的版本对照（`compatibility/versions.md` 那张「On 0.1.0」表）随之移出或删掉。
+- 0.2 → 0.3 时照常判断有没有行为断层；有就把 0.2 的文档从 tag 取出放进 `references/0.2.x/`。
 
-**0.2.0 例外（计划 D-9，2026-10-11 主代理按推荐执行、已告知用户；2026-10-13 文档终审复核）**：0.1 → 0.2 也**不**留存
-`references/0.1.0/`。理由：
-- 0.1.0 用户装到的是随 0.1.0 发的那份 skill（脚本与 `install` 都取同 tag 的包）；
-- 字面复制现在的 latest 会归档错内容：`v0.1.0` tag 里的 skill 是中文旧版，现在的 latest 是英文，并含 0.1.0 之后的行为；
-- 0.1.x 不能原地升级，旧版文档只在迁移期有用。迁移期的错配由 compatibility.md 的「On 0.1.0」对照表加迁移与退回步骤覆盖。
-
-留存规则本身不变：0.2 → 0.3 时照常判断有没有行为断层；真要留存，内容必须取自对应 tag（`git show v<版本>:`），不能复制当时的 latest。
+此前的两次例外（0.1.0 不留存 alpha、2026-10-11 计划 D-9 的「0.2.0 不留存 0.1.0」）已被 2026-11-29 的决定取代：用户要求
+「latest里面放最新版本，旧的不兼容版本单独放不同文件夹」，0.1.0 的 `install --skills-only` 会装上 0.2.0 skill 的问题因此
+不处理（装到 0.1.0 的机器上也查得到 0.1.0 的文档）。
 
 ## 持续更新义务
 
-**How to apply**：后续任何改变 CLI 用法、配置字段、默认值、行为语义、错误文案
-的代码改动，同一提交（或紧随其后的提交）必须同步更新 `references/latest/` 对应
-文档；行为断层的大版本发布前执行「复制 latest → references/<版本>/」留存动作（例外见上）。
-skill 与代码不一致 = 文档缺陷，与测试红灯同级对待。
+**Why:** skill 是 agent 操作 aProxy 的依据，与代码不一致就会让 agent 做错事。
+**How to apply:** 改变 CLI 用法、配置字段、默认值、行为语义、错误文案的改动，同一提交或紧随其后的提交同步更新
+`references/latest/`。skill 与代码不一致按文档缺陷处理，与测试红灯同级。
 
-**Evidence:** 用户 2026-09-07 定调与 2026-10-04 答复（见上）；计划 `.agents/plan/release-0.2.0.md` 的 D-9；
-2026-10-13 文档终审对 compatibility.md「On 0.1.0」对照表的核对（对 HEAD 代码）。
-
-**Recheck when:** 用户改变版本化策略；0.2 → 0.3 发版前。
+**Evidence:** 用户 2026-09-07 定调；用户 2026-11-29 的几条消息（skill 换到 `.agents`、指路 skill 装进 `.agents` 与 `.claude`
+并可关掉、latest 与旧版本分目录、迁移指南单独一个目录、skills-only 不处理）。
+**Recheck when:** 用户改变版本化策略或 skill 位置；0.2 → 0.3 发版前。
 
 相关记忆：[[release-engineering]]（正式发布流程）。

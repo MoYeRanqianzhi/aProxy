@@ -44,8 +44,10 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::mem::{offset_of, size_of, size_of_val};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_INVALID_SECURITY_DESCR, ERROR_NOT_SUPPORTED};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_SECURITY_DESCR, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::{
         ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
         GetSecurityDescriptorControl, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION,
@@ -53,9 +55,10 @@ pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io:
         SE_DACL_AUTO_INHERITED, SetKernelObjectSecurity, SetSecurityDescriptorControl,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_DISPOSITION_INFO, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo, READ_CONTROL,
-        SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
+        DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, READ_CONTROL,
+        ReOpenFile, SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
     };
 
     let original = std::fs::OpenOptions::new()
@@ -89,7 +92,6 @@ pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io:
             ));
         }
     }
-    drop(original);
     let (mut control, mut revision) = (0, 0);
     // SAFETY: descriptor 独占系统返回的描述符；读出的控制位与版本写入栈上的变量。
     unsafe {
@@ -128,16 +130,53 @@ pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io:
                 },
             );
         }
-        // 若文件系统还是改了控制位或 ACE，就不写任何新内容。诊断只取 DACL 的 SDDL，
+        // 若文件系统还是改了控制位或 ACE，就不写任何新内容。SDDL 只输出 DACL，
         // 受托人保留 SID（或其 SDDL 简写），不读取账户名或文件内容。
-        let actual = Descriptor::from_file(&file, DACL_SECURITY_INFORMATION)?.dacl_sddl()?;
+        let readback = Descriptor::from_file(&file, DACL_SECURITY_INFORMATION)?;
+        let actual = readback.dacl_sddl()?;
         if actual != expected {
+            // 单看 SDDL 无法判断继承位是在查询描述符时丢的，还是在转成字符串时丢的。
+            // 同一源句柄上重读两种查询掩码，直接看 ACE 头的位；重读的 SDDL 只比较、不输出。
+            let describe = |d: Descriptor| {
+                let bits = d.dacl_bits()?;
+                let matches = d.dacl_sddl().map(|sddl| (sddl == expected, sddl == actual));
+                Ok::<_, std::io::Error>(format!("{bits}, sddl_matches_expected_actual={matches:?}"))
+            };
+            let copy_descriptor = descriptor.dacl_bits();
+            let source_full_reread = Descriptor::from_file(&original, security).and_then(describe);
+            let source_dacl_only =
+                Descriptor::from_file(&original, DACL_SECURITY_INFORMATION).and_then(describe);
+            // 用 dacl_sddl(path) 的打开方式重读同一个文件对象，而不是再按路径找一次。
+            // SAFETY: original 仍开着；成功时返回独立的句柄，交给 File 关闭。
+            let reopened = unsafe {
+                ReOpenFile(
+                    original.as_raw_handle() as _,
+                    READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                )
+            };
+            let source_backup_open = if reopened == INVALID_HANDLE_VALUE {
+                Err(std::io::Error::last_os_error())
+            } else {
+                // SAFETY: 已排除失败返回值，且这里独占新句柄。
+                let reopened = unsafe { std::fs::File::from_raw_handle(reopened as _) };
+                Descriptor::from_file(&reopened, DACL_SECURITY_INFORMATION).and_then(describe)
+            };
+            let temp_dacl_only = readback.dacl_bits();
             let error = std::io::Error::from_raw_os_error(ERROR_INVALID_SECURITY_DESCR as i32);
             return Err(std::io::Error::new(
                 error.kind(),
-                format!("{error}; DACL SDDL readback (expected={expected:?}, actual={actual:?})"),
+                format!(
+                    "{error}; DACL SDDL readback (expected={expected:?}, actual={actual:?}); \
+                     DACL bits (source_control_at_read=0x{control:04x}, \
+                     copy_descriptor={copy_descriptor:?}, source_full_reread={source_full_reread:?}, \
+                     source_dacl_only={source_dacl_only:?}, source_backup_open={source_backup_open:?}, \
+                     temp_dacl_only={temp_dacl_only:?})"
+                ),
             ));
         }
+        drop(original);
         file.write_all(bytes)?;
         file.sync_all()?;
 
@@ -439,6 +478,37 @@ impl Descriptor {
             let sddl = wide_to_string(text);
             LocalFree(text as _);
             Ok(sddl)
+        }
+    }
+
+    /// 控制位与每个 ACE 的原始标志位（按 ACL 中的顺序），不经 SDDL，也不读取 ACE 条件等数据。
+    fn dacl_bits(&self) -> std::io::Result<String> {
+        use windows_sys::Win32::Security::{
+            ACE_HEADER, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        };
+        let (mut control, mut revision) = (0, 0);
+        let (mut present, mut defaulted, mut acl) = (0, 0, std::ptr::null_mut());
+        // SAFETY: self 持有描述符及其 ACL；GetAce 返回有效项的地址，只读每项共有的头部。
+        unsafe {
+            if GetSecurityDescriptorControl(self.0, &mut control, &mut revision) == 0
+                || GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if present == 0 || acl.is_null() {
+                return Ok(format!("control=0x{control:04x}, ace_flags_hex=none"));
+            }
+            let mut flags = Vec::with_capacity(usize::from((*acl).AceCount));
+            for index in 0..u32::from((*acl).AceCount) {
+                let mut ace = std::ptr::null_mut();
+                if GetAce(acl, index, &mut ace) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                flags.push((*ace.cast::<ACE_HEADER>()).AceFlags);
+            }
+            Ok(format!(
+                "control=0x{control:04x}, ace_flags_hex={flags:02x?}"
+            ))
         }
     }
 

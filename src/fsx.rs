@@ -39,27 +39,26 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_with(path, bytes, true)
 }
 
-/// 原子改写已有的文件，逐项保留原 DACL，不让目录继承或 ACL 合并改变许可。
+/// 原子改写已有的文件；写入前验证 DACL、属主、主组、完整性标签和资源属性均保留。
 #[cfg(windows)]
 pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::mem::{offset_of, size_of, size_of_val};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_SECURITY_DESCR, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
-    };
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_SECURITY_DESCR, ERROR_NOT_SUPPORTED};
     use windows_sys::Win32::Security::{
-        ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
-        GetSecurityDescriptorControl, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, SCOPE_SECURITY_INFORMATION, SE_DACL_AUTO_INHERIT_REQ,
-        SE_DACL_AUTO_INHERITED, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+        ACE_HEADER, ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        SCOPE_SECURITY_INFORMATION, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED,
+        SE_DACL_PRESENT, SE_DACL_PROTECTED, SetKernelObjectSecurity, SetSecurityDescriptorControl,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, READ_CONTROL,
-        ReOpenFile, SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
+        DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_DISPOSITION_INFO, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo, READ_CONTROL,
+        SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
     };
+
+    const DACL_STATE: u16 = SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
 
     let original = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -70,45 +69,37 @@ pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io:
             ERROR_NOT_SUPPORTED as i32,
         ));
     }
+    // Windows Server 2025（GitHub Actions 46279302055）：同一句柄上，查询属主、主组、DACL、
+    // 标签和资源属性这五项会清掉 DACL ACE 的 INHERITED_ACE；仅查询 DACL 则保留。必须分开取。
+    let dacl = Descriptor::from_file(&original, DACL_SECURITY_INFORMATION)?;
+    let expected = dacl.dacl_sddl()?;
+    let control = dacl.control()?;
     // 只复制 DACL 不一定保留权限：OWNER RIGHTS 看文件属主，条件 ACE 也可能用到资源属性。
-    let security = OWNER_SECURITY_INFORMATION
+    let metadata = OWNER_SECURITY_INFORMATION
         | GROUP_SECURITY_INFORMATION
-        | DACL_SECURITY_INFORMATION
         | LABEL_SECURITY_INFORMATION
         | ATTRIBUTE_SECURITY_INFORMATION;
-    let descriptor = Descriptor::from_file(&original, security)?;
-    let expected = descriptor.dacl_sddl()?;
+    let other = Descriptor::from_file(&original, metadata)?;
     // 中央访问策略也会限制读取；不能在没有 ACCESS_SYSTEM_SECURITY 的情况下复制它。
     let scope = Descriptor::from_file(&original, SCOPE_SECURITY_INFORMATION)?;
-    let (mut present, mut defaulted, mut acl) = (0, 0, std::ptr::null_mut());
-    // SAFETY: 非空 acl 指向 scope 持有的 ACL；在 scope 释放前只读其头部。
-    unsafe {
-        if GetSecurityDescriptorSacl(scope.0, &mut present, &mut acl, &mut defaulted) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if !acl.is_null() && (*acl).AceCount != 0 {
-            return Err(std::io::Error::from_raw_os_error(
-                ERROR_NOT_SUPPORTED as i32,
-            ));
-        }
+    if scope
+        .aces(AclKind::Sacl)?
+        .is_some_and(|aces| !aces.is_empty())
+    {
+        return Err(std::io::Error::from_raw_os_error(
+            ERROR_NOT_SUPPORTED as i32,
+        ));
     }
-    let (mut control, mut revision) = (0, 0);
-    // SAFETY: descriptor 独占系统返回的描述符；读出的控制位与版本写入栈上的变量。
-    unsafe {
-        if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // 内核写入时只在请求位同时置位时保留 AUTO_INHERITED；请求位本身不会存入文件。
-        // 不走 SetSecurityInfo：它会重算继承，改变从别处复制或移来时留下的继承项。
-        if control & SE_DACL_AUTO_INHERITED != 0
-            && SetSecurityDescriptorControl(
-                descriptor.0,
-                SE_DACL_AUTO_INHERIT_REQ,
-                SE_DACL_AUTO_INHERIT_REQ,
-            ) == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+
+    // 内核写入时只在请求位同时置位时保留 AUTO_INHERITED；请求位本身不会存入文件。
+    // 不走 SetSecurityInfo：它会重算继承，改变从别处复制或移来时留下的继承项。
+    // SAFETY: dacl 独占系统返回的描述符，可以设置请求位。
+    if control & SE_DACL_AUTO_INHERITED != 0
+        && unsafe {
+            SetSecurityDescriptorControl(dacl.0, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ)
+        } == 0
+    {
+        return Err(std::io::Error::last_os_error());
     }
 
     // 受保护的空 DACL：在装上原文件的许可前，不能打开数据句柄。SYSTEM 和管理员也不另给 ACE。
@@ -119,61 +110,63 @@ pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io:
     )?;
     let handle = file.as_raw_handle() as _;
     let result = (|| {
-        // SAFETY: handle 是带 WRITE_DAC / WRITE_OWNER 的临时文件句柄，descriptor 仍有效。
-        if unsafe { SetKernelObjectSecurity(handle, security, descriptor.0) } == 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(
-                if error.raw_os_error() == Some(ERROR_INVALID_SECURITY_DESCR as i32) {
-                    std::io::Error::new(error.kind(), format!("SetKernelObjectSecurity: {error}"))
-                } else {
-                    error
-                },
-            );
+        // 先装属主等元数据，最后才用原 DACL 放开临时文件；两份描述符各自只供对应的掩码使用。
+        for (security, descriptor) in [(metadata, &other), (DACL_SECURITY_INFORMATION, &dacl)] {
+            // SAFETY: handle 是带 WRITE_DAC / WRITE_OWNER 的临时文件句柄，descriptor 仍有效。
+            if unsafe { SetKernelObjectSecurity(handle, security, descriptor.0) } == 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(
+                    if error.raw_os_error() == Some(ERROR_INVALID_SECURITY_DESCR as i32) {
+                        std::io::Error::new(
+                            error.kind(),
+                            format!("SetKernelObjectSecurity: {error}"),
+                        )
+                    } else {
+                        error
+                    },
+                );
+            }
         }
-        // 若文件系统还是改了控制位或 ACE，就不写任何新内容。SDDL 只输出 DACL，
-        // 受托人保留 SID（或其 SDDL 简写），不读取账户名或文件内容。
+
+        // 读回用与源文件相同的查询掩码。除 SDDL 外，还逐项比较 ACE 字节，防止转换漏掉原始标志位。
         let readback = Descriptor::from_file(&file, DACL_SECURITY_INFORMATION)?;
         let actual = readback.dacl_sddl()?;
-        if actual != expected {
-            // 单看 SDDL 无法判断继承位是在查询描述符时丢的，还是在转成字符串时丢的。
-            // 同一源句柄上重读两种查询掩码，直接看 ACE 头的位；重读的 SDDL 只比较、不输出。
-            let describe = |d: Descriptor| {
-                let bits = d.dacl_bits()?;
-                let matches = d.dacl_sddl().map(|sddl| (sddl == expected, sddl == actual));
-                Ok::<_, std::io::Error>(format!("{bits}, sddl_matches_expected_actual={matches:?}"))
+        let actual_control = readback.control()?;
+        let expected_aces = dacl.aces(AclKind::Dacl)?;
+        let actual_aces = readback.aces(AclKind::Dacl)?;
+        if actual != expected
+            || (control ^ actual_control) & DACL_STATE != 0
+            || actual_aces != expected_aces
+        {
+            let flags = |aces: Option<Vec<&[u8]>>| {
+                aces.map(|aces| {
+                    aces.iter()
+                        .map(|ace| ace[offset_of!(ACE_HEADER, AceFlags)])
+                        .collect::<Vec<_>>()
+                })
             };
-            let copy_descriptor = descriptor.dacl_bits();
-            let source_full_reread = Descriptor::from_file(&original, security).and_then(describe);
-            let source_dacl_only =
-                Descriptor::from_file(&original, DACL_SECURITY_INFORMATION).and_then(describe);
-            // 用 dacl_sddl(path) 的打开方式重读同一个文件对象，而不是再按路径找一次。
-            // SAFETY: original 仍开着；成功时返回独立的句柄，交给 File 关闭。
-            let reopened = unsafe {
-                ReOpenFile(
-                    original.as_raw_handle() as _,
-                    READ_CONTROL,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    FILE_FLAG_BACKUP_SEMANTICS,
-                )
-            };
-            let source_backup_open = if reopened == INVALID_HANDLE_VALUE {
-                Err(std::io::Error::last_os_error())
-            } else {
-                // SAFETY: 已排除失败返回值，且这里独占新句柄。
-                let reopened = unsafe { std::fs::File::from_raw_handle(reopened as _) };
-                Descriptor::from_file(&reopened, DACL_SECURITY_INFORMATION).and_then(describe)
-            };
-            let temp_dacl_only = readback.dacl_bits();
+            let expected_flags = flags(expected_aces);
+            let actual_flags = flags(actual_aces);
             let error = std::io::Error::from_raw_os_error(ERROR_INVALID_SECURITY_DESCR as i32);
             return Err(std::io::Error::new(
                 error.kind(),
                 format!(
                     "{error}; DACL SDDL readback (expected={expected:?}, actual={actual:?}); \
-                     DACL bits (source_control_at_read=0x{control:04x}, \
-                     copy_descriptor={copy_descriptor:?}, source_full_reread={source_full_reread:?}, \
-                     source_dacl_only={source_dacl_only:?}, source_backup_open={source_backup_open:?}, \
-                     temp_dacl_only={temp_dacl_only:?})"
+                     DACL bits (expected_control=0x{control:04x}, actual_control=0x{actual_control:04x}, \
+                     expected_ace_flags_hex={expected_flags:02x?}, actual_ace_flags_hex={actual_flags:02x?})"
                 ),
+            ));
+        }
+        let readback = Descriptor::from_file(&file, metadata)?;
+        // 这个掩码只取 SACL 的标签和资源属性；无 SACL 与没有这两类 ACE 在这里等价。
+        if !other.same_owner_and_group(&readback)?
+            || other.aces(AclKind::Sacl)?.unwrap_or_default()
+                != readback.aces(AclKind::Sacl)?.unwrap_or_default()
+        {
+            let error = std::io::Error::from_raw_os_error(ERROR_INVALID_SECURITY_DESCR as i32);
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("{error}; owner/group/label/attribute readback"),
             ));
         }
         drop(original);
@@ -408,6 +401,12 @@ unsafe impl Send for Descriptor {}
 unsafe impl Sync for Descriptor {}
 
 #[cfg(windows)]
+enum AclKind {
+    Dacl,
+    Sacl,
+}
+
+#[cfg(windows)]
 impl Descriptor {
     pub(crate) fn from_sddl(sddl: &str) -> std::io::Result<Self> {
         use windows_sys::Win32::Security::Authorization::{
@@ -481,35 +480,76 @@ impl Descriptor {
         }
     }
 
-    /// 控制位与每个 ACE 的原始标志位（按 ACL 中的顺序），不经 SDDL，也不读取 ACE 条件等数据。
-    fn dacl_bits(&self) -> std::io::Result<String> {
-        use windows_sys::Win32::Security::{
-            ACE_HEADER, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-        };
+    fn control(&self) -> std::io::Result<u16> {
+        use windows_sys::Win32::Security::GetSecurityDescriptorControl;
         let (mut control, mut revision) = (0, 0);
+        // SAFETY: self 持有有效描述符；控制位与版本写入栈上的变量。
+        if unsafe { GetSecurityDescriptorControl(self.0, &mut control, &mut revision) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(control)
+    }
+
+    /// 只比较 GetAce 返回的项，不把 ACL 的空闲空间或头部保留位当成 ACE 数据。
+    /// None 表示不存在或为 NULL 的 ACL，与存在但没有 ACE 的空 ACL 有别。
+    fn aces(&self, kind: AclKind) -> std::io::Result<Option<Vec<&[u8]>>> {
+        use windows_sys::Win32::Security::{
+            ACE_HEADER, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl,
+        };
+        let get = match kind {
+            AclKind::Dacl => GetSecurityDescriptorDacl,
+            AclKind::Sacl => GetSecurityDescriptorSacl,
+        };
         let (mut present, mut defaulted, mut acl) = (0, 0, std::ptr::null_mut());
-        // SAFETY: self 持有描述符及其 ACL；GetAce 返回有效项的地址，只读每项共有的头部。
+        // SAFETY: self 持有描述符及其 ACL；GetAce 返回有效项的地址，AceSize 是该项的
+        // 字节数（含 ACE_HEADER）。片段只读，且借用期不超过 self。
         unsafe {
-            if GetSecurityDescriptorControl(self.0, &mut control, &mut revision) == 0
-                || GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted) == 0
-            {
+            if get(self.0, &mut present, &mut acl, &mut defaulted) == 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if present == 0 || acl.is_null() {
-                return Ok(format!("control=0x{control:04x}, ace_flags_hex=none"));
+                return Ok(None);
             }
-            let mut flags = Vec::with_capacity(usize::from((*acl).AceCount));
+            let mut aces = Vec::with_capacity(usize::from((*acl).AceCount));
             for index in 0..u32::from((*acl).AceCount) {
                 let mut ace = std::ptr::null_mut();
                 if GetAce(acl, index, &mut ace) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                flags.push((*ace.cast::<ACE_HEADER>()).AceFlags);
+                aces.push(std::slice::from_raw_parts(
+                    ace.cast::<u8>(),
+                    usize::from((*ace.cast::<ACE_HEADER>()).AceSize),
+                ));
             }
-            Ok(format!(
-                "control=0x{control:04x}, ace_flags_hex={flags:02x?}"
-            ))
+            Ok(Some(aces))
         }
+    }
+
+    fn same_owner_and_group(&self, other: &Self) -> std::io::Result<bool> {
+        use windows_sys::Win32::Security::{
+            EqualSid, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        };
+        for get in [
+            GetSecurityDescriptorOwner as unsafe extern "system" fn(_, _, _) -> _,
+            GetSecurityDescriptorGroup,
+        ] {
+            let (mut left, mut right) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let mut defaulted = 0;
+            // SAFETY: 两份描述符有效；取出的非空 SID 均借自描述符，只读且不会存到这一作用域外。
+            unsafe {
+                if get(self.0, &mut left, &mut defaulted) == 0
+                    || get(other.0, &mut right, &mut defaulted) == 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if left != right
+                    && (left.is_null() || right.is_null() || EqualSid(left, right) == 0)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn create_new_file(
@@ -929,6 +969,56 @@ mod tests {
         write_atomic(&path, b"{}").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_write_preserves_label_and_resource_attributes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::{
+            ATTRIBUTE_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, SetKernelObjectSecurity,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, b"old").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+            .open(&path)
+            .unwrap();
+        // 标签与属性都放进源文件，分别查到一条 ACE 才算布置成功，不能只比较两个空列表。
+        let values =
+            Descriptor::from_sddl(r#"S:(ML;;NW;;;LW)(RA;;;;;WD;("class",TS,0x0,"fixture"))"#)
+                .unwrap();
+        // SAFETY: file 持有 WRITE_OWNER 与 WRITE_DAC；values 在安装期间有效。
+        let set = unsafe {
+            SetKernelObjectSecurity(
+                file.as_raw_handle() as _,
+                LABEL_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION,
+                values.0,
+            )
+        };
+        assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+        let before = [LABEL_SECURITY_INFORMATION, ATTRIBUTE_SECURITY_INFORMATION].map(|info| {
+            let descriptor = Descriptor::from_file(&file, info).unwrap();
+            assert_eq!(descriptor.aces(AclKind::Sacl).unwrap().unwrap().len(), 1);
+            (info, descriptor)
+        });
+        drop(file);
+
+        write_atomic_preserving_acl(&path, b"new").unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        for (info, original) in before {
+            let edited = Descriptor::from_file(&file, info).unwrap();
+            assert_eq!(
+                edited.aces(AclKind::Sacl).unwrap(),
+                original.aces(AclKind::Sacl).unwrap()
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
     /// 私有写：Windows 上目标文件的 DACL 只有当前用户、SYSTEM、Administrators 三项，且不继承；

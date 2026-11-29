@@ -70,7 +70,7 @@ fn changing_an_external_config_keeps_its_protected_dacl() {
         format!("base_url = \"https://api.example.com\"\napi_key = \"{SECRET}\"\n"),
     )
     .unwrap();
-    let acl = std::process::Command::new("powershell.exe")
+    let acl = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .env("APROXY_TEST_ACL_PATH", &file)
         .arg(concat!(

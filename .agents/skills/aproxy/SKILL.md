@@ -16,9 +16,7 @@ there. Read the one the task needs before running aproxy commands:
 | Judge whether a format program, theme or extension is safe | `aproxy-audit-format/`, `aproxy-audit-theme/`, `aproxy-audit-extension/` |
 | Report a new danger signal to the aProxy project | `aproxy-contribute-security/SKILL.md` |
 
-The home is `~/.aproxy` (`%USERPROFILE%\.aproxy` on Windows), or the absolute path in the
-environment variable `APROXY_HOME` when it is set. So by default the skills are in
-`~/.aproxy/skills/`.
+The home is `~/.aproxy` (`%USERPROFILE%\.aproxy` on Windows), or the absolute path in the environment variable `APROXY_HOME` when it is set. So by default the skills are in `~/.aproxy/skills/`.
 
 When that directory is missing or you cannot read files there:
 

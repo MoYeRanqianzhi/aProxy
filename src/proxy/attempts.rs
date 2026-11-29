@@ -67,6 +67,7 @@ pub(super) fn classify(
     result: ForwardResult,
     rules: &[(usize, &CompiledRetryRule)],
     override_max: Option<u32>,
+    secrets: &aproxy_ipc::redact::Secrets,
 ) -> Outcome {
     match result {
         ForwardResult::NetworkError(failure, partial_head) => Outcome::Retry {
@@ -85,7 +86,8 @@ pub(super) fn classify(
             body,
             disk_scan,
         } => {
-            let failed = needs_retry_response(attempt, &status, &raw_headers, &body, &disk_scan);
+            let failed =
+                needs_retry_response(attempt, &status, &raw_headers, &body, &disk_scan, secrets);
             let response = UpstreamResponse {
                 status,
                 headers,
@@ -773,6 +775,7 @@ pub(super) async fn run_attempts(
             result,
             if forward { &[] } else { &rules },
             override_max,
+            state.history.secrets(),
         );
         let mut voted_by = None;
         let mut explicit_reroute = None;
@@ -1381,13 +1384,25 @@ mod tests {
 
     #[test]
     fn success_is_delivered() {
-        let out = classify(1, response(200, r#"{"id":"msg_1"}"#), &[], None);
+        let out = classify(
+            1,
+            response(200, r#"{"id":"msg_1"}"#),
+            &[],
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Deliver(r) if r.status == 200));
     }
 
     #[test]
     fn error_status_and_error_content_are_retried() {
-        let out = classify(1, response(503, "overloaded"), &[], None);
+        let out = classify(
+            1,
+            response(503, "overloaded"),
+            &[],
+            None,
+            &Default::default(),
+        );
         assert!(matches!(
             out,
             Outcome::Retry { ref failure, .. }
@@ -1402,6 +1417,7 @@ mod tests {
             ),
             &[],
             None,
+            &Default::default(),
         );
         // 状态码是成功的，失败在体里：记的是另一个码
         assert!(matches!(
@@ -1431,6 +1447,7 @@ mod tests {
                 ),
                 &[(1, &limit)],
                 None,
+                &Default::default(),
             );
             assert!(
                 matches!(
@@ -1449,23 +1466,47 @@ mod tests {
         let limit = rule(None, 3);
         let rules = [(1, &limit)];
         for attempt in 1..3 {
-            let out = classify(attempt, response(404, "not found"), &rules, None);
+            let out = classify(
+                attempt,
+                response(404, "not found"),
+                &rules,
+                None,
+                &Default::default(),
+            );
             assert!(matches!(out, Outcome::Retry { .. }), "第 {attempt} 次");
         }
-        let out = classify(3, response(404, "not found"), &rules, None);
+        let out = classify(
+            3,
+            response(404, "not found"),
+            &rules,
+            None,
+            &Default::default(),
+        );
         assert!(matches!(
             out,
             Outcome::Exhausted { response, failure, rule: Some(1) }
                 if response.status == 404 && failure.status == Some(404)
         ));
         // 计数口径是尝试序号：已经超过上限的尝试同样停
-        let out = classify(7, response(404, "not found"), &rules, None);
+        let out = classify(
+            7,
+            response(404, "not found"),
+            &rules,
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Exhausted { .. }));
         // 没有规则时不封顶
-        let out = classify(13, response(404, "not found"), &[], None);
+        let out = classify(
+            13,
+            response(404, "not found"),
+            &[],
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Retry { .. }));
         // 规则不改变成功的响应
-        let out = classify(9, response(200, "{}"), &rules, None);
+        let out = classify(9, response(200, "{}"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Deliver(_)));
     }
 
@@ -1479,19 +1520,25 @@ mod tests {
         let rules = [(2, &exempt_429), (3, &only_404), (5, &wide)];
 
         // 429 命中豁免：永远重试，不落到宽规则上
-        let out = classify(50, response(429, "slow down"), &rules, None);
+        let out = classify(
+            50,
+            response(429, "slow down"),
+            &rules,
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Retry { .. }));
         // 404 命中第二条：第 1 次就停
-        let out = classify(1, response(404, "nope"), &rules, None);
+        let out = classify(1, response(404, "nope"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Exhausted { rule: Some(3), .. }));
         // 其余状态码落到宽规则：第 2 次停
-        let out = classify(1, response(500, "boom"), &rules, None);
+        let out = classify(1, response(500, "boom"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Retry { .. }));
-        let out = classify(2, response(500, "boom"), &rules, None);
+        let out = classify(2, response(500, "boom"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Exhausted { rule: Some(5), .. }));
         // 200 但内容是错误：状态码是 200，同样按规则匹配
         let body = r#"{"type":"error","error":{"type":"overloaded_error"}}"#;
-        let out = classify(2, response(200, body), &rules, None);
+        let out = classify(2, response(200, body), &rules, None, &Default::default());
         assert!(matches!(
             out,
             Outcome::Exhausted { rule: Some(5), ref failure, .. } if failure.code == "upstream_error_body"
@@ -1501,14 +1548,14 @@ mod tests {
     #[test]
     fn local_spool_failures_end_the_request() {
         assert!(matches!(
-            classify(1, ForwardResult::TooLarge, &[], None),
+            classify(1, ForwardResult::TooLarge, &[], None, &Default::default()),
             Outcome::TooLarge
         ));
         assert!(matches!(
             classify(
                 1,
                 ForwardResult::SpoolFailed(StorageOp::WriteResponse, "disk full".into()),
-                &[], None
+                &[], None, &Default::default()
             ),
             Outcome::SpoolFailed(StorageOp::WriteResponse, e) if e == "disk full"
         ));

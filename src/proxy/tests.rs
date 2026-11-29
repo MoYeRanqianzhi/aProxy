@@ -618,7 +618,7 @@ fn preview_of_binary_shows_hex_not_mojibake() {
     // zstd magic 开头的压缩体（真实日志中出现过）
     let mut zstd_like = vec![0x28, 0xb5, 0x2f, 0xfd];
     zstd_like.extend((0..200u8).map(|i| i.wrapping_mul(37)));
-    let p = preview_body(&zstd_like, 500, zstd_like.len());
+    let p = preview_body(&zstd_like, 500, zstd_like.len(), &Default::default());
     assert!(p.contains("binary or compressed"), "{p}");
     assert!(p.contains("28 b5 2f fd"), "hex 应含 zstd magic: {p}");
     assert!(!p.contains('\u{FFFD}'), "不应输出替换符: {p}");
@@ -627,13 +627,13 @@ fn preview_of_binary_shows_hex_not_mojibake() {
 #[test]
 fn preview_of_text_is_plain_and_truncated() {
     let text = "上游过载：请稍后重试".repeat(50);
-    let p = preview_body(text.as_bytes(), 100, text.len());
+    let p = preview_body(text.as_bytes(), 100, text.len(), &Default::default());
     assert!(p.contains("上游过载"), "{p}");
     assert!(p.contains("truncated"), "{p}");
     // 正常 JSON 错误体
     let json = br#"{"type":"error","error":{"type":"overloaded"}}"#;
     assert_eq!(
-        preview_body(json, 500, json.len()),
+        preview_body(json, 500, json.len(), &Default::default()),
         String::from_utf8_lossy(json)
     );
 }
@@ -643,7 +643,12 @@ fn preview_byte_count_is_the_response_size_not_the_snapshot_size() {
     // 磁盘模式回归：喂进来的是 1 KiB 头部快照，字节数必须报**响应真实大小**
     //（spool 长度），否则日志会把 10 MB 的响应说成 1 KiB，误导排障
     let snapshot = "上游过载：请稍后重试".repeat(60); // > limit，触发截断分支
-    let p = preview_body(snapshot.as_bytes(), 100, 10 * 1024 * 1024);
+    let p = preview_body(
+        snapshot.as_bytes(),
+        100,
+        10 * 1024 * 1024,
+        &Default::default(),
+    );
     assert!(p.contains("truncated"), "{p}");
     assert!(
         p.contains("10485760 bytes total"),
@@ -655,7 +660,7 @@ fn preview_byte_count_is_the_response_size_not_the_snapshot_size() {
     );
     // 二进制分支同样按真实大小口径
     let bin = [0x28u8, 0xb5, 0x2f, 0xfd].repeat(500);
-    let p = preview_body(&bin, 500, 7_000_000);
+    let p = preview_body(&bin, 500, 7_000_000, &Default::default());
     assert!(p.contains("7000000 bytes"), "{p}");
 }
 
@@ -945,7 +950,13 @@ fn compressed_error_json_with_200_is_retried() {
     let payload = br#"{"type":"error","error":{"type":"overloaded_error"}}"#;
     let headers = headers_with_encoding("gzip");
     assert!(
-        should_retry_response(1, &StatusCode::OK, &headers, &gzip_bytes(payload)),
+        should_retry_response(
+            1,
+            &StatusCode::OK,
+            &headers,
+            &gzip_bytes(payload),
+            &Default::default()
+        ),
         "gzip 压缩的错误 JSON（HTTP 200）必须判定为需重试"
     );
     // 反向锚定：同一份 payload 不压缩时本就命中——证明样本有效，断言不是恒真
@@ -954,7 +965,8 @@ fn compressed_error_json_with_200_is_retried() {
             1,
             &StatusCode::OK,
             &reqwest::header::HeaderMap::new(),
-            payload
+            payload,
+            &Default::default(),
         ),
         "未压缩的同一 payload 必须命中（样本有效性锚点）"
     );
@@ -973,14 +985,20 @@ fn brotli_cloudflare_404_page_is_retried_and_readable() {
     let mut headers = headers_with_encoding("br");
     headers.insert(reqwest::header::CONTENT_TYPE, "text/html".parse().unwrap());
     assert!(
-        should_retry_response(1, &StatusCode::NOT_FOUND, &headers, &compressed),
+        should_retry_response(
+            1,
+            &StatusCode::NOT_FOUND,
+            &headers,
+            &compressed,
+            &Default::default()
+        ),
         "404 必须重试"
     );
 
     // 修复目标本身：预览必须读得出正文（此前只剩 hex 摘要）
     let decoded =
         crate::decode::for_inspection(Some("br"), &compressed).expect("br 应可解码（检查副本）");
-    let preview = preview_body(&decoded, 500, decoded.len());
+    let preview = preview_body(&decoded, 500, decoded.len(), &Default::default());
     assert!(
         preview.contains("404 Not Found"),
         "预览应含 404 页正文，实际: {preview}"
@@ -996,7 +1014,8 @@ fn uncompressed_responses_are_judged_without_decoding() {
         1,
         &StatusCode::OK,
         &reqwest::header::HeaderMap::new(),
-        plain
+        plain,
+        &Default::default(),
     ));
 }
 

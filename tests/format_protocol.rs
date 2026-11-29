@@ -4870,6 +4870,35 @@ async fn forward_http_status_is_counted_only_once() {
     }
 }
 
+/// 日志既不能留下完整凭据，也不能留下预览截断点前的凭据前缀。
+#[tokio::test]
+async fn upstream_error_body_preview_redacts_credentials() {
+    const SECRET: &str = "fixture-credential-for-upstream";
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    let app = axum::Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            format!("preview {SECRET}{}{SECRET}", "a".repeat(450)),
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = format!(
+        "api_key='{SECRET}'\nlog_file='preview.log'\n[[retry.rules]]\nstatus=[401]\nmax_attempts=1\n"
+    );
+    let (client, url) = running(&home, up, &cfg);
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    response.bytes().await.unwrap();
+    let logs = std::fs::read_to_string(home.path().join("preview.log")).unwrap();
+    let preview = logs
+        .lines()
+        .find(|line| line.contains("Error response preview"))
+        .unwrap();
+    assert!(!preview.contains("fixture-cred"), "{preview}");
+    assert_eq!(preview.matches("<secret>").count(), 2, "{preview}");
+}
+
 /// 一个程序的 stop 即使别的字段合法，也不能从非法 delay 中抢救出来；改用下一票并记录 invalid_output。
 #[tokio::test]
 async fn decide_invalid_delay_discards_vote_and_counts_invalid_output() {

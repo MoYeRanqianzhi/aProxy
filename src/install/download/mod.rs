@@ -11,11 +11,10 @@
 //! - 变体（desktop / headless）：每个渠道都按 [`DownloadCtx::variant`] 取对应的
 //!   产物——GitHub 资产与 binstall 地址用 `aproxy-headless-` 前缀，npm 用
 //!   `@meowo/aproxy-headless-<平台>` 包，cargo 编译加 `--no-default-features`。
-//! - 校验矩阵（信任锚）：github=sha256 强校验（release 附 .sha256）；
-//!   npm=registry integrity（sha512）强校验；url 模板=弱档（能拼出
-//!   `.sha256` 则验，否则提示「非官方镜像、未校验」后接受）；
-//!   cargo-binstall=模板 checksum（有则验）；cargo(build)=crates.io
-//!   checksum + 本地编译自证。
+//! - GitHub 要求发布资产的 `.sha256`；npm 先验 registry 的 `dist.integrity`（SHA-512），
+//!   缺失时用 `dist.shasum`（SHA-1）。URL 模板与 cargo-binstall 比对取得的 `.sha256`；
+//!   npm 两种摘要均缺失或这两个通道没有取得 sidecar 时，记录未独立校验后继续。
+//!   cargo(build) 信任 crates.io 提供的源码并本地编译；落位前仍会试跑二进制的 `--version`。
 //! - **下载代理与请求代理绝对分离**（用户定调）：`settings.download_proxy`
 //!   与 CLI --download-proxy 仅管 install 下载，config.toml 的 `proxy`
 //!   是上游请求转发。两者都未配置时 reqwest 自然回退环境变量。
@@ -645,9 +644,7 @@ pub async fn fetch_artifact(
             let r = match step {
                 ChainStep::Github => github::fetch(ctx, artifact, &dest).await,
                 ChainStep::Npm => npmpkg::fetch(ctx, artifact, &dest).await,
-                ChainStep::Binstall => crates::fetch(ctx, artifact, &dest)
-                    .await
-                    .map_err(Into::into),
+                ChainStep::Binstall => crates::fetch(ctx, artifact, &dest).await,
                 ChainStep::Cargo => crates::fetch_build(ctx, artifact, &dest)
                     .await
                     .map_err(Into::into),
@@ -704,9 +701,7 @@ fn scrub_url(value: &mut String) {
     }
 }
 
-/// url 模板通道：填充模板下载产物；能拼出 `<产物url>.sha256` 则强校验，
-/// 否则弱档接受（调用方由 sha256 是否为占位可知——此处直接在无校验文件时
-/// 计算实际 sha256 并如实返回，信任锚 = 用户自己选择的源）。
+/// URL 模板通道下载产物，有校验文件时比对；否则记录未独立校验。
 async fn fetch_url_template(
     ctx: &DownloadCtx,
     template: &str,
@@ -715,8 +710,21 @@ async fn fetch_url_template(
 ) -> Result<Fetched, super::InstallFailure> {
     let url = ctx.fill_template(template, artifact);
     download_to(&ctx.client, &url, dest, artifact).await?;
-    // 弱档校验尝试：<url>.sha256 拼得出且下载成功 → 比对
-    let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
+    let sum = optional_sha256(ctx, &url, artifact, dest).await?;
+    Ok(Fetched {
+        path: dest.to_path_buf(),
+        sha256: sum,
+        source: "url",
+    })
+}
+
+/// URL 模板与 binstall 的校验文件都不是所有发布都提供；缺失可以继续，不匹配不行。
+async fn optional_sha256(
+    ctx: &DownloadCtx,
+    url: &str,
+    artifact: Artifact,
+    dest: &Path,
+) -> Result<String, super::InstallFailure> {
     let sum = crate::install::staging::hash_for_install(dest)?;
     match ctx
         .client
@@ -746,18 +754,17 @@ async fn fetch_url_template(
                 ));
             }
         }
-        None => {
-            tracing::warn!(
-                asset,
-                "unofficial URL-template source: artifact not independently verified"
-            );
-        }
+        None => warn_unverified(ctx, artifact),
     }
-    Ok(Fetched {
-        path: dest.to_path_buf(),
-        sha256: sum,
-        source: "url",
-    })
+    Ok(sum)
+}
+
+fn warn_unverified(ctx: &DownloadCtx, artifact: Artifact) {
+    let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
+    tracing::warn!(
+        asset,
+        "unofficial URL-template source: artifact not independently verified"
+    );
 }
 
 #[cfg(test)]

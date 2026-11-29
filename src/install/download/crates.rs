@@ -2,7 +2,7 @@
 //! （.crate 源码本地编译）。共享 .crate 获取与解包底座。
 //!
 //! - **binstall 通道**：下载 `.crate` → 读 `[package.metadata.binstall]`
-//!   模板（pkg-url/pkg-fmt，缺省按本仓库资产命名兜底）→ 下载预编译二进制。
+//!   模板（pkg-url/pkg-fmt，缺省按本仓库资产命名兜底）→ 下载预编译二进制并尝试比对 `.sha256`。
 //!   诚实局限（计划定调）：模板大多仍指向 GitHub Releases——国内经常退化
 //!   为 github 链（失败无害，链条继续）；对 skill 不可用（调用方跳过）。
 //! - **cargo 通道**：`.crate` 解包 → `cargo build --release`（用户工具链，
@@ -32,9 +32,7 @@ async fn fetch_and_unpack_crate(ctx: &DownloadCtx, dest_dir: &Path) -> Result<Pa
             Artifact::Binary,
         )
         .await?;
-        // crates.io checksum：下载 URL 本身即信任锚（官方 CDN）；
-        // .crate 的 sha512 随 API 元数据分发——此处直接以 CDN 内容为准
-        //（与 cargo 工具链同一信任级别）
+        // `.crate` 直接信任官方 CDN 返回的内容，此处没有另查 registry 的摘要。
         let f = std::fs::File::open(&tgz).map_err(|e| Issue::CrateOpen { e: e.to_string() })?;
         let gz = flate2::read::GzDecoder::new(f);
         let mut archive = tar::Archive::new(gz);
@@ -59,9 +57,13 @@ use std::path::PathBuf;
 /// 无模板时按本仓库命名兜底（`aproxy-<target><binary-ext>`，pkg-fmt=bin）。
 /// 模板只描述带界面的默认产物：装无界面版本时一律按本仓库命名取
 /// `aproxy-headless-<target><binary-ext>`。
-pub async fn fetch(ctx: &DownloadCtx, artifact: Artifact, dest: &Path) -> Result<Fetched, Issue> {
+pub async fn fetch(
+    ctx: &DownloadCtx,
+    artifact: Artifact,
+    dest: &Path,
+) -> Result<Fetched, super::super::InstallFailure> {
     if artifact != Artifact::Binary {
-        return Err(Issue::BinstallSkip);
+        return Err(Issue::BinstallSkip.into());
     }
     let work = dest.parent().unwrap().join("binstall-work");
     let _ = std::fs::remove_dir_all(&work);
@@ -88,11 +90,11 @@ pub async fn fetch(ctx: &DownloadCtx, artifact: Artifact, dest: &Path) -> Result
         ),
     };
     super::download_to(&ctx.client, &url, dest, Artifact::Binary).await?;
-    let sum = crate::install::staging::hash_for_install(dest)?;
+    let sum = super::optional_sha256(ctx, &url, artifact, dest).await;
     let _ = std::fs::remove_dir_all(&work);
     Ok(Fetched {
         path: dest.to_path_buf(),
-        sha256: sum,
+        sha256: sum?,
         source: "cargo-binstall",
     })
 }

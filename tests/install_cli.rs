@@ -360,6 +360,43 @@ async fn skill_docs_are_published_only_after_binary_installation() {
     server.abort();
 }
 
+/// 镜像未提供 integrity 时，错误的 dist.shasum 仍须在解包与自证前被拒绝。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn npm_download_checks_dist_shasum_without_integrity() {
+    let h = TestHome::new();
+    h.settings(r#"{"watchdog":{"enabled":false},"update":{"download_chain":["npm"]}}"#);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let registry = format!("http://{}", listener.local_addr().unwrap());
+    fs::write(h.path().join(".npmrc"), format!("registry={registry}")).unwrap();
+    let version = "99.0.0";
+    let metadata = serde_json::json!({"versions": {version: {"dist":{
+        "tarball":format!("{registry}/binary.tgz"),
+        "shasum":"0000000000000000000000000000000000000000"
+    }}}});
+    let app = axum::Router::new()
+        .route(
+            "/binary.tgz",
+            axum::routing::get(|| async { "not a tarball" }),
+        )
+        .fallback(move || async move { axum::Json(metadata) });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let out = h
+        .cmd()
+        .env(aproxy_ipc::home::USER_DIR_ENV, h.path())
+        .args(["install", version, "--no-skills", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        events(&out).last().unwrap()["error"]["code"],
+        "install_checksum_mismatch",
+        "{out:?}"
+    );
+    assert!(!swap::bin_path_in(h.path()).exists());
+    server.abort();
+}
+
 /// 无效 settings 在安装入口只是告警，但目标版本不能拿它去停掉仍在服务的实例。
 #[tokio::test]
 async fn install_precheck_failure_changes_nothing() {

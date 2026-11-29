@@ -320,7 +320,7 @@ pub async fn fetch(
                 ));
             }
         } else {
-            super::warn_unverified(ctx, artifact);
+            super::warn_unverified(ctx, artifact, "npm");
         }
         // 平台包只提供二进制；skill 从主包提取整个 zip，留给清单解包器核对。
         match artifact {

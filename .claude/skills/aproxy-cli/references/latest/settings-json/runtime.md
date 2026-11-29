@@ -68,8 +68,11 @@ the skill files), `{target}` (the Rust target triple) and `{variant}` (the CPU s
 empty; it says nothing about desktop or headless, which `{asset}` already carries). A mirror should
 host both builds of a release: an install can fall back from the desktop build to the headless one
 when the desktop build does not run. When
-`<url>.sha256` exists the download is checked against it; otherwise it is accepted with the warning
-`unofficial URL-template source: artifact not independently verified`.
+`<url>.sha256` exists the download is checked against it and a mismatch fails the install; otherwise
+it is accepted with the warning `the download source published no checksum for this artifact; it was
+installed without independent verification` (`source=url`). The same warning appears when a
+cargo-binstall download has no `.sha256` next to it or the npm registry lists neither
+`dist.integrity` nor `dist.shasum`.
 
 ```json
 {

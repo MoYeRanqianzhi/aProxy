@@ -710,7 +710,7 @@ async fn fetch_url_template(
 ) -> Result<Fetched, super::InstallFailure> {
     let url = ctx.fill_template(template, artifact);
     download_to(&ctx.client, &url, dest, artifact).await?;
-    let sum = optional_sha256(ctx, &url, artifact, dest).await?;
+    let sum = optional_sha256(ctx, &url, artifact, dest, "url").await?;
     Ok(Fetched {
         path: dest.to_path_buf(),
         sha256: sum,
@@ -724,6 +724,7 @@ async fn optional_sha256(
     url: &str,
     artifact: Artifact,
     dest: &Path,
+    source: &str,
 ) -> Result<String, super::InstallFailure> {
     let sum = crate::install::staging::hash_for_install(dest)?;
     match ctx
@@ -754,16 +755,19 @@ async fn optional_sha256(
                 ));
             }
         }
-        None => warn_unverified(ctx, artifact),
+        None => warn_unverified(ctx, artifact, source),
     }
     Ok(sum)
 }
 
-fn warn_unverified(ctx: &DownloadCtx, artifact: Artifact) {
+/// URL 模板、cargo-binstall 取不到 `.sha256`，或 npm 的元数据两种摘要都没有时调用：产物照装，
+/// 但没有一份独立于下载内容本身的摘要可比，日志如实说明来源（`source` 取渠道名）。
+fn warn_unverified(ctx: &DownloadCtx, artifact: Artifact, source: &str) {
     let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
     tracing::warn!(
         asset,
-        "unofficial URL-template source: artifact not independently verified"
+        source,
+        "the download source published no checksum for this artifact; it was installed without independent verification"
     );
 }
 

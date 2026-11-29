@@ -90,7 +90,7 @@ pub async fn fetch(
         ),
     };
     super::download_to(&ctx.client, &url, dest, Artifact::Binary).await?;
-    let sum = super::optional_sha256(ctx, &url, artifact, dest).await;
+    let sum = super::optional_sha256(ctx, &url, artifact, dest, "cargo-binstall").await;
     let _ = std::fs::remove_dir_all(&work);
     Ok(Fetched {
         path: dest.to_path_buf(),

@@ -4,7 +4,6 @@ rem
 rem WHY ASCII: cmd parses batch files with the active OEM code page; UTF-8
 rem Chinese comments/strings get mis-tokenized even after `chcp 65001`
 rem (byte-level line-splitting artifacts, observed on Win11 26200). The
-rem architecture and probe errors are decoded by PowerShell instead. The
 rem primary installers with localized output are scripts/install.ps1 and
 rem scripts/install.sh - use those unless PowerShell is unavailable.
 rem
@@ -137,8 +136,7 @@ if /i "!ARCH!"=="AMD64" set "ASSET=aproxy-x86_64-pc-windows-msvc.exe"
 if /i "!ARCH!"=="x86" set "ASSET=aproxy-i686-pc-windows-msvc.exe"
 if /i "!ARCH!"=="ARM64" set "ASSET=aproxy-aarch64-pc-windows-msvc.exe"
 if defined ASSET goto :asset_selected
-set "BOOTSTRAP_ERROR_VALUE=!ARCH!"
-call :bootstrap_error "5peg5rOV6K+G5Yir6L+Z5Y+w5py65Zmo55qE5aSE55CG5Zmo5p625p6E77yIezB977yJ77yM5rKh5pyJ5a6J6KOF5Lu75L2V5Lic6KW/44CC"
+echo Cannot recognize this machine's processor architecture ^(!ARCH!^). Nothing was installed. 1>&2
 exit /b 1
 :asset_selected
 set "BASE=https://github.com/%REPO%/releases/download/%TAG%"
@@ -239,18 +237,11 @@ endlocal
 exit /b 0
 
 :legacy_asset_unavailable
-set "BOOTSTRAP_ERROR_VALUE=!ARCH!"
-call :bootstrap_error "djAuMS54IOayoeacieWPkeW4g+i/meenjeaetuaehO+8iHswfe+8ieeahOeJiOacrO+8jOayoeacieWuieijheS7u+S9leS4nOilv+OAgg=="
+echo v0.1.x has no release for this architecture ^(!ARCH!^). Nothing was installed. 1>&2
 goto :staging_failed
 
 :cannot_run
-set "BOOTSTRAP_ERROR_VALUE=!ASSET!"
-call :bootstrap_error "5LiL6L2955qEIGFwcm94eSDlnKjov5nlj7DmnLrlmajkuIrov5DooYzkuI3kuobvvIh7MH3vvInvvIzmsqHmnInlronoo4Xku7vkvZXkuJzopb/jgII="
+echo The downloaded aproxy cannot run on this machine ^(!ASSET!^). Nothing was installed. 1>&2
 :staging_failed
 rd /s /q "!TMP_DIR!" 2>nul
 exit /b 1
-
-:bootstrap_error
-rem UTF-8 message template in base64; keep the substitution out of the PowerShell command.
-powershell -NoProfile -Command "$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%~1')) -f $env:BOOTSTRAP_ERROR_VALUE; $before=[Console]::OutputEncoding; try { [Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Error.WriteLine($text) } finally { [Console]::OutputEncoding=$before }"
-exit /b

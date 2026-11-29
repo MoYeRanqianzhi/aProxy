@@ -177,7 +177,7 @@ pub(super) fn inbound_rejection_response(
             Terminal::inbound_origin_rejected(origin)
         }
         InboundRejection::CrossSite(site) => {
-            tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, sec_fetch_site = %site, "{}", super::failure_text::cross_site(aproxy_ipc::i18n::Lang::En, site));
+            tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, sec_fetch_site = %site, "Inbound request rejected: a page on another site sent no Origin; request was not forwarded");
             Terminal::inbound_cross_site(site)
         }
     };

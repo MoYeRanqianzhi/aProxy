@@ -356,7 +356,9 @@ proxy = 'http://proxy-user:private-password@localhost:8080'
 async fn implicit_default_can_be_created_but_external_target_needs_windows_acknowledgement() {
     use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, Fault, InstanceOps};
     let home = TestHome::new();
-    let elsewhere = TestHome::new();
+    let elsewhere = TestHome::unborn();
+    // 由创建时就受保护的父目录继承，不依赖测试机临时目录的 DACL。
+    aproxy::fsx::secure_home_in(elsewhere.path()).unwrap();
     let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
     let patch = || -> Vec<Edit> {
         serde_json::from_value(json!([{"op":"set","key":"base_url","value":"http://127.0.0.1:9"}]))
@@ -393,7 +395,15 @@ async fn implicit_default_can_be_created_but_external_target_needs_windows_ackno
         id: alias.target.id,
     };
     #[cfg(windows)]
-    let inherited = aproxy::fsx::dacl_sddl(&external).unwrap();
+    let inherited = {
+        let dacl = aproxy::fsx::dacl_sddl(&external).unwrap();
+        assert!(dacl.starts_with("D:(A;ID;"), "{dacl}");
+        assert!(
+            dacl.split('(').skip(1).all(|ace| ace.starts_with("A;ID;")),
+            "{dacl}"
+        );
+        dacl
+    };
     let v = host.validate_config(t.clone(), patch()).await.unwrap();
     assert_eq!(v.external_acl, cfg!(windows));
     assert_eq!(

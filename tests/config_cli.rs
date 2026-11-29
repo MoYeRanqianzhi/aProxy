@@ -93,6 +93,63 @@ fn changing_an_external_config_keeps_its_protected_dacl() {
     assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
 }
 
+/// 从受保护的目录继承而来的 ACE 仍是继承项；写回不能把它们变成显式许可。
+#[cfg(windows)]
+#[test]
+fn changing_an_external_config_keeps_its_inherited_dacl() {
+    let home = TestHome::new();
+    for (auto_inherited, prefix) in [(false, "D:(A;ID;"), (true, "D:AI(A;ID;")] {
+        let outside = TestHome::unborn();
+        aproxy::fsx::secure_home_in(outside.path()).unwrap();
+        let file = write_config(
+            &outside,
+            "outside.toml",
+            &format!("api_key = \"{SECRET}\"\n"),
+        );
+        if auto_inherited {
+            // 即使继承项相同，系统显式重算继承时也会置 AI；两种状态都要原样保留。
+            let acl = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .env("APROXY_LANG", "en")
+                .env("APROXY_TEST_ACL_PATH", &file)
+                .arg(concat!(
+                    "$ErrorActionPreference='Stop'; ",
+                    "$acl=[IO.File]::GetAccessControl($env:APROXY_TEST_ACL_PATH); ",
+                    "$acl.SetAccessRuleProtection($true,$false); ",
+                    "$acl.SetAccessRuleProtection($false,$false); ",
+                    "[IO.File]::SetAccessControl($env:APROXY_TEST_ACL_PATH,$acl)"
+                ))
+                .output()
+                .unwrap();
+            assert!(acl.status.success(), "{}", text(&acl.stderr));
+        }
+        let expected = aproxy::fsx::dacl_sddl(&file).unwrap();
+        assert!(expected.starts_with(prefix), "{expected}");
+        assert!(
+            expected
+                .split('(')
+                .skip(1)
+                .all(|ace| ace.starts_with("A;ID;")),
+            "{expected}"
+        );
+
+        let out = config(&home, &file, &["set", "disk_cache", "false"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("disk_cache = false")
+        );
+        assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
+
+        let out = config(&home, &file, &["unset", "disk_cache"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let changed = std::fs::read_to_string(&file).unwrap();
+        assert!(!changed.contains("disk_cache") && changed.contains(SECRET));
+        assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
+    }
+}
+
 /// 值的写法：字符串类型的键收原文，以引号开头时按字面量解析；其余的键只收 TOML 值。
 #[test]
 fn text_keys_take_raw_text_and_other_keys_take_toml() {

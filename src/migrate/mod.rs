@@ -58,6 +58,30 @@ const MANUAL: &[&str] = &[
     "heartbeat_transform",
 ];
 
+// 文本、JSON 和文档链接检查共用一张表，Issue 不能指定表外的小节。
+macro_rules! issue_sections {
+    ($($name:ident => $link:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+        enum Section {
+            $(#[serde(rename = $link)] $name),+
+        }
+        impl Section {
+            fn link(self) -> &'static str {
+                match self { $(Self::$name => $link),+ }
+            }
+
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$name),+];
+        }
+    };
+}
+
+issue_sections! {
+    SettingsKeys => "0.1.x-to-0.2.x/renamed-keys.md#settingsjson-keys-renamed-in-020",
+    ConfigKeys => "0.1.x-to-0.2.x/renamed-keys.md#config-keys-renamed-in-020",
+    ConvertingFiles => "0.1.x-to-0.2.x/migrate.md#converting-the-files-with-aproxy-migrate",
+}
+
 /// 文件类型由发现入口决定，不靠扩展名猜：别名可以指向任意文件名。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -68,10 +92,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn section(self) -> &'static str {
+    fn section(self) -> Section {
         match self {
-            Self::Settings => "compatibility/renamed-keys.md#settingsjson-keys-renamed-in-020",
-            Self::Config => "compatibility/renamed-keys.md#config-keys-renamed-in-020",
+            Self::Settings => Section::SettingsKeys,
+            Self::Config => Section::ConfigKeys,
         }
     }
     fn errors(self, src: &str, path: &Path) -> Vec<Diagnostic> {
@@ -216,8 +240,15 @@ pub struct Issue {
     pub line: Option<u32>,
     /// 按输出读者的语言生成，不包含用户的值。
     pub message: String,
-    /// 说明手工取舍的兼容性文档小节。
-    pub section: &'static str,
+    /// 说明手工取舍的迁移文档小节。
+    section: Section,
+}
+
+impl Issue {
+    /// 与机器文档使用同一小节链接，让两种输出都能指到手工处理的说明。
+    pub fn section(&self) -> &'static str {
+        self.section.link()
+    }
 }
 
 struct Plan {
@@ -794,6 +825,67 @@ fn toml_move(table: &mut dyn TableLike, old: &str, new: &str, value: &Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 报告里的引用相对于 skill 的 references，且要指到文档里的 ATX 标题而不是代码示例。
+    #[test]
+    fn issue_sections_link_to_shipped_migration_headings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".agents/skills/aproxy-cli/references")
+            .canonicalize()
+            .unwrap();
+        for section in Section::ALL {
+            let link = section.link();
+            let (file, anchor) = link.split_once('#').unwrap();
+            let path = root
+                .join(file)
+                .canonicalize()
+                .unwrap_or_else(|e| panic!("{link}: {e}"));
+            assert!(path.starts_with(&root) && !anchor.is_empty(), "{link}");
+            let doc = std::fs::read_to_string(path).unwrap();
+            let mut fence = None;
+            let found = doc.lines().any(|line| {
+                let trimmed = line.trim_start_matches(' ');
+                if line.len() - trimmed.len() > 3 {
+                    return false;
+                }
+                if let Some(&mark @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+                    let count = trimmed.bytes().take_while(|&b| b == mark).count();
+                    if count >= 3 {
+                        match fence {
+                            None => fence = Some((mark, count)),
+                            Some((open, len))
+                                if open == mark
+                                    && len <= count
+                                    && trimmed[count..].trim().is_empty() =>
+                            {
+                                fence = None;
+                            }
+                            _ => {}
+                        }
+                        return false;
+                    }
+                }
+                let title = trimmed.trim_start_matches('#');
+                if fence.is_some() || !(1..=6).contains(&(trimmed.len() - title.len())) {
+                    return false;
+                }
+                let Some(title) = title.strip_prefix(' ') else {
+                    return false;
+                };
+                let title = title.trim();
+                let title = title.trim_end_matches('#').trim_end();
+                let slug: String = title
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .filter(|&c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                    .map(|c| if c == ' ' { '-' } else { c })
+                    .collect();
+                slug == anchor
+            });
+            assert!(found, "{link}");
+        }
+    }
+
     fn mapped(kind: Kind, src: &str) -> Value {
         let p = plan(kind, src, Path::new("sample"), Lang::En);
         assert!(p.issues.is_empty(), "{src}: {}", json!(p.issues));

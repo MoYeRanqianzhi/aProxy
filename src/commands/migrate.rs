@@ -51,7 +51,7 @@ pub(crate) fn run(
                     "  {}{row}: {} ({})",
                     i.key.as_deref().unwrap_or(""),
                     i.message,
-                    i.section
+                    i.section()
                 );
             }
         }

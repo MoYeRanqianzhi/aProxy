@@ -1264,6 +1264,17 @@ fn migrate_inventory_reports_stale_references_without_blocking_other_files() {
     let target_msg = "This alias or default_config points to a file that does not exist; remove the alias or restore the file.";
     let dir_msg =
         "This config_dirs entry does not exist; remove it from settings.json or create it.";
+    let section = "0.1.x-to-0.2.x/migrate.md#converting-the-files-with-aproxy-migrate";
+    let preview = h
+        .cmd()
+        .args(["migrate", "--dry-run"])
+        .stdin(Stdio::null())
+        .output()
+        .report_exit()
+        .unwrap();
+    assert_eq!(preview.status.code(), Some(5));
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    assert!(stdout.contains(&format!("({section})")), "{stdout}");
     for (args, code, migrated) in [
         (&["migrate", "--dry-run", "--json"][..], 5, 1),
         (&["migrate", "--json"], 5, 1),
@@ -1289,10 +1300,7 @@ fn migrate_inventory_reports_stale_references_without_blocking_other_files() {
                 .unwrap();
             assert_eq!(row["outcome"], "needs-review");
             assert_eq!(row["issues"][0]["message"], msg);
-            assert_eq!(
-                row["issues"][0]["section"],
-                "compatibility/migrate.md#converting-the-files-with-aproxy-migrate"
-            );
+            assert_eq!(row["issues"][0]["section"], section);
             assert!(!missing.exists());
         }
         assert_eq!(

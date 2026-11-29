@@ -1,5 +1,5 @@
 //! 在一把写锁内备份、替换、按启动的分层规则复读。预演只读，不创建 home、锁或备份。
-use super::{Issue, Kind, Plan, ResultFile, plan, text};
+use super::{Issue, Kind, Plan, ResultFile, Section, plan, text};
 use crate::{
     config::{self, resolve::Defaults},
     find, fsx, settings,
@@ -301,7 +301,7 @@ fn run_with(
                         report.issues.push(Issue {
                             key: None,
                             line: None,
-                            section: "compatibility/migrate.md#converting-the-files-with-aproxy-migrate",
+                            section: Section::ConvertingFiles,
                             message: message.into(),
                         });
                     } else {

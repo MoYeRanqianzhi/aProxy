@@ -1831,33 +1831,6 @@ async fn answer_every_request_with(
 /// 启动前的 IPC 拒绝与不可信应答都不能触发强制终止、删除期望记录或读取旧日志。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incompatible_ping_refuses_targeted_commands_and_preserves_restore() {
-    let home = TestHome::new();
-    let run = home.path().join("run");
-    let cfg = home.path().join("target.toml");
-    let log = home.path().join("old.log");
-    std::fs::write(&log, "old log").unwrap();
-    let port = free_port();
-    let p = port.to_string();
-    write_cfg(&cfg, &format!("127.0.0.1:{port}"));
-    let spec = aproxy::spec::capture(Some(&cfg), Default::default(), &log);
-    aproxy::spec::write_restore_in(&run, &p, &spec).unwrap();
-    let path = aproxy::spec::restore_path_in(&run, &p);
-    let before = std::fs::read(&path).unwrap();
-    let record = aproxy::daemon::InstanceRecord {
-        pid: u32::MAX,
-        start: String::new(),
-        instance_id: "disk".into(),
-        version: "0.2.0".into(),
-        listen_addr: format!("127.0.0.1:{port}"),
-        config_path: Some(cfg.display().to_string()),
-        base_url: String::new(),
-        started_at: 1,
-        log_path: Some(log.display().to_string()),
-        foreground: false,
-        launch_reason: String::new(),
-        launch_note: String::new(),
-    };
-    aproxy::daemon::write_instance_file_in(&run, &record).unwrap();
     for (reply, reason) in [
         (r#"{"v":2,"ok":true}"#, "the reply could not be trusted"),
         (
@@ -1869,6 +1842,34 @@ async fn incompatible_ping_refuses_targeted_commands_and_preserves_restore() {
             "ping rejected: unsupported_version",
         ),
     ] {
+        // Windows 上中止任务后，IOCP 仍可能持有管道句柄；每种应答用独立的 home 和端点。
+        let home = TestHome::new();
+        let run = home.path().join("run");
+        let cfg = home.path().join("target.toml");
+        let log = home.path().join("old.log");
+        std::fs::write(&log, "old log").unwrap();
+        let port = free_port();
+        let p = port.to_string();
+        write_cfg(&cfg, &format!("127.0.0.1:{port}"));
+        let spec = aproxy::spec::capture(Some(&cfg), Default::default(), &log);
+        aproxy::spec::write_restore_in(&run, &p, &spec).unwrap();
+        let path = aproxy::spec::restore_path_in(&run, &p);
+        let before = std::fs::read(&path).unwrap();
+        let record = aproxy::daemon::InstanceRecord {
+            pid: u32::MAX,
+            start: String::new(),
+            instance_id: "disk".into(),
+            version: "0.2.0".into(),
+            listen_addr: format!("127.0.0.1:{port}"),
+            config_path: Some(cfg.display().to_string()),
+            base_url: String::new(),
+            started_at: 1,
+            log_path: Some(log.display().to_string()),
+            foreground: false,
+            launch_reason: String::new(),
+            launch_note: String::new(),
+        };
+        aproxy::daemon::write_instance_file_in(&run, &record).unwrap();
         let (ready, started) = tokio::sync::oneshot::channel();
         let endpoint = aproxy::daemon::endpoint_for_in(&run, &p);
         let server = tokio::spawn(answer_every_request_with(endpoint.clone(), reply, ready));

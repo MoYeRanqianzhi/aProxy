@@ -105,7 +105,7 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
 - [ ] **安全加固：安装时自动识别典型危险信号**（用户 2026-11-23；工作量大、要考虑的情况极多，不是 0.2.0 必需，
   至少 0.2.1 以后才开做）：安装主题包与扩展时自动扫一遍包内容，命中典型危险信号（运行时加载代码、混淆或加密、
   发往 webhook 与隧道之类的地址、读密码框与剪贴板、绕过扩展接口调内部命令、碰安装提醒、主题里带脚本或远程资源等）
-  就额外弹窗警告。信号清单从三个审查 skill 的 `references/signals.md`（`.claude/skills/aproxy-audit-*`）起步。
+  就额外弹窗警告。信号清单从三个审查 skill 的 `references/signals.md`（`.agents/skills/aproxy-audit-*`）起步。
   只提醒、不拦截，与「不做沙箱与授权」一致（见记忆 desktop-extension-trust）。
 
 ### 以后可能会做（低优先级，暂不做）

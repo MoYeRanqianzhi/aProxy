@@ -217,6 +217,17 @@
       刻意只输出英文）、下载未校验的警告改成不分渠道并带 `source`、跨站拒绝的日志与另两种拒绝同一开头；README、SECURITY.md、
       architecture.md、技能写上 Sec-Fetch-Site 与 DNS 重绑定，architecture.md 改准各渠道的校验，技能写准 fish 钩子位置与手动卸载，
       CHANGELOG 记下 t28、t29、t30 的可观察变化。
+    - t31：Windows 外部配置原样保留 DACL（`bb260803`）。合入后 GitHub 的 Windows runner 上两个测试失败（1338 与
+      `DesktopUnavailable`），本机不复现，交给 t33 的 C 部分。
+    - t32（2026-11-29，用户定）：随版 skill 从 `.claude/skills` 搬到 `.agents/skills`（crate 渠道两种布局都认），安装后往
+      `~/.agents/skills/aproxy/` 与 Claude Code 的 skills 目录写指路 skill，`--no-agent-skills`、`update.agent_skills`、
+      `APROXY_NO_AGENT_SKILLS` 关掉。四个提交审过合入（`8381f26c`..`54ba172b`）。合入后主代理：skill 分版本文件夹
+      （aproxy-cli 与 aproxy-format 都有 `latest/`、`0.1.x/`、`0.1.x-to-0.2.x/`），写 0.1.x 文档与迁移指南、指路 skill
+      的说明，README 写 npx 安装，脚本注释与提示，指路 skill 的 home 段落改成一行（非默认 home 那句原来插在句子中间）。
+    - t33（2026-11-29 启动，gpt-6.2-sol，任务书 `codex.local/t33-followups.md`）：A 把 t32 引入的 dev-dependency
+      `serde_yaml`（带出 `unsafe-libyaml`，RUSTSEC-2024-0449，review.yml 的 cargo-deny 会红）换成纯 safe Rust 的解析器；
+      B 把 `aproxy migrate` 的 `section` 改指 `0.1.x-to-0.2.x/`，代码与测试共用一份列表并加锚点测试（技能文字已按新值写）；
+      C 查清并修 t31 之后 Windows runner 上的两个失败，顺带 macOS 的端口竞态。合入后看 CI 再定 rc.1。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

@@ -16,7 +16,7 @@ metadata:
 `[timeouts]`（`connect_secs`、`first_byte_secs`、`read_idle_secs`）、`[keepalive]`（`interval_secs`、`trigger`、`heartbeat`）、
 `[retry]`（`max_backoff_secs`、`[[retry.rules]]` 的 `path`、`status`、`max_attempts`）、`[[format]]`（`command`、`args`、`env`、
 `process`、`stages`、`worker_idle_secs`）。旧名与新名的完整对照在技能的
-`.claude/skills/aproxy-cli/references/latest/compatibility.md` 与 CHANGELOG 的「破坏性变更」。
+`.agents/skills/aproxy-cli/references/0.1.x-to-0.2.x/renamed-keys.md` 与 CHANGELOG 的「破坏性变更」。
 
 **settings.json**（§8）：`schema`、`language`、`aliases`、`default_config`、`config_dirs`，以及 `watchdog`、`logs`、`instances`、
 `update`、`ui`（不透明）、`defaults` 各节。`defaults` 里写的就是 config.toml 的键，是全局默认那一层。

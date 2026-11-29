@@ -81,6 +81,12 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   `config check` 与其余链路（source、programs、spec，其后 network、headers、retry）未做。用户允许：若拖住 0.2.0，可移到 0.2.1。
   设计见 [plan/format-chain-view.md](plan/format-chain-view.md)。
 ### 0.2.0 之后紧接着（近期，用户 2026-10-12）
+- [ ] **rc.1 全量审查推到 0.2.1 的加固**（2026-11-29 裁定，各条理由在 `.agents/codex.local/v31-*.verify.md`、
+  `v32-*`、`v33-*`，汇总在 [codex-tasks-0.2.0](plan/codex-tasks-0.2.0.md) 第 16 条）：Linux 上看门狗改用 pidfd 结束进程（去掉
+  按 pid 发 SIGKILL 的毫秒窗口）；CLI stop 核对运行代次；空闲停止与看门狗心跳改用单调时钟或能抗墙上时钟跳变；Windows
+  上路径按大小写不敏感比较前先规范化；macOS 的家目录权限检查把扩展 ACL 算进去；Windows 跨会话的心跳与安装宣告；
+  非 UTF-8 家目录在启动参数与 IPC 里不丢字节；库 crate 的公开类型加 `#[non_exhaustive]` 评估。
+
 - [ ] **并发限制与排队**：aproxy 的排队放行 + 官方 aproxy-format 的并发/限速/额度规则（协议形状在 0.2.0 定稿，见计划 W2 的 format 定稿补充）
 - [ ] **用量与费用统计**、**按 key 限速**、**预算上限**（建在生命周期通知上）
 - [ ] **Gemini 协议**（官方 aproxy-format 的协议转换）

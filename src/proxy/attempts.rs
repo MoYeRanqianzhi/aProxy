@@ -334,6 +334,25 @@ impl Responder {
         }
     }
 
+    /// 只有成功读到回放体时才交出上游响应及其放弃码；本地读盘失败有自己的错误响应。
+    pub(super) fn respond_replay(
+        &mut self,
+        result: Result<Response, Terminal>,
+        trace: &RequestTrace,
+        give_up: Option<&str>,
+    ) {
+        let response = match result {
+            Ok(mut response) => {
+                if let Some(code) = give_up {
+                    mark_given_up(response.headers_mut(), code, trace);
+                }
+                response
+            }
+            Err(t) => t.into_response(trace),
+        };
+        self.respond(response);
+    }
+
     /// 往已提交的响应体里写一块。false = 客户端已断开
     pub(super) async fn send(&mut self, chunk: Result<Bytes, std::io::Error>) -> bool {
         match self {
@@ -352,7 +371,7 @@ impl Responder {
         }
     }
 
-    fn log_client_gone(&self, during: &str) {
+    pub(super) fn log_client_gone(&self, during: &str) {
         if let Self::Keepalive { sink, .. } = self {
             sink.log_client_gone(during);
         }
@@ -441,8 +460,16 @@ pub(super) async fn finish_chain_stop(
         rec.settle(crate::history::Outcome::FormatResponse, Some(t.code()));
         let bytes = Bytes::from(response.body.into_bytes().unwrap_or_default());
         if r.is_committed() {
-            decide::committed_terminal(state, r, trace, t, &headers, SpooledBody::Memory(bytes))
-                .await;
+            decide::committed_terminal(
+                state,
+                r,
+                trace,
+                attempt,
+                t,
+                &headers,
+                SpooledBody::Memory(bytes),
+            )
+            .await;
         } else if let Ok(status) = StatusCode::from_u16(response.status) {
             mark_given_up(&mut headers, t.code(), trace);
             if delivers_body(client_head, status) {
@@ -844,6 +871,7 @@ pub(super) async fn run_attempts(
                                 state,
                                 r,
                                 &trace,
+                                attempt,
                                 terminal,
                                 original,
                                 patch,
@@ -998,15 +1026,23 @@ pub(super) async fn run_attempts(
                         body,
                     } = response;
                     rec.phase(Phase::Replaying);
-                    rec.response_bytes(body.len());
-                    let mut resp = replay_failure_as_is(status, headers, &raw_headers, body).await;
-                    mark_given_up(resp.headers_mut(), terminal.code(), &trace);
+                    if matches!(body, SpooledBody::Memory(_)) {
+                        rec.response_bytes(body.len());
+                    }
                     // 客户端拿到的是上游的失败响应原样，不是 aproxy 自产的错误体
                     rec.settle(
                         crate::history::Outcome::UpstreamError,
                         Some(terminal.code()),
                     );
-                    r.respond(resp);
+                    let response = replay_failure_as_is(
+                        ReplayFailure::new(state, &rec, attempt),
+                        status,
+                        headers,
+                        &raw_headers,
+                        body,
+                    )
+                    .await;
+                    r.respond_replay(response, &trace, Some(terminal.code()));
                 } else {
                     // 已提交：状态行已发出，真实 status 与头无法交付，以终态 error 事件收场
                     drop(response);
@@ -1081,8 +1117,18 @@ async fn finish_forward_failure(
             Some("upstream_failed"),
         );
         rec.phase(Phase::Forwarding);
-        rec.response_bytes(v.body.len());
-        r.respond(replay_failure_as_is(v.status, v.headers, &v.raw_headers, v.body).await);
+        if matches!(v.body, SpooledBody::Memory(_)) {
+            rec.response_bytes(v.body.len());
+        }
+        let response = replay_failure_as_is(
+            ReplayFailure::new(state, rec, attempt),
+            v.status,
+            v.headers,
+            &v.raw_headers,
+            v.body,
+        )
+        .await;
+        r.respond_replay(response, trace, None);
     } else {
         let t = if chain_failed {
             Terminal::new(
@@ -1126,6 +1172,7 @@ async fn deliver(
     }
     let upstream_sse = is_event_stream(&headers);
     let rec = &trace.rec;
+    let replay = ReplayFailure::new(state, rec, logical_attempt);
     if state.has_format(Stage::Stream) {
         rec.phase(Phase::Transforming);
         let meta =
@@ -1153,7 +1200,7 @@ async fn deliver(
         let result = match result {
             Ok(output) => {
                 // 已按当前头选择表示；打开回放文件期间不能再改成另一种提交方式。
-                let finish = output.response(state, r.is_committed());
+                let finish = output.response(state, r.is_committed(), logical_attempt);
                 let Some(response) = r.wait_after_head(finish, true, "stream replay").await else {
                     return;
                 };
@@ -1182,7 +1229,15 @@ async fn deliver(
                 }
             }
             Err(t) => {
-                t.record_in(&state.stats);
+                if t.is_replay_read_failure() {
+                    if r.is_committed() {
+                        replay.abort(r, &t).await;
+                        return;
+                    }
+                    replay.record(&t, false);
+                } else {
+                    t.record_in(&state.stats);
+                }
                 r.finish(t, trace).await;
             }
         }
@@ -1201,9 +1256,11 @@ async fn deliver(
     if !r.is_committed() {
         // 提交前就成功：保真快速路径（上游 status 与转换后的响应头）
         rec.phase(Phase::Replaying);
-        rec.response_bytes(body.len());
-        let resp = replay_transformed(attempt, status, headers, &raw_headers, body).await;
-        r.respond(resp);
+        if matches!(body, SpooledBody::Memory(_)) {
+            rec.response_bytes(body.len());
+        }
+        let resp = replay_transformed(replay, status, headers, &raw_headers, body).await;
+        r.respond_replay(resp, trace, None);
         return;
     }
 
@@ -1221,7 +1278,7 @@ async fn deliver(
             "Replaying a successful non-SSE body on an already committed text/event-stream response; headers cannot be changed. If the upstream returns non-SSE streams such as NDJSON for stream:true and often needs retries, set keepalive_trigger = \"accept\" for this instance."
         );
     }
-    let mut body = match encoding_to_undo(&headers) {
+    let body = match encoding_to_undo(&headers) {
         None => body,
         Some(encoding) => {
             // 已提交的响应头里不带 content-encoding，上游无视 identity 仍压缩了响应时只能解码
@@ -1244,7 +1301,11 @@ async fn deliver(
                     );
                     decoded
                 }
-                Err(e) => {
+                Err(ReplayDecodeError::Read(error)) => {
+                    replay.abort(r, &ReplayFailure::terminal(&error)).await;
+                    return;
+                }
+                Err(ReplayDecodeError::Decode(e)) => {
                     let terminal = Terminal::decode_failed(&encoding, state.history.secrets());
                     terminal.record_in(&state.stats);
                     tracing::warn!(
@@ -1271,19 +1332,7 @@ async fn deliver(
         return;
     }
     rec.phase(Phase::Replaying);
-    let mut stream = body.into_stream().await;
-    // 已经交给客户端的响应体字节数，记进请求记录
-    let mut replayed = 0u64;
-    while let Some(item) = stream.next().await {
-        let bytes = item.as_ref().map_or(0, |chunk| chunk.len() as u64);
-        if !r.send(item).await {
-            // 客户端在回放中断开：Drop 链负责删临时文件
-            r.log_client_gone("replay");
-            break;
-        }
-        replayed += bytes;
-    }
-    rec.response_bytes(replayed);
+    replay.send(r, body).await;
 }
 
 #[cfg(test)]

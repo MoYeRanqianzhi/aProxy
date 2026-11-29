@@ -4644,6 +4644,119 @@ async fn decide_unreadable_request_spool_is_a_local_terminal() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+/// 咨询看到完整响应之后才碰 spool 文件；放行前客户端是否已经收到头由测试明确控制。
+async fn check_damaged_response_spool(committed: bool, missing: bool) {
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    let app = axum::Router::new().fallback(|| async {
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 2 * 1024 * 1024])),
+            Ok(bytes::Bytes::from_static(b"\n\n")),
+        ]);
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(chunks),
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gate = home.path().join("response.release");
+    let cfg = String::from("keepalive.trigger='accept'\nkeepalive.interval_secs=1\n")
+        + &layer(
+            &home,
+            "policy",
+            "'decide'",
+            &["gate-decide", gate.to_str().unwrap()],
+        )
+        .replace(
+            "env={",
+            "decide_timeout_secs=0\nenv={ ECHO_DECIDE_SUCCESS='1',",
+        );
+    let (client, url) = running(&home, up, &cfg);
+    let req = tokio::spawn(
+        client
+            .get(&url)
+            .header(
+                "accept",
+                if committed {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .send(),
+    );
+    let vote = observed_stage(&home, "policy", "decide", 1).await;
+    let id = vote[0]["request_id"].as_str().unwrap();
+    let mut opened = None;
+    let mut pending = None;
+    if committed {
+        let mut resp = req.await.unwrap().unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(!resp.headers().contains_key("x-aproxy-error"));
+        assert!(resp.chunk().await.unwrap().unwrap().starts_with(b":"));
+        opened = Some(resp);
+    } else {
+        assert!(!req.is_finished());
+        pending = Some(req);
+    }
+
+    let dirs = std::fs::read_dir(home.path().join("spool")).unwrap();
+    let files: Vec<_> = dirs
+        .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    if missing {
+        std::fs::remove_file(&files[0]).unwrap();
+    } else {
+        std::fs::write(&files[0], b"short").unwrap();
+    }
+    std::fs::write(gate, b"release").unwrap();
+
+    let record = in_phase(&home, &url, id, "done").await;
+    let message = if missing {
+        "reading the response body back from the disk cache failed"
+    } else {
+        "the response body in the disk cache ended before its recorded length"
+    };
+    if let Some(req) = pending {
+        let resp = req.await.unwrap().unwrap();
+        assert_eq!(resp.status(), 507, "{record}");
+        assert_eq!(resp.headers()["x-aproxy-error"], "local_storage_failed");
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains(message));
+    } else {
+        let error = opened.unwrap().bytes().await.unwrap_err();
+        assert!(!error.is_timeout(), "{error}: {record}");
+    }
+    assert_eq!(record["outcome"], "aproxy_error");
+    assert_eq!(record["code"], "local_storage_failed");
+    assert_eq!(record["tries"][0]["code"], "local_storage_failed");
+    assert!(!files[0].exists());
+}
+
+/// 缺失的 spool 在提交前可回 JSON，提交后只能中断 HTTP 消息。
+#[tokio::test]
+async fn missing_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(false, true).await;
+}
+
+#[tokio::test]
+async fn committed_missing_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(true, true).await;
+}
+
+/// 缓存文件少了字节，即使上游以 chunked 发送也不能静默截短。
+#[tokio::test]
+async fn short_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(false, false).await;
+}
+
+#[tokio::test]
+async fn committed_short_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(true, false).await;
+}
+
 /// 一个程序的 stop 即使别的字段合法，也不能从非法 delay 中抢救出来；改用下一票并记录 invalid_output。
 #[tokio::test]
 async fn decide_invalid_delay_discards_vote_and_counts_invalid_output() {

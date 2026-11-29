@@ -597,7 +597,7 @@ pub(super) async fn forward_response(
         );
         let content =
             streams::Content::Flow(stream.map(|r| r.map_err(streams::End::attempt)).boxed());
-        return match streams::chain(
+        let result = match streams::chain(
             &state,
             ctx.expect("response chain context"),
             &meta,
@@ -610,18 +610,16 @@ pub(super) async fn forward_response(
         )
         .await
         {
-            Ok(output) => match output.response(&state, false).await {
-                Ok(response) => Ok(response),
-                Err(t) => {
-                    t.record_in(&state.stats);
-                    Err(t)
-                }
-            },
-            Err(t) => {
-                t.record_in(&state.stats);
-                Err(t)
-            }
+            Ok(output) => output.response(&state, false, attempt).await,
+            Err(t) => Err(t),
         };
+        return result.inspect_err(|t| {
+            if t.is_replay_read_failure() {
+                ReplayFailure::new(&state, rec, attempt).record(t, false);
+            } else {
+                t.record_in(&state.stats);
+            }
+        });
     }
     // 与 build_replay_response 同款收尾：header 逐条经 from_bytes 校验过、status
     // 已降级兜底，body() 的错误态不可能出现（框架保证，不做不可达分支）

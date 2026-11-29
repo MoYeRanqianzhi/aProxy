@@ -83,8 +83,7 @@ impl SpoolBuffer {
                 // **立刻**报 Ok，真实写入结果只在下一次 write/flush 时浮现——前面
                 // 各块的错误会被后一块的 write_all 捕获（走 Poisoned），但**最后
                 // 一块**之后再没有写操作，不 flush 就 drop 会把它的错误连同未完成
-                // 的写一起吞掉：回放读到比 len 短的文件，DiskSpoolStream 把提前 EOF
-                // 当正常结束，客户端拿到被静默截断的「成功」响应。内存→磁盘切换块
+                // 的写一起吞掉，把写盘错误拖到回放时才发现。内存→磁盘切换块
                 // 恰是最后一块时同理——切换后本变体就是 Disk，同样由这里兜住。
                 // flush 只把写推进 OS（不等物理落盘），与 read_request_body 同款。
                 if let Err(e) = file.flush().await {
@@ -239,35 +238,29 @@ impl SpooledBody {
     /// 删除临时文件。读取失败产出 Err（本地磁盘故障，回放中断）。
     pub async fn into_stream(
         &mut self,
-    ) -> futures_util::stream::BoxStream<'static, Result<Bytes, std::io::Error>> {
+    ) -> std::io::Result<futures_util::stream::BoxStream<'static, std::io::Result<Bytes>>> {
         match self {
             SpooledBody::Memory(b) => {
                 const CHUNK_SIZE: usize = 8 * 1024;
                 let b = std::mem::take(b);
-                futures_util::stream::iter(
+                Ok(futures_util::stream::iter(
                     b.chunks(CHUNK_SIZE)
                         .map(|c| Ok(b.slice_ref(c)))
                         .collect::<Vec<_>>(),
                 )
-                .boxed()
+                .boxed())
             }
             SpooledBody::Disk { path, len } => {
-                // mem::take 剥离 Drop 责任：文件由 DiskSpoolStream 负责
-                //（EOF/Drop 删除），此处 SpooledBody 已成空壳
-                let path = std::mem::take(path);
-                let len = *len;
-                match tokio::fs::File::open(&path).await {
-                    Ok(file) => DiskSpoolStream {
-                        inner: Some((file, len)),
-                        path,
-                    }
-                    .boxed(),
-                    Err(e) => {
-                        // 文件丢失（外部清理等）：回放为空 body，日志留痕
-                        tracing::warn!(error = %e, path = %path.display(), "Could not read the temporary spool file; replay will be empty");
-                        futures_util::stream::empty().boxed()
-                    }
+                // 两次 I/O 都可能失败或被取消。直到交给流之前，仍由 SpooledBody 删文件。
+                let file = tokio::fs::File::open(&*path).await?;
+                if file.metadata().await?.len() < *len {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
+                Ok(DiskSpoolStream {
+                    inner: Some((file, *len)),
+                    path: std::mem::take(path),
+                }
+                .boxed())
             }
         }
     }
@@ -321,9 +314,9 @@ impl Stream for DiskSpoolStream {
             Ok(()) => {
                 let filled = rb.filled();
                 if filled.is_empty() {
-                    // 提前 EOF（文件比记录的 len 短）：按结束处理
+                    // 文件在检查长度之后仍可能被截短。它不是 HTTP 消息的正常结尾。
                     this.finish();
-                    return Poll::Ready(None);
+                    return Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())));
                 }
                 *remaining -= filled.len() as u64;
                 Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))

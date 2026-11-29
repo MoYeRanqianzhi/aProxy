@@ -276,6 +276,13 @@ impl Terminal {
         )
     }
 
+    /// 读响应缓存失败时，已提交的 HTTP 消息必须中断，不能把终态事件当成完整回放。
+    pub(super) fn is_replay_read_failure(&self) -> bool {
+        self.code == "local_storage_failed"
+            && self.details.get("op").and_then(Value::as_str)
+                == Some(StorageOp::ReadResponse.as_str())
+    }
+
     /// 上游响应超过缓冲上限
     pub(super) fn response_too_large(limit_bytes: usize) -> Self {
         Self::new(
@@ -410,6 +417,8 @@ pub(super) enum StorageOp {
     ReadRequest,
     /// 把上游的响应体写进磁盘缓存
     WriteResponse,
+    /// 从磁盘缓存读回上游的响应体
+    ReadResponse,
 }
 
 impl StorageOp {
@@ -418,6 +427,7 @@ impl StorageOp {
             StorageOp::WriteRequest => "write_request",
             StorageOp::ReadRequest => "read_request",
             StorageOp::WriteResponse => "write_response",
+            StorageOp::ReadResponse => "read_response",
         }
     }
 }

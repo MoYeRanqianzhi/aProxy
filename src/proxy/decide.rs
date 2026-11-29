@@ -291,10 +291,12 @@ pub(super) async fn consult(
 }
 
 /// 决定阶段的响应补丁应用于真实上游体，而不是给程序看的有界预览。停止以后不进响应转换链。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish(
     state: &AppState,
     r: &mut Responder,
     trace: &RequestTrace,
+    attempt: u32,
     terminal: Terminal,
     response: Option<UpstreamResponse>,
     patch: Option<(wire::ResponsePatch, Option<HeaderMap>)>,
@@ -335,21 +337,32 @@ pub(super) async fn finish(
     );
     rec.phase(crate::history::Phase::Replaying);
     if !r.is_committed() {
-        if delivers_body(client_head, response.status) {
+        if delivers_body(client_head, response.status)
+            && matches!(response.body, SpooledBody::Memory(_))
+        {
             rec.response_bytes(response.body.len());
         }
-        let mut out = replay_failure_as_is(
+        let out = replay_failure_as_is(
+            ReplayFailure::new(state, rec, attempt),
             response.status,
             response.headers,
             &response.raw_headers,
             response.body,
         )
         .await;
-        mark_given_up(out.headers_mut(), terminal.code(), trace);
-        r.respond(out);
+        r.respond_replay(out, trace, Some(terminal.code()));
         return;
     }
-    committed_terminal(state, r, trace, terminal, &response.headers, response.body).await;
+    committed_terminal(
+        state,
+        r,
+        trace,
+        attempt,
+        terminal,
+        &response.headers,
+        response.body,
+    )
+    .await;
 }
 
 /// 头已提交时各阶段遵守同一条规则：完整解码 SSE、限长解码 JSON，否则只写标准错误事件。
@@ -357,13 +370,15 @@ pub(super) async fn committed_terminal(
     state: &AppState,
     r: &mut Responder,
     trace: &RequestTrace,
+    attempt: u32,
     terminal: Terminal,
     headers: &HeaderMap,
     raw: SpooledBody,
 ) {
     let rec = &trace.rec;
+    let replay = ReplayFailure::new(state, rec, attempt);
     let sse = is_event_stream(headers);
-    let mut body = if let Some(enc) = encoding_to_undo(headers) {
+    let body = if let Some(enc) = encoding_to_undo(headers) {
         if !format_encoding_depth_allowed(&enc) {
             r.finish(terminal, trace).await;
             return;
@@ -376,7 +391,11 @@ pub(super) async fn committed_terminal(
         let decode = decode_for_committed_replay(raw, enc, state.spool_dir.clone(), limit);
         match r.wait(decode, None, "decode terminal response").await {
             Some(Ok(body)) => body,
-            Some(Err(_)) => {
+            Some(Err(ReplayDecodeError::Read(error))) => {
+                replay.abort(r, &ReplayFailure::terminal(&error)).await;
+                return;
+            }
+            Some(Err(ReplayDecodeError::Decode(_))) => {
                 r.finish(terminal, trace).await;
                 return;
             }
@@ -391,32 +410,28 @@ pub(super) async fn committed_terminal(
         return;
     }
     if sse {
-        let mut stream = body.into_stream().await;
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else {
-                break;
-            };
-            let len = chunk.len();
-            if !r.send(Ok(chunk)).await {
-                break;
-            }
-            rec.response_bytes(len as u64);
-        }
+        replay.send(r, body).await;
     } else {
         let bytes = match &body {
-            SpooledBody::Memory(b) => Some(b.clone()),
+            SpooledBody::Memory(b) => Ok(b.clone()),
             SpooledBody::Disk { path, len } => {
-                use tokio::io::AsyncReadExt as _;
-                let read = async {
-                    let mut file = tokio::fs::File::open(path).await.ok()?;
+                async {
+                    let mut file = tokio::fs::File::open(path).await?;
                     let mut bytes = vec![0; *len as usize];
-                    file.read_exact(&mut bytes).await.ok()?;
-                    Some(Bytes::from(bytes))
-                };
-                read.await
+                    file.read_exact(&mut bytes).await?;
+                    Ok(Bytes::from(bytes))
+                }
+                .await
             }
         };
-        if let Some(event) = bytes.as_deref().and_then(terminal_json_event) {
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                replay.abort(r, &ReplayFailure::terminal(&error)).await;
+                return;
+            }
+        };
+        if let Some(event) = terminal_json_event(&bytes) {
             let len = event.len();
             if r.send(Ok(event)).await {
                 rec.response_bytes(len as u64);

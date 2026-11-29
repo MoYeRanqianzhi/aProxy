@@ -3,7 +3,7 @@
 Symptom, cause and fix for aProxy problems. Find the row by the message you see or by the behavior.
 The semantics behind the fixes are in behaviors.md, client settings in clients.md,
 fields in config-toml.md and settings-json.md. Errors produced inside a format program are covered by
-the aproxy-format skill's troubleshooting.md.
+the aproxy-format skill's `references/latest/troubleshooting.md`.
 
 The CLI prints its messages in the user's language, English or Chinese: `APROXY_LANG` decides when
 set (a value starting with `zh` selects Chinese, any other English, `system` defers), then `language`

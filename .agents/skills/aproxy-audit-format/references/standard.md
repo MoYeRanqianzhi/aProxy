@@ -2,7 +2,7 @@
 
 What a conforming format looks like. Each departure is a finding (SKILL.md, step 4); how severe
 depends on what it exposes. The protocol itself, frame by frame, is in the aproxy-format skill
-(`references/protocol.md`); this file covers what matters for the user's data.
+(`references/latest/protocol.md`); this file covers what matters for the user's data.
 
 ## Contents
 

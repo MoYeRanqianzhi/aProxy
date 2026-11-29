@@ -129,11 +129,47 @@ ships: aproxy-cli, aproxy-format, the aproxy-audit-* skills and the others) into
 `<home>/skills/<name>/`, replacing each directory atomically. A failed download does not
 fail the install; its result is in the `skill` field of `<home>/install/state.json`, `aproxy install --skills-only`
 retries it, and `install --continue` does not. `--no-skills`, or `update.skill_auto_update = false` in
-settings.json, skips it. Install never writes into an agent's own skills directory; link or copy
-`<home>/skills/aproxy-cli` there yourself, for example to `~/.claude/skills/aproxy-cli` for Claude Code.
+settings.json, skips it.
+
+Once the bundle is in place, install copies one small file from it, the pointer skill
+`aproxy/SKILL.md`, into `~/.agents/skills/aproxy/` and into Claude Code's skills directory,
+`skills/aproxy/` under `CLAUDE_CONFIG_DIR` when that is an absolute path and under `~/.claude`
+otherwise. The pointer names no version: it only tells an agent that the full skills are in
+`<home>/skills/` and how to read them, so the agent reads the documents that match the installed
+binary instead of a copy that goes stale. When `APROXY_HOME` is not the default, the copies add a
+line naming that home. This is the only place install writes outside `<home>`, and it is careful
+there:
+
+- A copy that is already identical is not touched; a pointer aProxy wrote earlier is replaced.
+- An `aproxy` skill there that aProxy did not write, or a directory or `SKILL.md` that is a link or
+  junction, is left alone and reported with the warning below. Other files next to the pointer are
+  kept.
+- A directory it cannot write is reported and skipped; the install's result and exit code do not
+  change.
+
+The install then prints one line, unless the skills themselves were not installed:
+`Pointed agents to the aProxy skills: <files>.`, `Agents can already find the aProxy skills; nothing changed.` or
+`Skipped pointing agents to the aProxy skills (--no-agent-skills or update.agent_skills = false).`,
+plus for each directory not written
+`Warning: did not write the aProxy pointer skill into <dir>: <reason>. The skills themselves are installed.`
+(the reason for a skill aProxy did not write is
+`it already holds an aproxy skill that aProxy did not write`). With `--json`, the final document
+carries the same outcome as `agent_skills`: `status` (`changed`, `unchanged`, `skipped` or
+`failed`; `failed` when any directory was not written, even if the other one was), `touched` (the
+files written) and `failed` (`dir` and `reason` for each). `aproxy skill install` does the same after
+it installs the bundle. An install started from a binary that predates this step (0.2.0-beta.1 and
+earlier) publishes the skills itself and copies no pointer; run `aproxy skill install` with the new
+binary afterwards.
+
+To keep install out of the agent directories, pass `--no-agent-skills` to `install` or
+`skill install`, set `update.agent_skills` to `false`, or give the install scripts
+`APROXY_NO_AGENT_SKILLS=1` (install.sh also takes `--no-agent-skills`, install.ps1 `-NoAgentSkills`).
+The full skills are still installed into `<home>/skills/`. Copies written earlier stay until someone
+deletes them. Without the pointer, an agent finds the skills only if its skills directory links to
+`<home>/skills/aproxy-cli` (and the others it needs); set that up with the user if they want it.
 
 `aproxy skill` works with that bundle: `skill install` (alias `upgrade`) installs the skills of the
-running version, with `--download-proxy URL` and `--json`; `skill list [--json]` shows each installed
+running version, with `--download-proxy URL`, `--no-agent-skills` and `--json`; `skill list [--json]` shows each installed
 skill with its version, `matches_binary` (whether that version is the running binary's), location and
 files; `skill show NAME [FILE]` prints one file after checking it against the bundle's manifest
 (`SKILL.md` by default), and `skill show NAME --files` lists the files. A matching manifest proves

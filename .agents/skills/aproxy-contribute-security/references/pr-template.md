@@ -34,7 +34,7 @@ rather than leaving a field out or guessing: a gap or a guess costs more trust t
 - `signal_patterns.py check`: <its last line>
 - `signal_patterns.py match <excerpt>`: <shows the new pattern>
 - False alarms, `signal_patterns.py try` over <which code>: <counts, and why the judging text handles them>
-- `git diff --numstat origin/main -- .claude/skills/`: <output; the deletions column is 0 everywhere>
+- `git diff --numstat origin/main -- .agents/skills/`: <output; the deletions column is 0 everywhere>
 - ripgrep: <each new pattern run with rg / rg -P | not installed>
 - Environment: <OS>; aProxy <aproxy --version>; audit skills at commit <sha>
 

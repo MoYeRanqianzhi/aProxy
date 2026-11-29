@@ -140,8 +140,8 @@ is the gentle option when the instance carries your own session.
   new ones, including the next stage of a request that is still running (its response, a retry, a
   decision). A program whose per-request data lives in `state` handles that; one that changes the
   meaning of its `state` or keeps request facts in memory can break the requests caught in between,
-  so restart such a program when the instance is idle (aproxy-format skill, protocol transport.md,
-  "Transport"). A replacement starts with a closed breaker.
+  so restart such a program when the instance is idle (the aproxy-format skill's
+  `references/latest/protocol/transport.md`, "Transport"). A replacement starts with a closed breaker.
 - Per entry it prints `Port <port>: restarted format <name> (<program> <version>).` or
   `Port <port>: format <name> failed its handshake: <reason>; nothing was replaced.`, where reason is a fault
   kind such as `spawn`, `timeout` or `invalid_output`. A failed handshake replaces nothing: the

@@ -11,11 +11,17 @@ This reference is split by topic into the files below (paths relative to this fi
 
 | File | Covers | Sections |
 |---|---|---|
-| [compatibility/versions.md](compatibility/versions.md) | Which version these docs describe and how older versions differ. | [What these docs describe](compatibility/versions.md#what-these-docs-describe) |
-| [compatibility/alpha.md](compatibility/alpha.md) | Moving from a 0.2.0 alpha build. | [Upgrading from 0.2.0-alpha.1 or 0.2.0-alpha.2](compatibility/alpha.md#upgrading-from-020-alpha1-or-020-alpha2) · [Alpha builds](compatibility/alpha.md#alpha-builds) |
-| [compatibility/from-0.1.md](compatibility/from-0.1.md) | Moving a 0.1.x installation to 0.2.0: the steps, the commands that changed, and going back. | [Moving from 0.1.x to 0.2.0](compatibility/from-0.1.md#moving-from-01x-to-020) · [Commands changed in 0.2.0](compatibility/from-0.1.md#commands-changed-in-020) · [Going back to 0.1.x](compatibility/from-0.1.md#going-back-to-01x) |
-| [compatibility/migrate.md](compatibility/migrate.md) | Converting 0.1.x settings.json and config files with `aproxy migrate`, and settling with the user what it leaves for review. | [Converting the files with aproxy migrate](compatibility/migrate.md#converting-the-files-with-aproxy-migrate) |
-| [compatibility/renamed-keys.md](compatibility/renamed-keys.md) | The old-to-new key tables for settings.json and config.toml, for editing by hand. | [settings.json keys renamed in 0.2.0](compatibility/renamed-keys.md#settingsjson-keys-renamed-in-020) · [Config keys renamed in 0.2.0](compatibility/renamed-keys.md#config-keys-renamed-in-020) |
+| [compatibility/versions.md](compatibility/versions.md) | Which version these docs describe, and where the documents for other versions are. | [What these docs describe](compatibility/versions.md#what-these-docs-describe) |
+| [compatibility/alpha.md](compatibility/alpha.md) | Moving from a 0.2.0 alpha build or a 0.1.0 alpha build. | [Upgrading from 0.2.0-alpha.1 or 0.2.0-alpha.2](compatibility/alpha.md#upgrading-from-020-alpha1-or-020-alpha2) · [Alpha builds](compatibility/alpha.md#alpha-builds) |
+
+## Other versions
+
+The files in this folder describe 0.2.x. A line that works differently keeps its own documents in a
+folder next to this one, and so does each move between lines: for a 0.1.x installation that stays as
+it is, read [../0.1.x/overview.md](../0.1.x/overview.md); for moving one to 0.2.x (the steps,
+`aproxy migrate`, the renamed keys and what changes for the user), read
+[../0.1.x-to-0.2.x/moving.md](../0.1.x-to-0.2.x/moving.md). [compatibility/versions.md](compatibility/versions.md)
+says which to read when.
 
 ## Find the version in use
 
@@ -48,6 +54,6 @@ process, so it is safe to run at any time, even in the middle of an install.
   binary may drop the keys it does not know when it rewrites config.toml or settings.json, while
   0.2.0 and later keep them (and report an unknown key as an error in the first place). A 0.1.x copy
   and a 0.2.0 or later copy cannot control each other's instances at all (see
-  [Moving from 0.1.x to 0.2.0](compatibility/from-0.1.md#moving-from-01x-to-020)).
+  [../0.1.x-to-0.2.x/moving.md, "Moving from 0.1.x to 0.2.0"](../0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020)).
 - An `aproxy install` that halts mid-way leaves the new binary in place while some instances still
   run the old one; commands.md, install / upgrade, explains how to finish.

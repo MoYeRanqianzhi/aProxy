@@ -12,6 +12,14 @@ response, cast a vote, or reject. Several programs form a chain: the order of th
 entries in config.toml is the order a request passes through them on its way upstream, and
 responses pass through in reverse.
 
+This skill and the files under `references/latest/` describe format protocol 1, which aProxy 0.2.x
+speaks. aProxy 0.1.x had a different, simpler protocol and the 0.1.x `aproxy-format` with it; a
+program written for one does not run on the other. If `aproxy --version` prints `aproxy 0.1.0`
+rather than `aproxy v0.2…`, or the config has `request_transform` / `response_transform` tables
+instead of `[[format]]` entries, read [references/0.1.x/overview.md](references/0.1.x/overview.md);
+to move such a program to 0.2.x, read
+[references/0.1.x-to-0.2.x/moving.md](references/0.1.x-to-0.2.x/moving.md).
+
 | Stage | When aProxy sends it | What a reply can do |
 |---|---|---|
 | `request` | Once per client request, before the first upstream attempt | Patch method, URL, headers, body; choose `forward` or `retry` delivery; override settings for this request; reject |
@@ -41,13 +49,13 @@ Tools that are not part of a chain: `init` writes a starter configuration for a 
 `check` validates a chain offline, `try` rehearses a sample request through a chain without any
 network traffic, `translate` converts one request body. The binary is a separate download with
 its own version line. Installation, every role's configuration and complete chains are in
-[references/examples.md](references/examples.md).
+[references/latest/examples.md](references/latest/examples.md).
 
 Start there: `aproxy-format init <scenario> --output <dir>` writes `<dir>/config.toml` and the
 role files. Edit them, then validate with `aproxy-format check <dir>/config.toml --home <home>` and
 rehearse with `aproxy-format try <dir>/config.toml --request sample.json --home <home>`, where
 `<home>` is the instance's aProxy home and `sample.json` a request you write
-([references/examples/tools.md](references/examples/tools.md) has the sample format and what each
+([references/latest/examples/tools.md](references/latest/examples/tools.md) has the sample format and what each
 tool does not cover). Write your own program only for what the roles do not cover.
 
 ## Writing your own
@@ -55,27 +63,27 @@ tool does not cover). Write your own program only for what the roles do not cove
 1. **Decide which stages you need and how much of the request body.** Ask for as little as the
    job needs: a program that only edits headers or only votes should request body `none`, so
    megabytes of conversation never cross its pipe. `request_body` in the
-   [hello](references/protocol/transport.md#hello) reply sets this per stage; each stage's section
-   in [references/protocol.md](references/protocol.md) lists what else it receives (`decide`, for
+   [hello](references/latest/protocol/transport.md#hello) reply sets this per stage; each stage's section
+   in [references/latest/protocol.md](references/latest/protocol.md) lists what else it receives (`decide`, for
    one, gets the upstream response body whatever you choose).
 2. **Pick a process model.** `process = "spawn"` (the default) starts a process per message;
    `process = "persistent"` keeps workers that loop over lines, which is faster and is required
    for `stream` and `notify`.
-3. **Start from the template** in [references/guide.md](references/guide.md): read a line,
+3. **Start from the template** in [references/latest/guide.md](references/latest/guide.md): read a line,
    answer the `hello`, then answer every message with one line that echoes its `seq`.
 4. **Test it without aProxy:**
    `python <this skill's directory>/scripts/test_format.py --command <program> -- <args>` plays
    aProxy's side: `hello`, then one representative message for each data-plane stage the program
    declares, each reply checked against the protocol. It runs the program with your environment and
    prints its stderr, so use it on code you trust, with made-up keys and payloads
-   ([references/guide.md](references/guide.md), "Test without aProxy").
+   ([references/latest/guide.md](references/latest/guide.md), "Test without aProxy").
 5. **Configure it** as a `[[format]]` entry (keys in the aproxy-cli skill,
    `references/latest/config-toml.md`), run `aproxy doctor`, and restart the instance. Later
    changes to the program itself only need `aproxy restart <port> --format <name>`, which keeps
    the instance and its in-flight requests.
 6. **Optionally offer control methods** that a desktop extension can call, served by a separate
    process (`control` in
-   [references/protocol/control-and-errors.md](references/protocol/control-and-errors.md#control)).
+   [references/latest/protocol/control-and-errors.md](references/latest/protocol/control-and-errors.md#control)).
 
 ## The rules that matter most, and why
 
@@ -117,15 +125,17 @@ a program that only improves decisions (`policy`, `adaptive`) optional.
 
 ## Where to look
 
-If you cannot open the files linked below (a sandbox, or the skill installed under another home), read them through the binary instead: `aproxy skill show aproxy-format --files` lists them and `aproxy skill show aproxy-format references/protocol.md` prints one. `skill show` checks each file against the installed manifest: that proves you read the installed copy intact, not that it matches the aProxy you run, because skills can be installed at another version. `aproxy skill list --json` gives each skill's `version` and `matches_binary`; when `matches_binary` is false, check version-sensitive details against that binary's `--help`. The official `aproxy-format` binary has its own version, independent of both.
+If you cannot open the files linked below (a sandbox, or the skill installed under another home), read them through the binary instead: `aproxy skill show aproxy-format --files` lists them and `aproxy skill show aproxy-format references/latest/protocol.md` prints one. `skill show` checks each file against the installed manifest: that proves you read the installed copy intact, not that it matches the aProxy you run, because skills can be installed at another version. `aproxy skill list --json` gives each skill's `version` and `matches_binary`; when `matches_binary` is false, check version-sensitive details against that binary's `--help`. The official `aproxy-format` binary has its own version, independent of both.
 
 protocol.md and examples.md are indexes: each lists its parts with the sections they hold. Open the
 index, then only the part the task needs.
 
 | You need | Read |
 |---|---|
-| Every frame field by field, with sample frames for each stage; limits; delivery modes; the breaker | [references/protocol.md](references/protocol.md) |
-| Templates, process model, state, testing, wiring a program into an instance | [references/guide.md](references/guide.md) |
-| Installing `aproxy-format`, each role's configuration, complete chains, known conversion limits, the tools | [references/examples.md](references/examples.md) |
-| A 422, 502 or 503 that names a format, a chain that will not start, conversion that does not happen, keys that do not rotate | [references/troubleshooting.md](references/troubleshooting.md) |
+| Every frame field by field, with sample frames for each stage; limits; delivery modes; the breaker | [references/latest/protocol.md](references/latest/protocol.md) |
+| Templates, process model, state, testing, wiring a program into an instance | [references/latest/guide.md](references/latest/guide.md) |
+| Installing `aproxy-format`, each role's configuration, complete chains, known conversion limits, the tools | [references/latest/examples.md](references/latest/examples.md) |
+| A 422, 502 or 503 that names a format, a chain that will not start, conversion that does not happen, keys that do not rotate | [references/latest/troubleshooting.md](references/latest/troubleshooting.md) |
 | The test harness | [scripts/test_format.py](scripts/test_format.py) |
+| A transformer for aProxy 0.1.x (`request_transform` / `response_transform`): the envelope, templates, the 0.1.x `aproxy-format` | [references/0.1.x/overview.md](references/0.1.x/overview.md) |
+| Moving a 0.1.x transformer, or the 0.1.x `aproxy-format` setup, to `[[format]]` entries on 0.2.x | [references/0.1.x-to-0.2.x/moving.md](references/0.1.x-to-0.2.x/moving.md) |

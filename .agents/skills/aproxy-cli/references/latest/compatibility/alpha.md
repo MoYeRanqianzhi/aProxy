@@ -28,12 +28,12 @@ The alpha binary stays in place; follow the steps below and install again.
 2. Install this version, then `aproxy start <alias|path>` for each instance. `start` writes the
    current records. If `start` stops with exit 3 because settings.json or a config still has the
    0.1.x shape (alpha.1 writes that shape on every save), convert first: `aproxy migrate --dry-run`,
-   `aproxy migrate`, then `aproxy doctor`, as [migrate.md](migrate.md) describes.
+   `aproxy migrate`, then `aproxy doctor`, as [../../0.1.x-to-0.2.x/migrate.md](../../0.1.x-to-0.2.x/migrate.md#converting-the-files-with-aproxy-migrate) describes.
 3. Delete what the alpha left in `<home>/run/`: `*.pid`, `*.restore` and `watchdog.claim`. Nothing
    reads them.
 
 The command line changed after alpha.2 as well: `aproxy` alone no longer starts an instance, and the
-`config` flags became `config set`/`unset`. See "Commands changed in 0.2.0" in [from-0.1.md](from-0.1.md).
+`config` flags became `config set`/`unset`. See [../../0.1.x-to-0.2.x/moving.md, "Commands changed in 0.2.0"](../../0.1.x-to-0.2.x/moving.md#commands-changed-in-020).
 
 If the binary was replaced another way while alpha instances were running (by hand, for example),
 the alpha CLI is gone and the new one cannot manage them. `aproxy install --force` still can: it finds every aproxy process of
@@ -43,18 +43,19 @@ format; start each one again with `aproxy start`.
 
 ## Alpha builds
 
-Versions such as `0.1.0-alpha.17` are pre-releases from before 0.1.0. They are unsupported and
-these docs do not track how they differ, so upgrade rather than look up alpha behavior:
+Versions such as `0.1.0-alpha.17` are pre-releases from before 0.1.0. They are unsupported;
+[../../0.1.x/overview.md, "Instances from 0.1.0 alpha builds"](../../0.1.x/overview.md#instances-from-010-alpha-builds)
+lists the differences most likely to show, but upgrade rather than look up alpha behavior:
 
 1. Run `aproxy install 0.1.0`. Name the version: a pre-release CLI resolves `latest` in the
    pre-release channel and can pick a 0.2.0 pre-release, which an alpha cannot install any more
-   than 0.1.x can. To reach 0.2.0, continue with [Moving from 0.1.x to 0.2.0](from-0.1.md#moving-from-01x-to-020).
+   than 0.1.x can. To reach 0.2.0, continue with [../../0.1.x-to-0.2.x/moving.md, "Moving from 0.1.x to 0.2.0"](../../0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020).
 2. If the build has no `install` command, reinstall with the project's install script or your
    package manager.
 3. Check that `aproxy status` shows the new version for every instance, and run
    `aproxy restart <port>` for any that does not.
 
-Config files from alpha builds need the same renames as 0.1.x (see "Config keys renamed in 0.2.0" in [renamed-keys.md](renamed-keys.md),
+Config files from alpha builds need the same renames as 0.1.x (see [../../0.1.x-to-0.2.x/renamed-keys.md, "Config keys renamed in 0.2.0"](../../0.1.x-to-0.2.x/renamed-keys.md#config-keys-renamed-in-020),
 and rename `upstream_url` to `base_url` by hand), and their flat settings.json is refused the same
 way ("settings.json keys renamed in 0.2.0", same file). `aproxy migrate` converts both, as for 0.1.x. From 0.2.0 on, a key the version does not know is an error
 that stops the instance; it is no longer ignored. Missing keys still take their defaults. If

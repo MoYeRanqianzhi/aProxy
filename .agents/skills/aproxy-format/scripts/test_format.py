@@ -37,7 +37,7 @@ Exit code 0 means every check passed, 1 means at least one failed. Warnings do
 not change the exit code.
 
 Windows: this script forces UTF-8 on its own pipes. The program under test
-must do the same on its stdin and stdout (see references/guide.md).
+must do the same on its stdin and stdout (see references/latest/guide.md).
 """
 
 import argparse

@@ -15,7 +15,7 @@ This reference is split by topic into the files below (paths relative to this fi
 |---|---|---|
 | [settings-json/editing.md](settings-json/editing.md) | Where settings.json lives, how to edit it, and what happens when it is invalid. | [Location and editing](settings-json/editing.md#location-and-editing) · [When settings.json is invalid](settings-json/editing.md#when-settingsjson-is-invalid) |
 | [settings-json/instances.md](settings-json/instances.md) | `aliases`, `default_config`, `config_dirs` and the global `defaults` for config.toml. | [aliases](settings-json/instances.md#aliases) · [default_config](settings-json/instances.md#default_config) · [config_dirs](settings-json/instances.md#config_dirs) · [defaults: global defaults for config.toml](settings-json/instances.md#defaults-global-defaults-for-configtoml) · [Credentials in defaults follow their target](settings-json/instances.md#credentials-in-defaults-follow-their-target) |
-| [settings-json/runtime.md](settings-json/runtime.md) | `logs.rotate_mb`, `instances.idle_threshold_secs`, the watchdog, update settings and `ui`. | [logs.rotate_mb](settings-json/runtime.md#logsrotate_mb) · [instances.idle_threshold_secs](settings-json/runtime.md#instancesidle_threshold_secs) · [watchdog](settings-json/runtime.md#watchdog) · [Watchdog tuning](settings-json/runtime.md#watchdog-tuning) · [update.download_chain](settings-json/runtime.md#updatedownload_chain) · [update.download_proxy](settings-json/runtime.md#updatedownload_proxy) · [update.skill_auto_update](settings-json/runtime.md#updateskill_auto_update) · [ui](settings-json/runtime.md#ui) |
+| [settings-json/runtime.md](settings-json/runtime.md) | `logs.rotate_mb`, `instances.idle_threshold_secs`, the watchdog, update settings and `ui`. | [logs.rotate_mb](settings-json/runtime.md#logsrotate_mb) · [instances.idle_threshold_secs](settings-json/runtime.md#instancesidle_threshold_secs) · [watchdog](settings-json/runtime.md#watchdog) · [Watchdog tuning](settings-json/runtime.md#watchdog-tuning) · [update.download_chain](settings-json/runtime.md#updatedownload_chain) · [update.download_proxy](settings-json/runtime.md#updatedownload_proxy) · [update.skill_auto_update](settings-json/runtime.md#updateskill_auto_update) · [update.agent_skills](settings-json/runtime.md#updateagent_skills) · [ui](settings-json/runtime.md#ui) |
 
 ## File shape
 
@@ -42,7 +42,8 @@ contains it behaves exactly like no file at all:
   "update": {
     "download_chain": null,
     "download_proxy": null,
-    "skill_auto_update": true
+    "skill_auto_update": true,
+    "agent_skills": true
   },
   "ui": {}
 }
@@ -76,6 +77,7 @@ means running instances keep the old value until `aproxy restart PORT|ALIAS`.
 | `update.download_chain` | array or `null` | `null` (built-in chain) | next install |
 | `update.download_proxy` | string or `null` | `null` | next install |
 | `update.skill_auto_update` | boolean | `true` | next install |
+| `update.agent_skills` | boolean | `true` | next install |
 | `ui` | object | `{}` | not used; the CLI checks only that it is an object and keeps its content |
 
 Integers are non-negative. A wrong type, an unknown key, a value outside its allowed set, a missing

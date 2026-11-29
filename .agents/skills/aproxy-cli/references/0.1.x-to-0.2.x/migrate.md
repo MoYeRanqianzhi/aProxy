@@ -1,12 +1,14 @@
-# Version compatibility: converting files with aproxy migrate
+# Moving from 0.1.x to 0.2.x: converting files with aproxy migrate
 
-Part of [compatibility.md](../compatibility.md), which lists the other parts. Converting 0.1.x settings.json and config files with `aproxy migrate`, and settling with the user what it leaves for review.
+Part of the guide for moving from 0.1.x to 0.2.x; [moving.md](moving.md) has the steps and lists the
+other files. This file covers step 6: converting 0.1.x settings.json and config files with
+`aproxy migrate`, and settling with the user what it leaves for review.
 
 ## Converting the files with aproxy migrate
 
 `aproxy migrate` rewrites 0.1.x files into the 0.2.0 shape using the two rename tables in [renamed-keys.md](renamed-keys.md)
 ("settings.json keys renamed in 0.2.0" and "Config keys renamed in 0.2.0"). Only 0.2.0 and later
-have it, so run it with the new CLI after step 4 of [from-0.1.md](from-0.1.md). It changes only what has one mechanical answer and
+have it, so run it with the new CLI after step 4 of [moving.md](moving.md#moving-from-01x-to-020). It changes only what has one mechanical answer and
 leaves alone any file that needs a decision, so it never guesses on the user's behalf. That
 decision is made per file: in one run some files can be converted while others are left for review,
 and a review point about a path (an alias whose file is gone) is reported on its own, so the
@@ -52,13 +54,13 @@ moved, so the user sees it exactly as it was. Each point names the original key 
 
 | Message | Why | What to do |
 |---|---|---|
-| on `request_transform`, `response_transform` or `heartbeat_transform`: "Choose the format program, stages and arguments before migrating this file." | A 0.1.x transformer has no rename: 0.2.0 speaks a different protocol, so the program itself has to change. | Replace the table with a `[[format]]` entry whose `command` speaks protocol 1 (an official `aproxy-format` role or the user's rewritten program) and whose `stages` list what it serves; `mode` becomes `process`, `idle_timeout_secs` becomes `worker_idle_secs`, `pool_max` and `timeout_secs` keep their names. The aproxy-format skill covers choosing or writing the program. Or delete the table if the user no longer needs it. Then run migrate again for the remaining keys. |
+| on `request_transform`, `response_transform` or `heartbeat_transform`: "Choose the format program, stages and arguments before migrating this file." | A 0.1.x transformer has no rename: 0.2.0 speaks a different protocol, so the program itself has to change. | Replace the table with a `[[format]]` entry whose `command` speaks protocol 1 (an official `aproxy-format` role or the user's rewritten program) and whose `stages` list what it serves; `mode` becomes `process`, `idle_timeout_secs` becomes `worker_idle_secs`, `pool_max` and `timeout_secs` keep their names. The aproxy-format skill's `references/0.1.x-to-0.2.x/moving.md` maps the official 0.1.x aproxy-format setup onto its roles and covers porting a program of the user's own. Or delete the table if the user no longer needs it. Then run migrate again for the remaining keys. |
 | on a format's `extra`: the same message | 0.2.0 has no `extra`. | Pass the data through the entry's `args` or `env` and change the program to read it from there. |
-| on `defaults.api_key`, a top-level `api_key`, or a secret header in `defaults.extra_headers` / `override_headers`: "Set defaults.base_url first, so it is clear which upstream this credential belongs to." | 0.2.0 sends a global credential only to the upstream it is bound to (settings-json.md, "Credentials in defaults follow their target"). 0.1.0 had no global key; these come from files written for a 0.2.0 pre-release. | Ask the user which upstream the key belongs to and set `defaults.base_url` to it; move a top-level `api_key` to `defaults.api_key`. Or move the key into the config.toml of the instances that use it. |
+| on `defaults.api_key`, a top-level `api_key`, or a secret header in `defaults.extra_headers` / `override_headers`: "Set defaults.base_url first, so it is clear which upstream this credential belongs to." | 0.2.0 sends a global credential only to the upstream it is bound to ([../latest/settings-json/instances.md, "Credentials in defaults follow their target"](../latest/settings-json/instances.md#credentials-in-defaults-follow-their-target)). 0.1.0 had no global key; these come from files written for a 0.2.0 pre-release. | Ask the user which upstream the key belongs to and set `defaults.base_url` to it; move a top-level `api_key` to `defaults.api_key`. Or move the key into the config.toml of the instances that use it. |
 | "Cannot move this key without overwriting `<new key>`." | The file has both the old and the new key, possibly with different values. | Ask the user which value is right, delete the other key, run migrate again. |
 | "Unrecognized key; it is not a documented 0.1.x rename." | Neither version knows the key: a typo, `upstream_url` from an alpha build, or a top-level `api_key` once `defaults.base_url` is set. | Rename `upstream_url` to `base_url`. A key that holds a credential (`api_key`, a token) is never just deleted: ask the user where it belongs and move it there (`defaults.api_key`, or the config of the instance that uses it). Fix or delete anything else (`aproxy config unset KEY --config FILE`, `aproxy settings unset KEY`). |
 | "This member occurs more than once; choose which value to keep." | settings.json names one key twice. | Keep one. |
-| "This value or file is not valid in the target format." | 0.2.0 rejects the value even after the rename, or the file is not valid TOML or JSON. | Fix what the line points to, using config-toml.md or settings-json.md. |
+| "This value or file is not valid in the target format." | 0.2.0 rejects the value even after the rename, or the file is not valid TOML or JSON. | Fix what the line points to, using [../latest/config-toml.md](../latest/config-toml.md) or [../latest/settings-json.md](../latest/settings-json.md). |
 | "Repair settings.json first so startup can validate this configuration." | A config file waits for settings.json. | Settle settings.json first, then run migrate again. |
 | "This alias or default_config points to a file that does not exist; remove the alias or restore the file." | settings.json names a config that is gone. | Ask the user: remove the alias (`aproxy alias remove NAME`) or `default_config`, or put the file back. |
 | "This config_dirs entry does not exist; remove it from settings.json or create it." | A configured directory is gone. | Ask the user: remove the entry from `config_dirs` or create the directory. |
@@ -71,7 +73,9 @@ which program sees the user's requests, or which of two values wins. Then run
 **Output.** One block per file: the path and "Would migrate" (with `--dry-run`), "Migrated",
 "Already current", "Left unchanged; review needed" or "Failed", then one line per change
 (`old → new = value`) or per point to settle (`key:line: message (section)`; a point about the whole
-file has no key or line and prints as `: message (section)`). Secrets are masked in the report, not
+file has no key or line and prints as `: message (section)`). The section names the place in this
+skill that explains the point, as a path relative to the skill's `references/` directory, such as
+`0.1.x-to-0.2.x/renamed-keys.md#config-keys-renamed-in-020`. Secrets are masked in the report, not
 in the files. The last line reminds that running instances keep the configuration they loaded.
 
 The text follows the user's language, so on a Chinese system the headings and messages are Chinese.
@@ -91,7 +95,7 @@ A file edited by someone else while migrate ran, or one whose written text faile
 and was put back from its backup, is left for review (exit 5 or 3), not a failure: run migrate again.
 
 **What it leaves alone.** Running instances, until they restart; desired-state records; the 0.1.x
-leftovers of step 5 in [from-0.1.md](from-0.1.md); the programs that format entries run.
+leftovers of step 5 in [moving.md](moving.md#moving-from-01x-to-020); the programs that format entries run.
 
 Elsewhere 0.2.0 points at migrate when it meets a 0.1.x file. Most commands end their error list
 with ``Preview the 0.1.x changes with `aproxy migrate --dry-run`, then run `aproxy migrate`.``,
@@ -113,7 +117,7 @@ $ aproxy migrate --dry-run
   download_proxy → update.download_proxy = "http://***@127.0.0.1:7890"
   — → schema = 1
 <home>/relay.toml: Left unchanged; review needed
-  request_transform:5: Choose the format program, stages and arguments before migrating this file. (compatibility/renamed-keys.md#config-keys-renamed-in-020)
+  request_transform:5: Choose the format program, stages and arguments before migrating this file. (0.1.x-to-0.2.x/renamed-keys.md#config-keys-renamed-in-020)
 <home>/work.toml: Would migrate
   max_body_mb → max_request_mb = 32
   read_timeout_secs → timeouts.first_byte_secs = 600

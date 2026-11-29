@@ -23,7 +23,7 @@ The text output follows the user's language; `--json` is always English. `--json
 and `summary`.
 
 The full procedure, what each review point means and how to settle it with the user:
-compatibility.md, "Converting the files with aproxy migrate".
+[../../0.1.x-to-0.2.x/migrate.md, "Converting the files with aproxy migrate"](../../0.1.x-to-0.2.x/migrate.md#converting-the-files-with-aproxy-migrate).
 
 ## config
 

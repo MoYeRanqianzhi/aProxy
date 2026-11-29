@@ -105,6 +105,19 @@ in parallel with the binary; a failed skill update does not fail the install. `f
 For one run, `aproxy install --no-skills` skips them and `aproxy install --skills-only` updates only
 them, even when this field is `false`.
 
+## update.agent_skills
+
+`true` (the default): once `aproxy install` or `aproxy skill install` has put the skill files in
+`<APROXY_HOME>/skills/`, it copies the small pointer skill `aproxy` into `~/.agents/skills/aproxy/`
+and Claude Code's skills directory, so agents find the full skills (behaviors.md, "Skill
+documentation"). `false`: the agent directories are left alone; the skill files under
+`<APROXY_HOME>/skills/` are still updated. For one run, `--no-agent-skills` on `install` or
+`skill install` does the same, and the install scripts take `APROXY_NO_AGENT_SKILLS=1` (install.ps1
+also `-NoAgentSkills`). Turning it off does not remove copies written earlier: delete
+`~/.agents/skills/aproxy/` and Claude Code's `skills/aproxy/` by hand if the user wants them gone.
+0.2.0-beta.1 and earlier do not know this key and report it as unknown, so a settings.json that sets
+it stops those binaries with exit 3.
+
 ## ui
 
 Not used. The desktop window keeps its own preferences under `<home>/desktop/`, not in

@@ -1,6 +1,20 @@
-# Version compatibility: moving from 0.1.x to 0.2.0
+# Moving from 0.1.x to 0.2.x
 
-Part of [compatibility.md](../compatibility.md), which lists the other parts. Moving a 0.1.x installation to 0.2.0: the steps, the commands that changed, and going back.
+Read this before moving an installation from 0.1.x to 0.2.0 or later, or before going back. The move
+cannot be done in place; this file has the steps, the commands that changed and the way back. The
+other files in this folder (paths relative to this file) cover the rest of the move:
+
+| File | Covers |
+|---|---|
+| [differences.md](differences.md) | What a user or an agent sees differently on 0.1.0 and on 0.2.x, row by row. Read it to tell the user what will change, or when something these docs describe does not show up on a 0.1.0 instance. |
+| [migrate.md](migrate.md) | Converting settings.json and the config files with `aproxy migrate` (step 6 below), and settling with the user what it leaves for review. |
+| [renamed-keys.md](renamed-keys.md) | The old-to-new key tables for settings.json and config.toml, for editing by hand. |
+
+An instance that uses `request_transform` or `response_transform` needs more: 0.2.0 replaced those
+keys with `[[format]]` entries speaking a new protocol, and the aproxy-format skill's
+`references/0.1.x-to-0.2.x/moving.md` covers porting them. To operate a 0.1.0 installation that
+stays as it is, read [../0.1.x/overview.md](../0.1.x/overview.md) instead; for 0.2.x itself, the
+files under `../latest/`.
 
 ## Moving from 0.1.x to 0.2.0
 
@@ -69,8 +83,14 @@ moment with the user first.
    is back on its old port, agent clients need no change.
 8. Refresh these documents. 0.2.0 does not overwrite skill directories it did not install, and the
    ones 0.1.x left have no manifest, so first rename `<home>/skills` to `<home>/skills.0.1`, then run
-   `aproxy skill install`. Check that the agent's skills directory links to or copies
-   `<home>/skills/aproxy-cli`, then delete `<home>/skills.0.1`.
+   `aproxy skill install`. It puts the 0.2.x documents in `<home>/skills/` and the small pointer
+   skill `aproxy` into `~/.agents/skills/` and Claude Code's skills directory, so agents find the
+   documents through it (unless the user turned that off with `--no-agent-skills`,
+   `update.agent_skills = false` or `APROXY_NO_AGENT_SKILLS`). An agent's skills directory may still
+   hold a copy of the 0.1.x documents, made by hand earlier; the agent would read that stale copy
+   first, so remove it, or replace it with a link to `<home>/skills/aproxy-cli`, with the user's
+   agreement. A link to `<home>/skills/aproxy-cli` already there works again once the new documents
+   are in place. Then delete `<home>/skills.0.1`.
 
 ### Commands changed in 0.2.0
 
@@ -94,7 +114,7 @@ longer starts an instance: it prints the help and exits 2.
 | `aproxy --config <file> config …` | `aproxy config --config <alias or file> …`, before or after the subcommand |
 | `aproxy install --variant v3\|baseline` | `aproxy install --cpu x86-64-v3\|baseline`; `--variant` now picks `desktop` or `headless` |
 
-Exit codes now follow one table in every command (commands.md, "Output and exit codes"): a script
+Exit codes now follow one table in every command ([../latest/commands/before-you-run.md, "Output and exit codes"](../latest/commands/before-you-run.md#output-and-exit-codes)): a script
 that treated any nonzero exit as failure should know 3 (invalid configuration), 4 (not found) and 5
 (partly done), and that stopping an instance that is not running exits 0. Log lines no longer appear on
 stdout, so a script can read the output of `--json` directly.

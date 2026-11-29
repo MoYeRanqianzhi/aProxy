@@ -197,7 +197,7 @@ Rate each finding, give the verdict, write the report (below).
 12. **The protocol is a promise about data.** Reports carrying header values or body text,
     credentials in `state`, stages declared but not implemented, replies that ignore the advertised
     limits: data goes where the protocol said it would not. Medium to High, rated by what leaks. The
-    full protocol is in the aproxy-format skill (`references/protocol.md`).
+    full protocol is in the aproxy-format skill (`references/latest/protocol.md`).
 13. **Reputation is weak evidence.** Stars and forks measure attention, not safety, and can be
     bought; few stars means few people have looked, not malice.
 14. **What you could not check is not a pass.** A binary you could not inspect, a dependency you did

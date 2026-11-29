@@ -1,13 +1,15 @@
-# Version compatibility: keys renamed in 0.2.0
+# Moving from 0.1.x to 0.2.x: keys renamed in 0.2.0
 
-Part of [compatibility.md](../compatibility.md), which lists the other parts. The old-to-new key tables for settings.json and config.toml, for editing by hand.
+Part of the guide for moving from 0.1.x to 0.2.x; [moving.md](moving.md) has the steps and lists the
+other files. This file has the old-to-new key tables for settings.json and config.toml, for editing
+by hand what [migrate.md](migrate.md) leaves for review.
 
 ## settings.json keys renamed in 0.2.0
 
 `aproxy migrate` applies this table; edit by hand only what it leaves for review. A flat 0.1.x
 file is rejected field by field: every old top-level key is reported as `config_unknown_key`, `watchdog: true|false` as
 `config_type` ("watchdog must be an object"), and commands that need settings stop with exit 3
-(settings-json.md, "When settings.json is invalid"). `aproxy settings show`, `aproxy doctor` and the
+([../latest/settings-json/editing.md, "When settings.json is invalid"](../latest/settings-json/editing.md#when-settingsjson-is-invalid)). `aproxy settings show`, `aproxy doctor` and the
 other tolerated commands still run, so you can inspect the file and repair it one key at a time;
 `aproxy settings unset` accepts the old keys even though this version does not know them.
 
@@ -40,8 +42,8 @@ Two behaviors differ from a pure rename:
   `defaults.extra_headers`) is an error without `defaults.base_url`, because the key would otherwise
   be inherited by every instance and sent to every upstream. Set `defaults.base_url` first. After
   that, only instances whose own `base_url` names the same target inherit the key; an instance that
-  points elsewhere keeps working but sends no key unless its own config.toml sets one (settings-json.md,
-  "Credentials in defaults follow their target").
+  points elsewhere keeps working but sends no key unless its own config.toml sets one
+  ([../latest/settings-json/instances.md, "Credentials in defaults follow their target"](../latest/settings-json/instances.md#credentials-in-defaults-follow-their-target)).
 - **0.1.x had no `language` or `ui`.** Both are optional; leave them out and take the built-in
   defaults (`"system"` and `{}`).
 
@@ -82,14 +84,14 @@ row except the transformer tables and format `extra`, which it leaves for the us
 | `keepalive_heartbeat = "..."` | `[keepalive] heartbeat = "..."` |
 | `max_retry_backoff_secs = N` | `[retry] max_backoff_secs = N` |
 | `bounded_retry_paths = ["..."]` | `[[retry.rules]]` entries with `path` (regex) and `max_attempts` (required; `0` = no limit), plus optional `status` |
-| `[request_transform]`, `[response_transform]`, `[heartbeat_transform]` tables | `[[format]]` array entries with `command`, `args`, `process`, and `stages` (config-toml.md, format); `pool_max` and `timeout_secs` keep their names. The program itself must speak protocol 1; the official `aproxy-format run` command is replaced by one subcommand per role |
+| `[request_transform]`, `[response_transform]`, `[heartbeat_transform]` tables | `[[format]]` array entries with `command`, `args`, `process`, and `stages` ([../latest/config-toml/format.md](../latest/config-toml/format.md#format)); `pool_max` and `timeout_secs` keep their names. The program itself must speak protocol 1; the official `aproxy-format run` command is replaced by one subcommand per role |
 | format `mode = "spawn"\|"persistent"` | `process = "spawn"\|"persistent"` |
 | format `idle_timeout_secs = N` | `worker_idle_secs = N` |
 | format `every_attempt = true` | add `"retry"` to `stages` next to `"request"` |
 | format `extra = "..."` | pass the data through `args` or `env` |
 
 The 0.1.x `upstream_url` name is older still and also no longer read; it is `base_url` in 0.2.0 and
-in 0.1.0's stable line (the "What these docs describe" table in [versions.md](versions.md)).
+in 0.1.0's stable line ([differences.md](differences.md)).
 
 To edit by hand, changing one key at a time with `aproxy config set KEY VALUE` and
 `aproxy config unset OLD` is safe: an unknown key does not block unrelated edits, and `unset`
@@ -98,9 +100,9 @@ prints the file's values and exits 3 if anything is still wrong.
 
 If the binary was replaced while 0.1.x instances were still running (their ports stay busy, and
 `aproxy start` reports the port in use by another program), stop them with the 0.1.x binary they run from, under the same home: get it back (the copy from
-step 2 of [from-0.1.md](from-0.1.md), or the v0.1.0 release asset saved under another name outside
+step 2 of [moving.md](moving.md#moving-from-01x-to-020), or the v0.1.0 release asset saved under another name outside
 `<home>/bin/`, so the 0.2.0 binary stays in place) and, once the user agrees, run `<that binary> stop <port>` (or
 `stop all`). The current CLI does not list 0.1.x instances, since their records have another name,
 and cannot reach their control channel, so `aproxy stop --force` and `aproxy install --force` do
 not end them either (`install --force` only lists them as processes it did not stop). Then continue
-from step 5 in [from-0.1.md](from-0.1.md).
+from step 5 in [moving.md](moving.md#moving-from-01x-to-020).

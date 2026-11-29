@@ -50,7 +50,7 @@ Make your changes on a new branch. The installed copies of the skills (under `<h
 an agent's skills directory) are not where the change goes.
 
 In the commands below, `SP` stands for
-`python -I .claude/skills/aproxy-contribute-security/scripts/signal_patterns.py`, run from the root
+`python -I .agents/skills/aproxy-contribute-security/scripts/signal_patterns.py`, run from the root
 of that checkout, so that the script reads the catalogs you are changing.
 
 ### 1. Write down the finding
@@ -139,7 +139,7 @@ Keep each command's output for the pull request:
   aProxy repository's own front end (`aproxy-desktop/ui/src`) and official format
   (`aproxy-format/src`), and any clean package you have. Say how many hits there are and why the
   judging text handles them.
-- `git diff --numstat origin/main -- .claude/skills/`: the second column, deletions, must be 0 on
+- `git diff --numstat origin/main -- .agents/skills/`: the second column, deletions, must be 0 on
   every line. Anything else means existing text changed: undo that and add instead.
 - Where ripgrep is installed, also run each new pattern with `rg` (`rg -P` for lookaround). The
   skills tell auditors to search with ripgrep, and its syntax differs from Python's in places.

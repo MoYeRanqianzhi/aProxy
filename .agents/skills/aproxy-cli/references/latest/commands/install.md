@@ -6,11 +6,13 @@ Part of [commands.md](../commands.md), which lists the other parts. Installing, 
 
 ```
 aproxy install [latest|VERSION] [--pre] [--allow-downgrade] [--cpu x86-64-v3|baseline]
-               [--variant desktop|headless] [--download-proxy URL] [--no-skills] [--json]
-aproxy install --from PATH [--variant desktop|headless] [--no-skills] [--download-proxy URL] [--json]
-aproxy install --adopt [--no-path] [--no-shortcut] [--no-skills] [--json]
+               [--variant desktop|headless] [--download-proxy URL] [--no-skills]
+               [--no-agent-skills] [--json]
+aproxy install --from PATH [--variant desktop|headless] [--no-skills] [--no-agent-skills]
+               [--download-proxy URL] [--json]
+aproxy install --adopt [--no-path] [--no-shortcut] [--no-skills] [--no-agent-skills] [--json]
 aproxy install --check [--pre] [--variant desktop|headless] [--download-proxy URL] [--json]
-aproxy install [latest|VERSION] --skills-only [--pre] [--download-proxy URL]
+aproxy install [latest|VERSION] --skills-only [--pre] [--download-proxy URL] [--no-agent-skills]
 aproxy install --abort
 aproxy install --force [latest|VERSION] [--pre] [--variant desktop|headless]
                [--cpu x86-64-v3|baseline] [--download-proxy URL] [--yes]
@@ -40,6 +42,7 @@ copy.
 | `--cpu x86-64-v3\|baseline` | which x86-64 build to download; default `x86-64-v3` when the CPU has AVX2 and the target publishes one (x86_64 Windows, x86_64 Linux gnu and x86_64 macOS), baseline otherwise |
 | `--download-proxy URL` | proxy for downloads only; default `update.download_proxy` in settings.json (not read by `--force`), then the environment's proxy settings. Unrelated to config.toml's `proxy` |
 | `--no-skills` | skip the skill update this time (permanently: `update.skill_auto_update` in settings.json). Not with `--force`, which never updates skills |
+| `--no-agent-skills` | update the skill documents but do not copy the pointer skill `aproxy` into the user's agent directories this time (permanently: `update.agent_skills` in settings.json); behaviors.md, "Skill documentation", explains the pointer. Not with `--force` or `--abort` |
 | `--from PATH` | install a local binary; its `--version` output decides the version. A version older than the running CLI needs `--allow-downgrade`, as online; below 0.2.0 is always refused |
 | `--adopt` | copy the binary you are running into `<home>/bin/`, move running instances onto it, then add `<home>/bin` to the user's `PATH` and, for the desktop build, an app menu entry that opens the window ([What --adopt sets up](#what---adopt-sets-up)) |
 | `--no-path` | with `--adopt`: leave `PATH` alone |
@@ -48,7 +51,7 @@ copy.
 | `--abort` | cancel an install that has not reached the swap |
 | `--check` | only report which version `install` would install, and whether it is newer than the running one; downloads nothing and changes nothing ("Checking for an update" below). Combines only with `--pre`, `--variant`, `--download-proxy` and `--json` |
 | `--json` | machine-readable output on stdout, human lines on stderr: one JSON object per line during an install, one document with `--check` ("Exit codes and `--json`" below). Not with `--abort` or `--skills-only` |
-| `--force` | stop every aproxy process of this home and replace the binary without the hand-over ([Force install](force-install.md#force-install)). `--adopt`, `--abort`, `--skills-only`, `--no-skills`, `--allow-downgrade`, `--check` and `--json` cannot be combined with it: the command stops with a usage error (exit 2) and does nothing |
+| `--force` | stop every aproxy process of this home and replace the binary without the hand-over ([Force install](force-install.md#force-install)). `--adopt`, `--abort`, `--skills-only`, `--no-skills`, `--no-agent-skills`, `--allow-downgrade`, `--check` and `--json` cannot be combined with it: the command stops with a usage error (exit 2) and does nothing |
 | `--yes` | with `--force`: do not ask for confirmation; required when stdin is not a terminal |
 | `--variant desktop\|headless` | the build to install, with or without the desktop interface; default the build you run, so upgrades keep it ("Choosing the variant" below). With `--from` it is a check, not a choice: the file must be that build, or nothing is installed. Not with `--adopt`, `--abort` or `--skills-only` |
 
@@ -70,9 +73,9 @@ copy.
   `Target version <v> is older than the current version <v>. Use --allow-downgrade to downgrade.`
 - Nothing below 0.2.0 is installed, `--allow-downgrade` and `--from` included:
   `Target version <v> is below the minimum 0.2.0. Versions 0.1.x and 0.2.0 or later have incompatible control protocols and disk layouts. …`
-  compatibility.md, "Going back to
-  0.1.x", explains the way back. Likewise a 0.1.x `aproxy install` cannot reach 0.2.0; see
-  "Moving from 0.1.x to 0.2.0" there.
+  [../../0.1.x-to-0.2.x/moving.md, "Going back to 0.1.x"](../../0.1.x-to-0.2.x/moving.md#going-back-to-01x)
+  explains the way back. Likewise a 0.1.x `aproxy install` cannot reach 0.2.0; see
+  "Moving from 0.1.x to 0.2.0" in the same file.
 - Downloads try the channels in `update.download_chain` (settings-json.md), by default github, npm,
   cargo-binstall, cargo. Each downloaded binary must run its `--version` on this machine and report
   the target version and variant. When it does not run: a desktop build is replaced by the headless
@@ -164,7 +167,10 @@ and run `aproxy install` again. An instance you stop while the install runs is s
   copy are deleted.
 - While instances roll, `status` marks them `Replacing the binary during a rolling install. …`; do not stop or restart those.
 - Skill documents are updated alongside into `<home>/skills/<name>/`; a skill failure does not
-  fail the install. They are not linked into any agent's skill directory.
+  fail the install. Once they are in place, the small pointer skill `aproxy` is copied into
+  `~/.agents/skills/` and Claude Code's skills directory unless turned off, and the install reports
+  it in one line, such as `Agents can already find the aProxy skills; nothing changed.`
+  (behaviors.md, "Skill documentation"). Nothing else is written into an agent's directories.
 - `Installation is already in progress (…)`: wait for it; a record whose installer died
   is taken over, a live one only after 600 s without progress.
 
@@ -206,7 +212,7 @@ With `--json` an install prints one JSON object per line on stdout, each with `"
 {"schema":1,"event":"phase","phase":"downloading","at":1763540000000}
 {"schema":1,"event":"progress","phase":"downloading","bytes":4194304,"total":9437184}
 {"schema":1,"event":"instance","port":12346,"outcome":"restarted"}
-{"schema":1,"event":"result","outcome":"installed","version":"0.2.0-alpha.4"}
+{"schema":1,"event":"result","outcome":"installed","version":"0.2.0-alpha.4","agent_skills":{"status":"unchanged","touched":[],"failed":[]}}
 ```
 
 - `plan` comes first, once the target version is known and the checks above passed: the running
@@ -220,6 +226,9 @@ With `--json` an install prints one JSON object per line on stdout, each with `"
 - `result` is the last line: `outcome` is `installed`, `up_to_date` or `failed`; a failure adds
   `"error":{"code","message","details"}`, and `version` is null when it failed before the target
   version was known. A failure that early, or a refusal by the checks above, prints only this line.
+  Every `result` also has `agent_skills`, the outcome of copying the pointer skill: `status`
+  (`changed`, `unchanged`, `skipped` or `failed`), `touched` (the files written) and `failed` (one
+  `dir` and `reason` per directory not written); behaviors.md, "Skill documentation", has the details.
 
 **If `aproxy` itself will not run.** On Windows the swap renames the old binary to a unique
 `<home>/bin/aproxy.old-<nanoseconds>-<pid>.exe` before moving the new one in, and

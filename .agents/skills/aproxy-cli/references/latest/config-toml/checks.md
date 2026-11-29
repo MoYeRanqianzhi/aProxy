@@ -20,7 +20,7 @@ show` prints the same diagnostics on stderr and exits 3.
 | Code | Meaning and fix |
 |---|---|
 | `config_syntax` | Not valid TOML. The message includes the parser's location. |
-| `config_unknown_key` | A key this version does not know, including every old 0.1.x name. Remove it with `aproxy config unset KEY` or rename it (compatibility.md lists the renames). |
+| `config_unknown_key` | A key this version does not know, including every old 0.1.x name. Remove it with `aproxy config unset KEY` or rename it ([../../0.1.x-to-0.2.x/renamed-keys.md](../../0.1.x-to-0.2.x/renamed-keys.md#config-keys-renamed-in-020) lists the renames). |
 | `config_type` | The value has the wrong type, for example a string where an integer belongs. |
 | `config_invalid_value` | A value outside its allowed set: `delivery` not `forward`/`retry`, `keepalive.trigger = "always"`, an invalid regex, a status outside 100-599, `pool_max = 0`, `breaker_cooldown_secs = 0`, a bad `base_url`, or a `keepalive.heartbeat` that breaks SSE framing. |
 | `config_missing_key` | A required key is absent: `base_url` at start, `max_attempts` in a retry rule, `command` or `stages` in a format. |

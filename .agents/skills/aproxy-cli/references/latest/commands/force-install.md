@@ -86,7 +86,7 @@ instance relaunches it within 5 minutes, and so does the next `aproxy start`.
 `注意：下面这些进程从 <dir> 运行，但不在台账里…` ("these processes run from `<dir>` but are not in the
 ledger") lists processes force install did not stop. They may be 0.1.x instances or watchdogs, which
 keep no ledger, or other programs placed in `bin/`; find out which before acting. Stop 0.1.x ones
-with the 0.1.x CLI (compatibility.md, "Moving from 0.1.x to 0.2.0").
+with the 0.1.x CLI ([../../0.1.x-to-0.2.x/moving.md, "Moving from 0.1.x to 0.2.0"](../../0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020)).
 
 **When the installed `aproxy` does not run at all.** Download the release asset for this platform
 from https://github.com/MoYeRanqianzhi/aProxy/releases, check it against its `.sha256`, and, once the

@@ -11,6 +11,12 @@ aProxy sits between an agent client and its LLM API. The client sends requests t
 response. The client sees a slow answer instead of an error, so long agent runs survive overloaded
 or flaky upstreams.
 
+This skill and the files under `references/latest/` describe aProxy 0.2.x. 0.1.x differs in ways
+that break commands written for 0.2.x (start flags, config keys, exit codes, output), so check
+`aproxy --version` first: if it prints `aproxy 0.1.0` rather than `aproxy v0.2…`, operate it with
+[references/0.1.x/overview.md](references/0.1.x/overview.md), and move it to 0.2.x with
+[references/0.1.x-to-0.2.x/moving.md](references/0.1.x-to-0.2.x/moving.md).
+
 ## How it works, in enough detail to reason about it
 
 - **It buffers, then replays.** aProxy reads the whole upstream response before sending anything
@@ -167,7 +173,7 @@ time. Each restart is quick, but like `restart` it cuts what the instance still 
 0.1.x cannot upgrade to 0.2.0 in place: its `aproxy install` stops with `--version 输出无版本号`
 ("no version number in the --version output") before changing anything, and the two lines cannot
 control each other's instances. Move by reinstalling, as
-[compatibility/from-0.1.md](references/latest/compatibility/from-0.1.md) describes.
+[0.1.x-to-0.2.x/moving.md](references/0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020) describes.
 
 0.2.0 also renamed most settings.json and config.toml keys and refuses the old ones, so after the
 reinstall nothing starts until the files are converted. `aproxy migrate --dry-run` shows what will
@@ -177,8 +183,8 @@ with no upstream named for it, an old key next to its new name) are left untouch
 settle. Those are the user's decisions, about where a credential goes or which program sees their
 requests, so ask rather than pick, and never delete a key that holds a credential. Show the user the preview before running it; afterwards
 `aproxy doctor` must report no errors.
-[compatibility/migrate.md](references/latest/compatibility/migrate.md) has the procedure and what each
-review point means; [compatibility/renamed-keys.md](references/latest/compatibility/renamed-keys.md)
+[0.1.x-to-0.2.x/migrate.md](references/0.1.x-to-0.2.x/migrate.md) has the procedure and what each
+review point means; [0.1.x-to-0.2.x/renamed-keys.md](references/0.1.x-to-0.2.x/renamed-keys.md)
 has both rename tables for editing by hand.
 When any command reports a key such as `max_body_mb`, `forward_only` or `read_timeout_secs` as
 unknown, or ends its errors with a suggestion to run `aproxy migrate`, this is the situation. The
@@ -216,8 +222,12 @@ then only the part the task needs, so the rest stays out of your context.
 | Setting up Claude Code, Codex, Gemini CLI or another client | [clients.md](references/latest/clients.md) |
 | How retries, heartbeats, streaming, disk cache, forward-only mode, format programs, IPC, logs, watchdog and install work | [behaviors.md](references/latest/behaviors.md) |
 | A symptom or log message to explain | [troubleshooting.md](references/latest/troubleshooting.md) |
-| Whether these docs match the installed version; moving from 0.1.x to 0.2.0; converting 0.1.x settings and config files (`aproxy migrate`) and the old-to-new key tables | [compatibility.md](references/latest/compatibility.md) |
+| Whether these docs match the installed version, and which documents to read for another version | [compatibility.md](references/latest/compatibility.md) |
+| Operating, configuring or troubleshooting a 0.1.x installation that stays on 0.1.x | [0.1.x/overview.md](references/0.1.x/overview.md) |
+| Moving from 0.1.x to 0.2.x or back: the steps, converting the files (`aproxy migrate`), the old-to-new key tables, what changes for the user | [0.1.x-to-0.2.x/moving.md](references/0.1.x-to-0.2.x/moving.md) |
 
-These references describe aProxy 0.2.0, pre-releases included; compatibility.md lists where 0.1.0
-behaves differently. Check `aproxy --version` (and the versions `aproxy status` reports for running
-instances) before relying on a detail; compatibility.md explains what to do on a mismatch.
+The files under `references/latest/` describe aProxy 0.2.x; an older line that works differently
+has a folder of its own next to it, and
+[compatibility/versions.md](references/latest/compatibility/versions.md) says which to read. Check
+`aproxy --version` (and the versions `aproxy status` reports for running instances) before relying
+on a detail; compatibility.md explains what to do on a mismatch.

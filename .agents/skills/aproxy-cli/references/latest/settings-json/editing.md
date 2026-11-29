@@ -44,7 +44,7 @@ Part of [settings-json.md](../settings-json.md), which lists the other parts. Wh
   Otherwise prefer `aproxy settings set`, which stores the value in the shape this version expects.
   After any hand edit run `aproxy settings show` or `aproxy doctor`.
 - Any key not documented here is an error (`config_unknown_key`), not a value that is ignored. That
-  includes the flat field names of older releases; compatibility.md maps them to these keys.
+  includes the flat field names of older releases; [../../0.1.x-to-0.2.x/renamed-keys.md](../../0.1.x-to-0.2.x/renamed-keys.md#settingsjson-keys-renamed-in-020) maps them to these keys.
 
 The settings command's own exit codes: 0 stored, unchanged, or printed; 2 a malformed key path or a
 value that is not valid JSON; 3 the change would make the file invalid, or the file cannot be read

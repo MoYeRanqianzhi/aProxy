@@ -137,7 +137,7 @@ standard location):
 ```sh
 npm install -g @meowo/aproxy@next            # with the desktop interface; picks the right binary
 npm install -g @meowo/aproxy-headless@next   # without it (servers, Linux without WebKitGTK); both provide the aproxy command, install one
-cargo install aproxy --locked --version 0.2.0-alpha.2   # builds from source; needs rustc 1.90+
+cargo install aproxy --locked --version 0.2.0-beta.1    # builds from source; needs rustc 1.90+
 ```
 
 Pre-releases go to npm's `next` tag and the `latest` tag is kept for stable releases; cargo

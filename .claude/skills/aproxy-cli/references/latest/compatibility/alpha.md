@@ -12,8 +12,9 @@ Those alphas keep their runtime records under other names and shapes: the instan
 those alphas is out of reach for this version's CLI:
 
 - `aproxy status` lists it only among the other aproxy processes, and `aproxy stop <port>` answers
-  `No running aProxy instance on port <port>.`, although the
-  process is still serving.
+  `No running aProxy instance on port <port>.` or, for an instance that still answers the control
+  channel, `The instance on port <port> answered, but its reply could not be accepted: …`; either
+  way the process keeps serving.
 - Neither `aproxy restore` nor the watchdog brings it back after a crash.
 
 Stop the instances **before** installing. An install started while they run stops before it
@@ -25,7 +26,9 @@ The alpha binary stays in place; follow the steps below and install again.
 1. With the alpha CLI: `aproxy status`, note each instance's port, config and one-off flags, then
    `aproxy stop all` and check that `aproxy status` lists nothing.
 2. Install this version, then `aproxy start <alias|path>` for each instance. `start` writes the
-   current records.
+   current records. If `start` stops with exit 3 because settings.json or a config still has the
+   0.1.x shape (alpha.1 writes that shape on every save), convert first: `aproxy migrate --dry-run`,
+   `aproxy migrate`, then `aproxy doctor`, as [migrate.md](migrate.md) describes.
 3. Delete what the alpha left in `<home>/run/`: `*.pid`, `*.restore` and `watchdog.claim`. Nothing
    reads them.
 

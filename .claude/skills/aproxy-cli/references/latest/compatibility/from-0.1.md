@@ -27,7 +27,9 @@ moment with the user first.
    in that instance's config.toml).
 2. Copy what going back would need into a private folder only the user can read: `settings.json`,
    every config file the instances and aliases use (including those outside `<home>`), the
-   `<home>/run/*.restore` files and the 0.1.x binary from `<home>/bin/`. Keep the folder until the
+   `<home>/run/*.restore` files and the 0.1.x binary that runs as `aproxy` (find it with
+   `command -v aproxy`, on Windows `where.exe aproxy`: an npm or cargo install keeps it outside
+   `<home>/bin/`, and there may be more than one). Keep the folder until the
    new setup has run without trouble; it holds credentials, so tell the user where it is and delete
    it together once it is no longer needed.
 3. With the 0.1.x CLI, run `aproxy stop all`, then `aproxy status` until it lists no instance. Do
@@ -41,7 +43,10 @@ moment with the user first.
      delete, the 0.1.x watchdog is still running from the file; it exits by itself, by default 5
      minutes after the last instance stopped.
    - npm: `npm i -g @meowo/aproxy@next` (`@meowo/aproxy-headless@next` for the headless build); once
-     0.2.0 is released as a stable version, `@latest`.
+     0.2.0 is released as a stable version, `@latest`. `@meowo/aproxy` is the build with the desktop
+     interface, which does not start on a Linux server without WebKitGTK; to move to the headless build
+     there, run `npm uninstall -g @meowo/aproxy` first: both packages provide the `aproxy` command and
+     npm refuses to install one over the other.
    - cargo: `cargo install aproxy --locked --force --version <version>`; once 0.2.0 is released as
      a stable version, `--version` can go. `--locked` builds with the dependency versions tested
      for the release.
@@ -62,8 +67,10 @@ moment with the user first.
    from step 1 now in its config (or given again as `start` flags, which 0.2.0 renamed: table
    below). Check each port with `aproxy status` against the list from step 1; when every instance
    is back on its old port, agent clients need no change.
-8. Refresh these documents with `aproxy install --skills-only`, and check that the agent's skills
-   directory links to or copies `<home>/skills/aproxy-cli`.
+8. Refresh these documents. 0.2.0 does not overwrite skill directories it did not install, and the
+   ones 0.1.x left have no manifest, so first rename `<home>/skills` to `<home>/skills.0.1`, then run
+   `aproxy skill install`. Check that the agent's skills directory links to or copies
+   `<home>/skills/aproxy-cli`, then delete `<home>/skills.0.1`.
 
 ### Commands changed in 0.2.0
 
@@ -98,11 +105,17 @@ stdout, so a script can read the output of `--json` directly.
 `--allow-downgrade` does not change that. They stop with
 `Target version <v> is below the minimum 0.2.0. Versions 0.1.x and 0.2.0 or later have incompatible control protocols and disk layouts. …`
 Going back replaces the user's binary and files, so agree on it with the user first. Stop every
-instance with the current CLI (`aproxy stop all`) and delete the binary from `<home>/bin/` as in
-step 4. Put the 0.1.x binary back: the copy from step 2, or install it with that release's install
-script, naming its tag, for example
-`curl -fsSL https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/v0.1.0/scripts/install.sh | sh -s -- v0.1.0`
-(on Windows, put the release binary from the Releases page at `<home>/bin/aproxy.exe`). 0.1.x cannot
+instance with the current CLI (`aproxy stop all`), then put 0.1.x back through the channel that
+installed 0.2.0:
+- install script or `aproxy install`: delete the binary from `<home>/bin/` as in step 4, then put
+  back the copy from step 2, or install it with that release's install script, naming its tag, for example
+  `curl -fsSL https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/v0.1.0/scripts/install.sh | sh -s -- v0.1.0`
+  (on Windows, put the release binary from the Releases page at `<home>/bin/aproxy.exe`);
+- npm: `npm i -g @meowo/aproxy@0.1.0` (uninstall `@meowo/aproxy-headless` first if that is what is installed);
+- cargo: `cargo install aproxy --locked --force --version 0.1.0`.
+
+Then check that `command -v aproxy` (`where.exe aproxy`) finds the restored binary first and that
+`aproxy --version` prints `aproxy 0.1.0`: a 0.2.0 binary left earlier on PATH would still win. 0.1.x cannot
 read the converted files, so restore the originals before starting anything: the copies from step 2,
 or the `<file>.0.1.bak` that `aproxy migrate` left next to each file it converted. Then start the
 instances with 0.1.x, using the flags noted in step 1.

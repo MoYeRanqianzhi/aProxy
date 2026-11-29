@@ -5,7 +5,7 @@ message!(damaged(), en: "Installed skills do not match the manifest. Run aproxy 
 
 message!(absent(), en: "Skills are not installed. Run aproxy skill install.", zh: "未安装 skill，请执行 aproxy skill install");
 
-message!(legacy(), en: "Installed skills have no manifest. Run aproxy skill install to update them.", zh: "已安装的 skill 没有清单，请执行 aproxy skill install 更新");
+message!(legacy(), en: "Installed skills have no manifest. Move skills/ aside, then run aproxy skill install.", zh: "已安装的 skill 没有清单；请先移走 skills/，再执行 aproxy skill install");
 
 message!(unknown_file(), en: "The skill or file name is not in the manifest.", zh: "skill 名或文件名不在清单中");
 
@@ -74,7 +74,7 @@ pub enum Issue {
     Damaged,
     /// 未安装 skill，请执行 aproxy skill install。
     Absent,
-    /// 已安装的 skill 没有清单，请执行 aproxy skill install 更新。
+    /// 已安装的 skill 没有清单；请先移走 skills/，再执行 aproxy skill install。
     Legacy,
     /// skill 名或文件名不在清单中。
     UnknownFile,

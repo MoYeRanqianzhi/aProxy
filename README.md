@@ -58,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/scripts/
 ```sh
 npm install -g @meowo/aproxy@next            # 带桌面界面，按平台自动选二进制
 npm install -g @meowo/aproxy-headless@next   # 无界面（服务器、缺 WebKitGTK 的 Linux）；两个包都提供 aproxy 命令，只装其一
-cargo install aproxy --locked --version 0.2.0-alpha.2   # 源码编译，需 rustc 1.90+
+cargo install aproxy --locked --version 0.2.0-beta.1    # 源码编译，需 rustc 1.90+
 ```
 
 预发布发在 npm 的 `next` 标签，`latest` 标签留给正式版；cargo 不写版本号时也只取稳定版。0.2.0 现在只有预发布，所以上面的命令都带着标签或版本号（`@meowo/aproxy-headless` 的 `latest` 只是占位版本，不能用）。0.2.0 正式版发布后，去掉 `@next` 与 `--version` 即可。

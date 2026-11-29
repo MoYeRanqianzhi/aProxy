@@ -19,7 +19,7 @@ aProxy 是**本机单用户**的 API 代理：
 **已有的防护**
 
 - 入站 **Host 校验**（防 DNS 重绑定）：监听回环地址时，只放行 `localhost` / `127.0.0.1` / `[::1]` 与监听地址自身的主机名，外加 `allowed_hosts` 追加的条目。
-- 入站 **Origin 校验**（防网页借本机代理调用上游）：任何携带 `Origin` 头的请求默认拒绝，除非精确匹配 `allowed_origins`。CLI 类客户端不发 `Origin`，不受影响。
+- 入站 **Origin 校验**（防网页借本机代理调用上游）：任何携带 `Origin` 头的请求默认拒绝，除非精确匹配 `allowed_origins`；浏览器从别的站点发来、不带 `Origin` 的请求同样拒绝。CLI 类客户端不发这两个头，不受影响。
 - 被这两项拒绝的请求在本地返回 403：不转发上游、不注入密钥、不进入重试。配置语法与例外见 README 的「入站来源校验」。
 - 上游请求不跟随重定向（避免把密钥与请求体带到 3xx 指向的任意主机）。
 - 日志、`status` 与桌面窗口对凭据打码：URL 的 userinfo、查询串的值、`api_key` 与头值；`config show` 对 `[[format]]` 的 `env` 只列名字，不显示值。
@@ -61,7 +61,7 @@ aProxy is a **local, single-user** API proxy:
 **Defenses in place**
 
 - Inbound **Host check** (DNS-rebinding guard): when listening on loopback, only `localhost` / `127.0.0.1` / `[::1]` and the listen address's own host name are accepted, plus anything added via `allowed_hosts`.
-- Inbound **Origin check** (stops web pages from using the proxy): any request carrying an `Origin` header is rejected unless it exactly matches `allowed_origins`. CLI-style clients send no `Origin` and are unaffected.
+- Inbound **Origin check** (stops web pages from using the proxy): any request carrying an `Origin` header is rejected unless it exactly matches `allowed_origins`, and so is a browser request from another site that carries no `Origin`. CLI-style clients send neither header and are unaffected.
 - A request rejected by either check gets a local 403: it is not forwarded, no key is injected, no retry happens. See "Inbound origin checks" in the README for syntax and exceptions.
 - Upstream requests do not follow redirects (so the key and body are never sent to an arbitrary host named by a 3xx).
 - Logs, `status` and the desktop window mask credentials: URL userinfo, query-string values, `api_key` and header values; `config show` lists only the names in a `[[format]]` entry's `env`, never the values.

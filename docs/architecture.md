@@ -242,7 +242,9 @@ CLI 定义（cli.rs）、动作本身（ops/）与子命令的渲染（commands/
   的 Host 各式各样，默认拦截会破坏既有用法（另有非回环监听告警）。
 - **Origin 校验**（防网页跨站调用）：任何带 `Origin` 头的请求默认拒绝，除非
   精确匹配 `allowed_origins`（不区分大小写、忽略末尾 `/`）；与监听地址无关。
-  CLI 类客户端不发 `Origin`，对它们零影响。
+  浏览器的 no-cors GET/HEAD 可以不带 `Origin`，所以不带 `Origin` 而
+  `Sec-Fetch-Site` 为 `same-site` / `cross-site` 的请求同样拒绝（同一码，
+  `details.origin` 为空）。CLI 类客户端两个头都不发，对它们零影响。
 - 两个列表都支持 `"*"` 关闭对应校验；`[]` 等同未配置。分层：config.toml >
   settings.json 的 `defaults.allowed_hosts`/`defaults.allowed_origins` > 内置空。
 - 被拒请求本地回 403，文案点名配置项与修法：**绝不转发、绝不注入 api_key、
@@ -774,10 +776,14 @@ rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC Pre
   （CLI 入口、看护者拉起的）在安装者健在时一律不接手
 - **download**：有序下载链条 github → npm → cargo-binstall → cargo
   （settings `update.download_chain` 严格数组可配 + url 模板通道，CDN 域名不硬
-  编码）；github=.sha256 强校验、npm=integrity 强校验（跟随 ~/.npmrc
-  镜像）、cargo=本地编译自证；下载代理（`update.download_proxy`/`--download-proxy`）
-  与上游请求代理绝对分离
-- **skills**：skill 文档支线（并行下载、失败不影响安装、原子目录替换）
+  编码）；github 必须取到发布附带的 `.sha256` 并一致；npm（跟随 ~/.npmrc 镜像）
+  校验 registry 的 `dist.integrity`（SHA-512），只有 `dist.shasum` 的旧镜像退到
+  SHA-1；url 模板与 cargo-binstall 取得到 `.sha256` 就比对，不一致即失败，取不到
+  （以及 npm 两种摘要都没有）时记一条未独立校验的警告后继续；cargo 信任 crates.io
+  的源码、本地编译。任何渠道的产物落位前都要先跑通 `--version`。下载代理
+  （`update.download_proxy`/`--download-proxy`）与上游请求代理绝对分离
+- **skills**：skill 文档支线：二进制落位之后才更新（交棒时由发起者在看到本次安装
+  done 之后更新），失败不影响安装，原子目录替换
 - **force**（`aproxy install --force`，契约 C6–C8）：普通安装失败、卡住或装着的版本坏了
   时的兜底。从 0.2.0 起，任意版本的强制安装都要能装任意版本、结束任意版本启动的进程，
   所以它只依赖冻结的 C1–C8，不走 IPC、不读注册表与 install.state、不读写配置与

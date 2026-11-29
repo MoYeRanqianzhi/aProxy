@@ -737,11 +737,15 @@ web-page origins (see [SECURITY.md](SECURITY.md)):
   `localhost` / `127.0.0.1` / `[::1]` and the listen address's own host name
   are accepted; `allowed_hosts` entries are **added** to that set (port
   ignored, case-insensitive). When listening on a non-loopback address with an
-  empty `allowed_hosts`, no Host check is done.
+  empty `allowed_hosts`, no Host check is done, which leaves the proxy open to
+  DNS rebinding from web pages; when listening beyond this machine, list the
+  host names your clients use in `allowed_hosts`.
 - **Origin**: any request carrying an `Origin` header is rejected by default
   (only browsers and Electron/WebView-style clients send it) unless it exactly
-  matches an `allowed_origins` entry (case-insensitive, trailing `/` ignored);
-  independent of the listen address.
+  matches an `allowed_origins` entry (case-insensitive, trailing `/` ignored).
+  A browser request from another site that carries no `Origin`
+  (`Sec-Fetch-Site` is `same-site` or `cross-site`) is rejected too. Independent
+  of the listen address.
 - Either list may contain `"*"` to disable that check; `[]` is the same as
   unset. Both can be set per instance in `config.toml` and as global defaults
   under `defaults` in `settings.json` (toml wins).

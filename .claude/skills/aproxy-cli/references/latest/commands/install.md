@@ -244,7 +244,7 @@ already right. The install scripts run the same step at the end of a first insta
 | | `PATH` (skip with `--no-path`) | App menu entry (skip with `--no-shortcut`; desktop build only) |
 |---|---|---|
 | Windows | appends `<home>\bin` to the user's `Path` in `HKCU\Environment` (keeps `%VAR%` entries and the value type) and tells Explorer, so new terminals see it | Start menu shortcut `aProxy.lnk` running `<home>\bin\aproxy.exe desktop --installed-home`. On Windows 11 24H2 and later it opens no console window; older Windows shows one briefly |
-| macOS | writes `<home>/env` and adds `. <home>/env # aProxy` to `~/.profile`, to `~/.bashrc` / `~/.bash_profile` when they exist, to `~/.zshenv`, and a `~/.config/fish/conf.d/aproxy.fish` when fish is installed | `~/Applications/aProxy.app`, whose executable links to `<home>/bin/aproxy`, so it keeps working after `aproxy install` replaces the binary |
+| macOS | writes `<home>/env` and adds `. <home>/env # aProxy` to `~/.profile`, to `~/.bashrc` / `~/.bash_profile` when they exist, to `~/.zshenv`, and a `fish/conf.d/aproxy.fish` under `XDG_CONFIG_HOME` (when set to an absolute path) or `~/.config` when fish is installed | `~/Applications/aProxy.app`, whose executable links to `<home>/bin/aproxy`, so it keeps working after `aproxy install` replaces the binary |
 | Linux | the same profile lines as macOS (`~/.zshenv` when zsh is the login shell or `~/.zshrc` exists) | `~/.local/share/applications/aproxy.desktop` (under `XDG_DATA_HOME` when set) and icons under `icons/hicolor/` |
 
 The `PATH` step looks at the `PATH` of the process running adopt: when `<home>/bin` is already on
@@ -285,5 +285,6 @@ exactly that.
 
 There is no uninstall command yet. To undo by hand: remove `<home>\bin` from the user's `Path`
 (Windows: Settings, "Edit environment variables for your account") or the lines ending in `# aProxy`
-from the profile files and `<home>/env`; delete the shortcut, the `.app` or the `.desktop` file and its
-icons.
+from the profile files and `<home>/env`; for fish, delete `aproxy.fish` from
+`$XDG_CONFIG_HOME/fish/conf.d/` and `~/.config/fish/conf.d/` (an earlier install may have used the
+other one); delete the shortcut, the `.app` or the `.desktop` file and its icons.

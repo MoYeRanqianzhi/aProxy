@@ -37,6 +37,10 @@ is never forwarded, never gets a key injected and is never retried.
 
 - A request carrying an `Origin` header is refused unless it matches an entry. Only browsers and
   Electron or WebView apps send `Origin`.
+- A browser request from another site that carries no `Origin` (`Sec-Fetch-Site: same-site` or
+  `cross-site`) is refused as well, with the same code and an empty `details.origin`. No entry can
+  allow it; the client has to send an `Origin`. Requests without `Sec-Fetch-Site`, which is what CLI
+  and SDK clients send, are unaffected.
 - Entries match case-insensitively and ignore a trailing `/`; write them as the browser sends them,
   scheme and port included: `"http://localhost:5173"`.
 - Applies whatever `listen_addr` is.

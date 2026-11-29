@@ -133,6 +133,7 @@
 - **只有改动实例或设置的命令才在后台续作中断的安装**：`start`、`stop`、`restart`、`restore`、`alias add|remove`、`config set|unset`、`settings set|unset`；`status`、`logs`、`find`、`doctor` 与各个 show、get、list 只看不动。原来任何命令都会拉起续作。
 - **安装由目标版本执行**：`aproxy install` 下载并校验目标版本后，把广播、交换、滚动重启、终验与清理交给这个新二进制执行（所有平台），发起安装的进程只等待并转告结局，输出 `新版本进程已接手安装（广播、交换、滚动重启、终验），等待其完成...`。从这一版起，每次升级都由新版本驱动，新版本能修掉旧安装器的缺陷。降级仍由发起安装的进程自己执行。新二进制没能接手时，安装以 `目标版本没有接手安装（…）；实例与 bin 里的二进制都未改动` 失败收场。
 - **断开提示覆盖所有客户端**：客户端在「只收到心跳」的等待中（响应已提交、尚未收到任何上游真实字节）等了至少 60 秒才断开时，日志提示检查客户端的流空闲超时，并带上已等秒数。原来只在等满 590 秒后提示 Claude Code 的 `CLAUDE_STREAM_IDLE_TIMEOUT_MS`，Codex（默认 300 秒）、Qwen Code（240 秒）到点断开时没有任何提示。
+- 实例接受的客户端连接关掉 Nagle 算法（`TCP_NODELAY`）：响应头与响应体分两次写出时，体不再等客户端约 40 毫秒的延迟确认。挂了 convert 的小请求因此快了一个数量级。
 
 ### 移除
 
@@ -145,6 +146,9 @@
 - **控制通道只让启动实例的用户使用**：Windows 的控制管道此前用默认的安全描述符，其中有给 Everyone 的读权限；现在每个管道实例都带只含当前用户与 SYSTEM 的显式 DACL，并拒绝远程客户端。unix 的控制 socket 此前按 umask 创建；现在是 `0600`，实例另外核对连接对端的 uid，只接受同一用户与 root（`sudo aproxy stop` 照常可用），命令行一侧也核对在端点上应答的进程属于自己（以 root 运行时属于 home 的属主）。
 - **主目录只让属主访问**：新建的主目录在 unix 上是 `0700`，在 Windows 上带只含当前用户、SYSTEM 与 Administrators 的显式 DACL（子项继承），三个安装脚本新建主目录时也这样设。已有的主目录属于当前用户而别人也能访问时（此前按 umask 或上级目录的 ACL 创建），aproxy 下一次往里写东西时把它收紧；只读的命令不改权限，不属于当前用户的主目录不动。其中有明文密钥、日志与落盘的请求内容。`aproxy doctor` 新增一条告警：主目录能被别的用户访问。
 - **含密钥的文件从创建的那一刻起就只让属主访问**：Windows 上此前是先按目录的权限建临时文件、再换 DACL，中间有一段别人打得开它的窗口；现在创建时就带最终的 DACL。
+- **网页不能再用不带 `Origin` 的请求借本机代理调用上游**：开着 Origin 校验（`allowed_origins` 不是 `["*"]`）时，浏览器从别的站点发来、不带 `Origin` 的请求（`Sec-Fetch-Site` 为 `same-site` 或 `cross-site`）同样以 403 `inbound_origin_rejected` 拒绝，`details.origin` 为空。浏览器的简单 GET/HEAD 可以不带 `Origin`，此前这类请求会被放行。不带 `Sec-Fetch-Site` 的 CLI 与 SDK 请求不受影响。
+- **npm 与 cargo-binstall 渠道补上校验**：npm 的 registry 元数据没有 `dist.integrity` 时改用 `dist.shasum`（SHA-1）校验，此前不校验；cargo-binstall 取得到发布附带的 `.sha256` 就比对，不一致即失败。两种摘要都取不到时与 URL 模板渠道一样，记一条未独立校验的警告后继续。
+- 下载失败的原因在终端输出、`--json` 事件与 `install/state.json` 里都去掉完整地址（地址里可能带凭据），此前只有 skill 文档的下载这样做。上游错误响应在日志里的预览遮住已知密钥，包括被截断后只剩前缀的。
 
 ### 修复
 
@@ -181,6 +185,15 @@
 - **看门狗即时重拉崩溃实例**：进程退出的事件一到就处理，崩溃实例在启动耗时内（通常不到 1 秒）回来；此前要等下一个扫描周期，默认最长约 30 秒断流。`stop --force` / `restart --force` 相应改为终止前先摘掉恢复记录（终止失败再放回），强停的实例不会被看门狗拉回；`restart --force` 也不再与看门狗同时拉起新实例争抢端口。
 - Windows 的 cmd 一键安装脚本（`scripts/install.cmd`）在没有设 `APROXY_HOME` 时，把二进制装到 `%USERPROFILE%\bin`、skill 文档装到 `%USERPROFILE%\skills`，而不是 aproxy 自己默认的 `%USERPROFILE%\.aproxy` 下；之后 `aproxy install` 管理的是 `.aproxy\bin`，两份二进制各管各的。现在默认装到 `%USERPROFILE%\.aproxy`，与 `install.ps1`、`install.sh` 一致。
 - `aproxy install` 只在发布了 x86-64-v3 产物的目标（x86_64 的 Windows、Linux gnu 与 macOS）上按 CPU 选 `-v3`。此前 i686 Windows、musl 上只要 CPU 支持 AVX2 也去取 `-v3`，github 渠道取不到、白白失败一级才落到后面的渠道。
+- **磁盘缓存里的响应坏了不再当成完整响应交出去**：回放前缓存文件被删或被截短时，响应头还没发出就返回 507 `local_storage_failed`（`details.op` 为 `read_response`），已经发出就中断响应体；请求历史记为 aProxy 的错误。此前客户端会收到一个被静默截短、看起来成功的响应。
+- 客户端在 aProxy 收集上游响应期间断开时，请求历史里这次尝试也记下已收到的字节数与耗时；`delivery = "forward"` 的上游错误状态计入实例的失败统计，与传输失败、中断一样。
+- **同一个中断的安装只有一个进程能接着做**：读状态、核对属主、写回改在一把操作系统级的锁 `<home>/install/state.lock` 里完成（进程退出即释放），被接手的旧安装者不能再写回状态或删掉新安装者的现场。广播期间新起的实例并入滚动重启与终验，不再停在「二进制更换中」。Windows 上暂存刚退出的进程的镜像遇到共享冲突时短暂重试。
+- **skill 文档在二进制落位之后才更新**：下载、预检失败时已装的 skill 原样保留，「什么都没有改动」名副其实；交给新版本执行的安装，由发起安装的进程在看到安装完成之后更新 skill。此前 skill 与二进制并行下载，安装失败时 skill 可能已经换了。
+- **`stop` 与正在进行的恢复不再互相抵消**：`aproxy restore` 与看护者拉起每个实例之前重读它的期望状态记录，新实例只在记录仍是授权它的那一代时才写回（记录多了可选字段 `generation`）。此前恢复途中执行的 `stop` 可能被随后起来的实例撤销。
+- 看护者被替换时（升级、强制结束、换任）不再丢掉等着重试的实例：退避队列写进 `run/watchdog.json` 的可选字段 `pending_retries`，接任的看护者接着重试；`stop` 删掉期望状态记录照样取消重试。
+- Windows 上 `aproxy config set` 改写主目录之外已有的配置文件时，保留它原来的访问权限，不再换成继承所在目录的权限。
+- 桌面界面的扩展与主题：安装之后包目录里的文件被改过时不再显示「已验证」，按手动放进去的包显示（安装记录多存版本与整个目录的摘要）；ZIP 包里的目录与会被忽略的条目也计入条目上限，在解包之前检查。
+- **一键安装脚本按机器选对产物**：`install.ps1` 与 `install.cmd` 按处理器架构下载 x64、x86 或 ARM64 的版本（此前一律 x64），落位前先运行一次 `--version`，跑不起来就什么都不装；`install.sh` 安装 0.1.x 的 tag 时用 0.1.x 的资产名。装了 musl 构建时，结尾的提示说明 musl 只有 headless 版本，`aproxy install --variant desktop` 在 musl 构建上下载之前就失败并说明。npm 改装 headless 的提示带上与启动器相同的版本号。fish 的 PATH 钩子在设了 `XDG_CONFIG_HOME` 时放在 `$XDG_CONFIG_HOME/fish/conf.d/` 下。
 
 ## [0.1.0] - 2026-10-04
 

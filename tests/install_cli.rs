@@ -717,7 +717,7 @@ async fn install_json_reports_plan_phases_instances_and_result() {
     );
     assert_eq!(
         lines.last().unwrap(),
-        &serde_json::json!({"schema":1,"event":"result","outcome":"installed","version":env!("CARGO_PKG_VERSION")})
+        &serde_json::json!({"schema":1,"event":"result","outcome":"installed","version":env!("CARGO_PKG_VERSION"),"agent_skills":{"status":"skipped","touched":[],"failed":[]}})
     );
     assert_ne!(pid(&h, p).await, child.0.id());
 }

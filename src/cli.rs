@@ -399,6 +399,10 @@ pub struct InstallArgs {
     #[arg(long)]
     pub no_skills: bool,
 
+    /// 仍安装完整文档，只跳过用户 agent 目录里的指路文件。
+    #[arg(long, conflicts_with_all = ["force", "abort"], help = help::no_agent_skills(current()))]
+    pub no_agent_skills: bool,
+
     #[arg(help = help::skills_only(current()))]
     #[arg(long, hide = true, conflicts_with_all = ["from", "adopt", "abort", "continue_", "handover_from"])]
     pub skills_only: bool,
@@ -410,7 +414,7 @@ pub struct InstallArgs {
         long,
         conflicts_with_all = [
             "version", "from", "adopt", "abort", "continue_", "handover_from", "no_skills",
-            "allow_downgrade", "skills_only", "yes", "force"
+            "allow_downgrade", "skills_only", "yes", "force", "no_agent_skills"
         ]
     )]
     pub check: bool,
@@ -449,6 +453,9 @@ pub enum SkillCmd {
         #[arg(help = help::skill_proxy(current()))]
         #[arg(long, value_name = "URL")]
         download_proxy: Option<String>,
+        /// 不把该版本的指路 skill 写入用户的 agent 目录。
+        #[arg(long, help = help::no_agent_skills(current()))]
+        no_agent_skills: bool,
         #[arg(help = help::json(current()))]
         #[arg(long)]
         json: bool,

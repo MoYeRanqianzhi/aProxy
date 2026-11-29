@@ -297,7 +297,7 @@ desktop: -h --help
 doctor: --json -h --help
 find: --aliased --unaliased --port --json -h --help
 help:
-install: --from --adopt --no-path --no-shortcut --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --check --json -h --help
+install: --from --adopt --no-path --no-shortcut --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --no-agent-skills --check --json -h --help
 logs: -n --lines -f --follow -h --help
 migrate: --dry-run --json -h --help
 restart: --idle-threshold-secs --format --force --json --reason --note -h --help
@@ -312,7 +312,7 @@ settings unset: --json -h --help
 skill: -h --help
 skill __verify-package: --packaged-crate -h --help
 skill help:
-skill install: --download-proxy --json -h --help
+skill install: --download-proxy --no-agent-skills --json -h --help
 skill list: --json -h --help
 skill show: --files -h --help
 start: --config --base-url --listen-addr --proxy --api-key --log-file --foreground --json --reason --note -h --help
@@ -660,9 +660,12 @@ fn expected_machine_output(
 ) -> (i32, serde_json::Value) {
     use serde_json::json;
     let error = |code: &str, message: String, details| json!({"code":code,"message":message,"details":details});
+    let skipped = json!({"status":"skipped","touched":[],"failed":[]});
     let failed = |err| {
         if args.starts_with(&["install", "--from"]) {
-            json!({"schema":1,"event":"result","outcome":"failed","version":null,"error":err})
+            json!({"schema":1,"event":"result","outcome":"failed","version":null,"error":err,"agent_skills":skipped})
+        } else if args.starts_with(&["skill", "install"]) {
+            json!({"schema":1,"error":err,"agent_skills":skipped})
         } else {
             json!({"schema":1,"error":err})
         }
@@ -680,7 +683,7 @@ fn expected_machine_output(
         "absent"=>(4,json!({"schema":1,"state":"not_installed","skills":[],"next":"aproxy skill install"})),
         "config_invalid"=>{let message=match args { ["settings","show"|"get",..]=>"settings.json is not a valid JSON object. Repair it manually or delete it to return to built-in defaults:".into(),["settings",..]=>format!("Cannot read settings.json. Nothing was changed. Repair or remove {p} first:\n  {p}:1:1: {syntax} [config_syntax]",p=settings.display()), _=>"settings.json has errors:".into()};(3,failed(error(code,message,json!({"diagnostics":[diag]}))))},
         "target_not_found"=>(4,failed(error(code,"Unknown alias or port: missing-alias\nRun aproxy alias list to see the aliases, or aproxy alias add missing-alias <path> to add one.".into(),json!({"target":"missing-alias"})))),
-        "install_download_failed"=>{let e=error(code,"Invalid download proxy URL (credentials withheld).".into(),json!({}));(1,if args[0]=="skill" {json!({"schema":1,"result":"failed","version":env!("CARGO_PKG_VERSION"),"location":home.path().join("skills"),"file_count":0,"error":e})}else{failed(e)})},
+        "install_download_failed"=>{let e=error(code,"Invalid download proxy URL (credentials withheld).".into(),json!({}));(1,if args[0]=="skill" {json!({"schema":1,"result":"failed","version":env!("CARGO_PKG_VERSION"),"location":home.path().join("skills"),"file_count":0,"error":e,"agent_skills":skipped})}else{failed(e)})},
         "install_probe_failed"=>{
             // Unix 的 getcwd 返回物理目录，Windows 的当前目录保留设置时的拼写。
             #[cfg(unix)] let cwd=std::fs::canonicalize(home.path()).unwrap();

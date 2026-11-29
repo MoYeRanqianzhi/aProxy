@@ -1,6 +1,6 @@
 //! 逐级检查路径但不固定祖先目录的句柄：不防有权写入 skills/ 的属主并发替换目录。
 //! 本地清单是读取白名单，不是文件未被改动的证明。输出的必须是刚校验的那块内存。
-use super::manifest::{self, MARKER, MAX_MANIFEST, Manifest};
+use super::manifest::{self, FileRecord, MARKER, MAX_MANIFEST, Manifest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +13,7 @@ use std::{
 use super::issue::Issue;
 
 /// 路径检查与打开后的句柄检查都拒绝所有重解析点，不只拒绝符号链接。
-fn linked(meta: &fs::Metadata) -> bool {
+pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -177,8 +177,13 @@ pub fn show(home: &Path, name: &str, file: Option<&str>) -> io::Result<Vec<u8>> 
         .get_key_value(&format!("{name}/{file}"))
         .filter(|(k, _)| k.split_once('/') == Some((name, file)))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, Issue::UnknownFile))?;
+    read_verified(&root, key, record)
+}
+
+/// 从清单已核定的路径读取同一份字节，避免本地替换绕过发布时的校验。
+pub(super) fn read_verified(root: &Path, key: &str, record: &FileRecord) -> io::Result<Vec<u8>> {
     let read = || -> io::Result<Vec<u8>> {
-        let f = open(&root, key)?;
+        let f = open(root, key)?;
         if f.metadata()?.len() != record.size {
             return Err(io::Error::other(Issue::Damaged));
         }

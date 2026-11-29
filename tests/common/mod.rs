@@ -238,6 +238,8 @@ impl TestHome {
     /// `aproxy.bat`）。返回的 `Command` 已经：
     /// - 注入 APROXY_HOME（绝对路径）：aproxy 与它分离拉起的守护、看护者都继承它，注册表、
     ///   日志、控制端点全落在这个 home 里，`stop` 也只找得到这个 home 的实例；
+    /// - 把 HOME（Windows 另含 USERPROFILE）导向临时用户目录，清除 CLAUDE_CONFIG_DIR，
+    ///   因为安装后的指路文件在 APROXY_HOME 之外；
     /// - 注入 `APROXY_LANG=en`：让输出的语言不随开发机的语言环境变化；
     /// - 删掉 [`PROXY_VARS`]，并把 NO_PROXY 设为环回地址（理由见这两个常量）。
     ///
@@ -245,8 +247,13 @@ impl TestHome {
     /// 就回到用户真实的 home（`tests/test_home_check.rs` 会拦下这种写法）。
     pub fn cmd_with(&self, exe: impl AsRef<OsStr>) -> Command {
         let mut cmd = Command::new(exe);
+        let profile = self.home.join("profile");
         cmd.env(aproxy_ipc::home::HOME_ENV, &self.home)
+            .env("HOME", &profile)
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("APROXY_LANG", "en");
+        #[cfg(windows)]
+        cmd.env("USERPROFILE", &profile);
         for var in PROXY_VARS {
             cmd.env_remove(var);
         }

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Cursor, Write},
+    path::Path,
     process::Output,
 };
 
@@ -25,12 +26,12 @@ const DOCS: [(&str, &str); 3] = [
     ("b/SKILL.md", "# b\n"),
 ];
 /// 独立组包，既能正常回包，也能在发送正文之前暂停镜像请求。
-fn archive(version: &str) -> Vec<u8> {
+fn archive(version: &str, docs: &[(&str, &str)]) -> Vec<u8> {
     let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut files = json!({});
-    for (key, text) in DOCS {
+    for &(key, text) in docs {
         w.start_file(key, opts).unwrap();
         w.write_all(text.as_bytes()).unwrap();
         files[key] = json!({"size":text.len(),"sha256":Sha256::digest(text.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>()});
@@ -41,8 +42,8 @@ fn archive(version: &str) -> Vec<u8> {
     w.finish().unwrap().into_inner()
 }
 /// 只有精确版本和总包路径返回文档，其他请求均在本机立即返回 404。
-async fn mirror(h: &TestHome, version: &str) {
-    let bytes = archive(version);
+async fn mirror(h: &TestHome, version: &str, docs: &[(&str, &str)]) {
+    let bytes = archive(version, docs);
     let app = axum::Router::new().route(
         &format!("/{VERSION}/aproxy-skills.zip"),
         axum::routing::get(move || async move { bytes }),
@@ -76,7 +77,7 @@ fn run(h: &TestHome, args: &[&str], code: i32) -> Output {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn roundtrip_and_aliases() {
     let h = TestHome::new();
-    mirror(&h, VERSION).await;
+    mirror(&h, VERSION, &DOCS).await;
     let install = run(&h, &["skill", "install", "--json"], 0).stdout;
     let doc: Value = serde_json::from_slice(&install).unwrap();
     assert_eq!(doc["schema"], 1);
@@ -162,7 +163,7 @@ async fn roundtrip_and_aliases() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_legacy_and_version_mismatch() {
     let h = TestHome::new();
-    mirror(&h, OTHER_VERSION).await;
+    mirror(&h, OTHER_VERSION, &DOCS).await;
     for (code, state) in [(4, "not_installed"), (1, "without_manifest")] {
         if code == 1 {
             fs::create_dir_all(h.path().join("skills/old")).unwrap();
@@ -201,16 +202,339 @@ async fn missing_legacy_and_version_mismatch() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("aproxy skill install"));
     assert!(!h.path().join("skills/manifest.json").exists());
 }
-/// 常规二进制安装仍刷新配套文档，不能只让独立的 skill 命令工作。
+const POINTER: &str = include_str!("../.agents/skills/aproxy/SKILL.md");
+const POINTER_DOCS: [(&str, &str); 2] = [DOCS[0], ("aproxy/SKILL.md", POINTER)];
+const AGENTS: &str = "profile/.agents/skills/aproxy";
+const CLAUDE: &str = "profile/.claude/skills/aproxy";
+
+/// 常规二进制安装的目标进程交棒后仍发布文档，指路文件结局随安装最后一行返回。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_install_also_refreshes_skills() {
+    for opted_out in [false, true] {
+        let h = TestHome::new();
+        mirror(&h, VERSION, &POINTER_DOCS).await;
+        let mut args = vec!["install", "--from", common::APROXY, "--json"];
+        if opted_out {
+            args.push("--no-agent-skills");
+        }
+        let out = run(&h, &args, 0);
+        let events: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let result = events.last().unwrap();
+        assert_eq!(result["event"], "result");
+        assert_eq!(result["outcome"], "installed");
+        assert_eq!(
+            result["agent_skills"]["status"],
+            if opted_out { "skipped" } else { "changed" }
+        );
+        assert_eq!(h.path().join(AGENTS).join("SKILL.md").is_file(), !opted_out);
+        assert_eq!(h.path().join(CLAUDE).join("SKILL.md").is_file(), !opted_out);
+        assert_eq!(
+            run(&h, &["skill", "show", "a"], 0).stdout,
+            DOCS[0].1.as_bytes()
+        );
+    }
+}
+
+/// 无指名的接管者按落盘的单次选择继续，即使它没有收到原命令行的参数。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_skill_publication_honors_the_saved_pointer_choice() {
+    use aproxy::install::state::{self, InstallSource, InstallState, STALE_AFTER_SECS};
+    for opted_out in [false, true] {
+        let h = TestHome::new();
+        mirror(&h, VERSION, &POINTER_DOCS).await;
+        let state_file = state::state_path_in(h.path());
+        fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        let mut interrupted = InstallState::new_marking(VERSION, InstallSource::From);
+        interrupted.installer_pid = 0;
+        interrupted.updated_at = aproxy::watchdog::now_secs().saturating_sub(STALE_AFTER_SECS + 1);
+        interrupted.from_path = Some(common::APROXY.into());
+        interrupted.no_agent_skills = opted_out;
+        fs::write(&state_file, serde_json::to_vec(&interrupted).unwrap()).unwrap();
+        run(&h, &["install", "--continue"], 0);
+        assert_eq!(
+            fs::read_to_string(h.path().join("skills/aproxy/SKILL.md")).unwrap(),
+            POINTER
+        );
+        assert_eq!(h.path().join(AGENTS).join("SKILL.md").is_file(), !opted_out);
+        assert_eq!(h.path().join(CLAUDE).join("SKILL.md").is_file(), !opted_out);
+    }
+}
+
+/// 指路只复制一个文件，目标与配置目录一致；第二次成功不会重写两个副本。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_skill_destinations_and_idempotence() {
+    for config in [
+        None,
+        Some(Path::new("relative")),
+        Some(Path::new("absolute")),
+    ] {
+        let h = TestHome::new();
+        mirror(&h, VERSION, &POINTER_DOCS).await;
+        let override_dir = h.path().join("claude config");
+        let use_override = config == Some(Path::new("absolute"));
+        let agent = h.path().join(AGENTS).join("SKILL.md");
+        let claude = if use_override {
+            override_dir.join("skills/aproxy/SKILL.md")
+        } else {
+            h.path().join(CLAUDE).join("SKILL.md")
+        };
+        let run_install = || {
+            let mut cmd = h.cmd();
+            cmd.current_dir(h.path());
+            if let Some(config) = config {
+                cmd.env(
+                    "CLAUDE_CONFIG_DIR",
+                    if use_override { &override_dir } else { config },
+                );
+            }
+            let out = cmd
+                .args(["skill", "install", "--json"])
+                .output()
+                .report_exit()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out
+        };
+        let result = run_install();
+        let report = &common::output_document(&result)["agent_skills"];
+        assert_eq!(report["status"], "changed");
+        assert_eq!(report["failed"], json!([]));
+        let touched = report["touched"].as_array().unwrap();
+        assert_eq!(touched.len(), 2);
+        assert_eq!(Path::new(touched[0].as_str().unwrap()), agent);
+        assert_eq!(Path::new(touched[1].as_str().unwrap()), claude);
+        assert_eq!(
+            fs::read_to_string(h.path().join("skills/aproxy/SKILL.md")).unwrap(),
+            POINTER
+        );
+        assert!(!h.path().join("relative/skills/aproxy").exists());
+        assert_eq!(h.path().join(CLAUDE).exists(), !use_override);
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("Pointed agents to the aProxy skills:")
+        );
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let mut recorded = Vec::new();
+        for path in [&agent, &claude] {
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+            let contents = fs::read_to_string(path).unwrap();
+            let lines: Vec<_> = contents.lines().collect();
+            let i = lines
+                .iter()
+                .position(|line| line.starts_with("The home is "))
+                .unwrap();
+            let annotation = lines[i + 1]
+                .strip_prefix("On this machine aProxy was installed with APROXY_HOME set to ")
+                .unwrap();
+            let (home, skills) = annotation.split_once(", so the skills are in ").unwrap();
+            assert_eq!(Path::new(home), h.path());
+            assert_eq!(
+                Path::new(skills.strip_suffix("/.").unwrap()),
+                h.path().join("skills")
+            );
+            assert_eq!(
+                lines
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(j, line)| (j != i + 1).then_some(line))
+                    .collect::<Vec<_>>(),
+                POINTER.lines().collect::<Vec<_>>()
+            );
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            recorded.push(fs::metadata(path).unwrap().modified().unwrap());
+        }
+        let result = run_install();
+        assert_eq!(
+            common::output_document(&result)["agent_skills"],
+            json!({"status":"unchanged","touched":[],"failed":[]})
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("Agents can already find the aProxy skills; nothing changed.")
+        );
+        for (path, modified) in [&agent, &claude].into_iter().zip(recorded) {
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+        }
+        // 自己写过、但没有该 home 说明的副本可以更新，额外文件仍原样保留。
+        let note = agent.with_file_name("note");
+        fs::write(&note, b"keep").unwrap();
+        fs::write(&agent, POINTER).unwrap();
+        let result = run_install();
+        let report = &common::output_document(&result)["agent_skills"];
+        assert_eq!(report["status"], "changed");
+        assert_eq!(report["touched"].as_array().unwrap().len(), 1);
+        assert_eq!(Path::new(report["touched"][0].as_str().unwrap()), agent);
+        assert_eq!(fs::read(note).unwrap(), b"keep");
+    }
+}
+
+/// 普通外部文档和目录链接各自告警，已发布的完整文档不受影响。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_agent_skills_are_not_replaced() {
     let h = TestHome::new();
-    mirror(&h, VERSION).await;
-    run(&h, &["install", "--from", common::APROXY], 0);
+    mirror(&h, VERSION, &POINTER_DOCS).await;
+    let agent = h.path().join(AGENTS);
+    let claude = h.path().join(CLAUDE);
+    let external = h.path().join("external");
+    for dir in [&agent, claude.parent().unwrap(), &external] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let foreign = b"---\nname: aproxy\n---\nAn unrelated skill.\n";
+    fs::write(agent.join("SKILL.md"), foreign).unwrap();
+    fs::write(external.join("SKILL.md"), POINTER).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, &claude).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(&external, &claude) {
+        // 未开启开发者模式时仍能用 junction 检查重解析点，不跳过 Windows 上的保护。
+        assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+        let junction = h.cmd_with("powershell.exe").env("LINK", &claude).env("TARGET", &external)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:LINK -Target $env:TARGET -ErrorAction Stop | Out-Null"])
+            .output().report_exit().unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        eprintln!("{e}; used a Windows junction");
+    }
+    let out = run(&h, &["skill", "install", "--json"], 0);
+    let report = &common::output_document(&out)["agent_skills"];
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["touched"], json!([]));
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2);
+    let reason = "it already holds an aproxy skill that aProxy did not write";
+    for (failure, dir) in failed.iter().zip([&agent, &claude]) {
+        assert_eq!(Path::new(failure["dir"].as_str().unwrap()), dir);
+        assert_eq!(failure["reason"], reason);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).matches(reason).count(),
+        2
+    );
+    assert_eq!(fs::read(agent.join("SKILL.md")).unwrap(), foreign);
+    assert_eq!(
+        claude.canonicalize().unwrap(),
+        external.canonicalize().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(external.join("SKILL.md")).unwrap(),
+        POINTER
+    );
     assert_eq!(
         run(&h, &["skill", "show", "a"], 0).stdout,
         DOCS[0].1.as_bytes()
     );
+}
+
+/// 两种 opt-out 都只跳过指路文件。设置是严格布尔值，unset 后恢复默认行为。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_skill_opt_out_keeps_the_published_docs() {
+    let h = TestHome::new();
+    mirror(&h, VERSION, &POINTER_DOCS).await;
+    let key = "update.agent_skills";
+    let setting = || {
+        common::output_document(&run(&h, &["settings", "show", "--json"], 0))["values"]["update"]["agent_skills"].clone()
+    };
+    assert_eq!(setting(), true);
+    let flag = run(&h, &["skill", "install", "--json", "--no-agent-skills"], 0);
+    assert_eq!(
+        common::output_document(&flag)["agent_skills"],
+        json!({"status":"skipped","touched":[],"failed":[]})
+    );
+    assert!(
+        String::from_utf8_lossy(&flag.stderr)
+            .contains("Skipped pointing agents to the aProxy skills")
+    );
+    run(&h, &["install", "--skills-only", "--no-agent-skills"], 0);
+    run(&h, &["settings", "set", key, "false"], 0);
+    assert_eq!(setting(), false);
+    let from_settings = run(&h, &["skill", "install", "--json"], 0);
+    assert_eq!(
+        common::output_document(&from_settings)["agent_skills"]["status"],
+        "skipped"
+    );
+    for dir in [AGENTS, CLAUDE] {
+        assert!(!h.path().join(dir).exists());
+    }
+    assert_eq!(
+        fs::read_to_string(h.path().join("skills/aproxy/SKILL.md")).unwrap(),
+        POINTER
+    );
+    let invalid = h
+        .cmd()
+        .args(["settings", "set", key, "\"false\""])
+        .output()
+        .report_exit()
+        .unwrap();
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert_eq!(setting(), false);
+    run(&h, &["settings", "unset", key], 0);
+    assert_eq!(setting(), true);
+    run(&h, &["install", "--skills-only"], 0);
+    assert!(h.path().join(AGENTS).join("SKILL.md").is_file());
+    assert!(h.path().join(CLAUDE).join("SKILL.md").is_file());
+}
+
+/// 引导脚本的收编入口不重下文档，只在本次成功发布后用同版本文档的指路文件。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_integration_uses_the_published_pointer() {
+    let h = TestHome::new();
+    mirror(&h, VERSION, &POINTER_DOCS).await;
+    run(&h, &["skill", "install", "--no-agent-skills"], 0);
+    let bin = aproxy::install::swap::bin_path_in(h.path());
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(common::APROXY, &bin).unwrap();
+    let integrate = |extra: &[&str]| {
+        use common::CopiedExecutable;
+        let out = h
+            .cmd_with(&bin)
+            .args([
+                "install",
+                "--adopt",
+                "--integrate-only",
+                "--no-path",
+                "--no-shortcut",
+                "--json",
+            ])
+            .args(extra)
+            .output_ready()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        common::output_document(&out)
+    };
+    for opts in ["--no-skills", "--no-agent-skills"] {
+        assert_eq!(integrate(&[opts])["agent_skills"]["status"], "skipped");
+        assert!(!h.path().join(AGENTS).exists());
+        assert!(!h.path().join(CLAUDE).exists());
+    }
+    let report = integrate(&[]);
+    assert_eq!(report["integration"]["path"]["status"], "skipped");
+    assert_eq!(report["agent_skills"]["status"], "changed");
+    assert!(h.path().join(AGENTS).join("SKILL.md").is_file());
+    assert!(h.path().join(CLAUDE).join("SKILL.md").is_file());
+}
+
+/// 下载完全失败时不在用户目录留下指路文件，也不把二进制结果判为失败。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_skills_are_skipped_if_the_download_fails() {
+    let h = TestHome::new();
+    serve(&h, axum::Router::new()).await;
+    let out = run(&h, &["skill", "install", "--json"], 1);
+    assert_eq!(
+        common::output_document(&out)["agent_skills"]["status"],
+        "skipped"
+    );
+    run(&h, &["install", "--from", common::APROXY], 0);
+    assert!(!h.path().join("skills/manifest.json").exists());
+    assert!(!h.path().join(AGENTS).exists());
+    assert!(!h.path().join(CLAUDE).exists());
 }
 
 /// 既检查整棵实际命令树（含隐藏入口与 help），也检查进程实际用这棵树输出帮助。
@@ -273,7 +597,7 @@ async fn binary_and_standalone_install_share_the_download_lock() {
                         arrived.notify_one();
                         release.notified().await;
                     }
-                    archive(VERSION)
+                    archive(VERSION, &DOCS)
                 }
             }
         }),
@@ -346,7 +670,7 @@ async fn non_unicode_home_has_display_locations() {
         eprintln!("temporary filesystem does not support non-UTF-8 names (EILSEQ)");
         return;
     };
-    mirror(&h, VERSION).await;
+    mirror(&h, VERSION, &DOCS).await;
     let document =
         |args: &[&str], code| serde_json::from_slice::<Value>(&run(&h, args, code).stdout).unwrap();
     let root = h.path().join("skills");
@@ -369,7 +693,7 @@ async fn non_unicode_home_has_display_locations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checksum_response_is_bounded() {
     let h = TestHome::new();
-    let zip = archive(VERSION);
+    let zip = archive(VERSION, &DOCS);
     let mut sum = format!(
         "{}  aproxy-skills.zip\n",
         aproxy::install::download::sha256_bytes(&zip)

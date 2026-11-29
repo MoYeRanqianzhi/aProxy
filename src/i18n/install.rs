@@ -61,3 +61,8 @@ message!(path_changed(files: &str), en: "Updated PATH for new terminals: {files}
 message!(path_present(bin: impl std::fmt::Display), en: "PATH is already configured for {bin}; nothing changed.", zh: "已为 {bin} 配置 PATH，无需更改。");
 message!(path_failed(reason: &str, bin: impl std::fmt::Display), en: "Warning: PATH setup failed: {reason}. Add {bin} to your user PATH manually, then open a new terminal.", zh: "警告：PATH 配置失败：{reason}。请手动将 {bin} 加入用户 PATH，然后打开新终端。");
 message!(path_skipped(), en: "Skipped PATH setup (--no-path).", zh: "已跳过 PATH 配置（--no-path）。");
+message!(agent_skills_changed(files: &str), en: "Pointed agents to the aProxy skills: {files}.", zh: "已让 agent 找得到 aProxy 的 skill：{files}。");
+message!(agent_skills_present(), en: "Agents can already find the aProxy skills; nothing changed.", zh: "agent 已经找得到 aProxy 的 skill，无需更改。");
+message!(agent_skills_skipped(), en: "Skipped pointing agents to the aProxy skills (--no-agent-skills or update.agent_skills = false).", zh: "已跳过让 agent 找到 aProxy 的 skill（--no-agent-skills 或 update.agent_skills = false）。");
+message!(agent_skills_failed(dir: impl std::fmt::Display, reason: &str), en: "Warning: did not write the aProxy pointer skill into {dir}: {reason}. The skills themselves are installed.", zh: "警告：没有把 aProxy 的指路 skill 写进 {dir}：{reason}。skill 本身已经装好。");
+message!(agent_skills_foreign(), en: "it already holds an aproxy skill that aProxy did not write", zh: "那里已有一个不是 aProxy 写的 aproxy skill");

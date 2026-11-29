@@ -227,6 +227,9 @@ pub struct InstallState {
     /// skill 支线（默认 Some；--no-skills/skill_auto_update=false 时不建）
     #[serde(default)]
     pub skill: Option<SkillState>,
+    /// 保留发起者的指路 skill 选择，让中断后的接管者也遵守它。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_agent_skills: bool,
     #[serde(default)]
     pub started_at: u64,
     /// 每次保存自动刷新（stale 判定的基准）
@@ -288,6 +291,7 @@ impl InstallState {
             old_path: None,
             instance_snapshot: Vec::new(),
             skill: None,
+            no_agent_skills: false,
             started_at: now,
             updated_at: now,
             installer_pid: std::process::id(),
@@ -437,6 +441,7 @@ pub(super) fn take_over_in(
     run_dir: &Path,
     state: &mut InstallState,
     named: bool,
+    no_agent_skills: bool,
 ) -> Result<(), super::InstallFailure> {
     let lock = claim_lock(home)?;
     let current = read_in(home).map_err(write_failure)?;
@@ -445,8 +450,11 @@ pub(super) fn take_over_in(
     }
     state.installer_pid = std::process::id();
     state.installer_version = Some(env!("CARGO_PKG_VERSION").into());
-    if !named && let Ok(id) = OBSERVER.try_with(|o| o.id) {
-        state.report_to = Some(id);
+    if !named {
+        state.no_agent_skills |= no_agent_skills;
+        if let Ok(id) = OBSERVER.try_with(|o| o.id) {
+            state.report_to = Some(id);
+        }
     }
     save_in(home, state, lock)
 }

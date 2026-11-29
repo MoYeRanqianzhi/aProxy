@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 pub(crate) enum JsonOutput {
     /// 普通命令和只读安装检查输出一个文档。
     Document,
+    /// 独立安装文档也要在预检失败时说明指路文件未处理。
+    SkillInstall,
     /// 普通安装的进度按行追加，最后一行才表示完成。
     InstallEvents,
 }
@@ -50,8 +52,10 @@ impl JsonOutput {
             Commands::Install(a) => a.json,
             Commands::Start(a) => a.json,
             Commands::Skill {
-                cmd:
-                    aproxy::cli::SkillCmd::Install { json, .. } | aproxy::cli::SkillCmd::List { json },
+                cmd: aproxy::cli::SkillCmd::Install { json, .. },
+            } => return json.then_some(Self::SkillInstall),
+            Commands::Skill {
+                cmd: aproxy::cli::SkillCmd::List { json },
             } => *json,
             Commands::Skill {
                 cmd:
@@ -98,8 +102,11 @@ impl JsonOutput {
     pub(crate) fn error_document(self, error: Value) -> Value {
         match self {
             Self::Document => json!({"error": error}),
+            Self::SkillInstall => {
+                json!({"error": error,"agent_skills":install::agent_skills_json(&Default::default())})
+            }
             Self::InstallEvents => {
-                json!({"event":"result","outcome":"failed","version":null,"error":error})
+                json!({"event":"result","outcome":"failed","version":null,"error":error,"agent_skills":install::agent_skills_json(&Default::default())})
             }
         }
     }
@@ -113,7 +120,7 @@ pub(crate) fn finish_json(code: i32) {
     {
         let name = match mode {
             JsonOutput::InstallEvents => "install_failed",
-            JsonOutput::Document => "command_failed",
+            JsonOutput::Document | JsonOutput::SkillInstall => "command_failed",
         };
         let message = aproxy_ipc::code::lookup(name)
             .expect("registered error")

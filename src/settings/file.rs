@@ -188,6 +188,9 @@ pub fn parse(text: &str, file: &Path) -> (Settings, Vec<Diagnostic>) {
         if let Some(v) = update.boolean(&mut ctx, "skill_auto_update") {
             settings.skill_auto_update = v;
         }
+        if let Some(v) = update.boolean(&mut ctx, "agent_skills") {
+            settings.agent_skills = v;
+        }
         update.finish(&mut ctx);
     }
     // ui：只要求是对象
@@ -596,7 +599,7 @@ mod tests {
   "watchdog": {"enabled": false, "heartbeat_secs": 10, "stale_after_cycles": 2, "max_restarts": 9, "idle_exit_secs": 0},
   "logs": {"rotate_mb": 0},
   "instances": {"idle_threshold_secs": 60},
-  "update": {"download_chain": ["npm", {"url": "https://cdn.example/{asset}"}], "download_proxy": "http://127.0.0.1:7890", "skill_auto_update": false},
+  "update": {"download_chain": ["npm", {"url": "https://cdn.example/{asset}"}], "download_proxy": "http://127.0.0.1:7890", "skill_auto_update": false, "agent_skills": false},
   "ui": {"anything": [1, {"goes": null}]}
 }"#,
         );
@@ -632,6 +635,7 @@ mod tests {
             Some("http://127.0.0.1:7890")
         );
         assert!(!settings.skill_auto_update);
+        assert!(!settings.agent_skills);
     }
 
     /// 不认识的键是 error，带键路径——根上、各段里、`defaults` 里都一样；0.1.x 的平铺字段

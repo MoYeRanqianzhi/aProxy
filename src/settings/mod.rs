@@ -93,6 +93,8 @@ pub struct Settings {
     /// skill 文档自动更新总开关：install 时随二进制并行下载更新
     /// ~/.aproxy/skills/。默认 true；false 时 install 完全跳过 skill 任务。
     pub skill_auto_update: bool,
+    /// 发布完整 skill 后，是否在用户的 agent 目录里写入指路 skill。
+    pub agent_skills: bool,
     /// 下载代理 URL（仅 install 下载使用）：与 config.toml 的 `proxy`
     /// （上游请求转发）**绝对分离**——两套命名、两套配置。未配置时回退
     /// 环境变量（HTTPS_PROXY 等系统代理）。可用 CLI --download-proxy
@@ -151,6 +153,7 @@ impl Default for Settings {
             watchdog_idle_exit_secs: default_watchdog_idle_exit_secs(),
             download_chain: None,
             skill_auto_update: default_true(),
+            agent_skills: default_true(),
             download_proxy: None,
         }
     }
@@ -604,6 +607,7 @@ mod tests {
             (8, 1800, 30)
         );
         assert!(s.skill_auto_update);
+        assert!(s.agent_skills);
     }
 
     /// 无效的文件：`read` 给内置默认与诊断；`load_from` 沿用这个进程上一次读到的有效设置。

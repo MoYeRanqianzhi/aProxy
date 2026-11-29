@@ -61,6 +61,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "update.download_chain",
     "update.download_proxy",
     "update.skill_auto_update",
+    "update.agent_skills",
     "ui",
 ];
 const FORMAT_KEYS: &[&str] = &[

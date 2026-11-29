@@ -138,6 +138,8 @@ message!(download_proxy(), en: "Proxy URL for this download only, independent of
 
 message!(no_skills(), en: "Skip the skill update for this install. The global setting is skill_auto_update in settings.json", zh: "本次安装跳过 skill 文档更新（全局开关在 settings 的 skill_auto_update）");
 
+message!(no_agent_skills(), en: "Do not put the aproxy pointer skill into the user's agent skill directories (~/.agents/skills, Claude Code's skills directory). The global setting is update.agent_skills in settings.json", zh: "不把指路 skill aproxy 放进用户的 agent skill 目录（~/.agents/skills 与 Claude Code 的 skills 目录）。全局开关在 settings 的 update.agent_skills");
+
 message!(skills_only(), en: "Install only skills matching the running binary. With this installer entry point, --json is a usage error (exit 2); use skill install --json instead", zh: "只安装与当前二进制同版本的 skill；保留已发布安装器给用户的命令行。旧入口与 --json 同用仍按参数错误退出（2）；文档结果请用 skill install --json。");
 
 message!(check(), en: "Check which version would be installed: report current and latest versions and whether an update is available. Only release information is fetched; nothing is downloaded or changed. Accepts --pre, --variant, --cpu, --download-proxy and --json", zh: "只查询 install 会装哪个版本：打印当前版本、通道里的最新版本与有没有更新，只查询发布信息，不下载、不改动任何东西。可与 --pre、--variant、--cpu、--download-proxy、--json 同用");

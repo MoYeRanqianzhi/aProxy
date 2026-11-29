@@ -20,7 +20,7 @@ use serde_json::json;
 use std::io::Write;
 
 /// 独立安装始终取本二进制的精确版本，包括预发布后缀，不发起 latest 查询。
-pub(crate) async fn install(proxy: Option<&str>, json_output: bool) -> u8 {
+pub(crate) async fn install(proxy: Option<&str>, no_agent_skills: bool, json_output: bool) -> u8 {
     let version = env!("CARGO_PKG_VERSION");
     let home = aproxy_ipc::home::home();
     // JSON 的位置是供显示的字符串，非 Unicode 路径用替代字符，不影响实际安装路径。
@@ -29,14 +29,20 @@ pub(crate) async fn install(proxy: Option<&str>, json_output: bool) -> u8 {
     let result = async {
         let ctx = DownloadCtx::build(version, proxy.or(settings.download_proxy.as_deref()), None)
             .map_err(|e| InstallFailure::because("install_download_failed", e.into()))?;
-        skills::install(&ctx, &effective_chain(&settings), &home).await
+        skills::install(
+            &ctx,
+            &effective_chain(&settings),
+            &home,
+            no_agent_skills || !settings.agent_skills,
+        )
+        .await
     }
     .await;
     match result {
-        Ok(file_count) => {
+        Ok((file_count, agents)) => {
             if json_output {
                 super::print_doc(
-                    json!({"result":"installed","version":version,"location":location,"file_count":file_count}),
+                    json!({"result":"installed","version":version,"location":location,"file_count":file_count,"agent_skills":super::install::agent_skills_json(&agents)}),
                 );
             } else {
                 println!(
@@ -44,13 +50,14 @@ pub(crate) async fn install(proxy: Option<&str>, json_output: bool) -> u8 {
                     text::installed(current(), version, file_count, &location)
                 );
             }
+            super::install::report_agent_skills(&agents, |line| super::say(json_output, line));
             EXIT_OK
         }
         Err(e) => {
             eprintln!("{}", e.render(current()));
             if json_output {
                 super::print_doc(
-                    json!({"result":"failed","version":version,"location":location,"file_count":0,"error":{"code":e.code,"message":e.message,"details":e.details}}),
+                    json!({"result":"failed","version":version,"location":location,"file_count":0,"agent_skills":super::install::agent_skills_json(&skills::AgentSkills::default()),"error":{"code":e.code,"message":e.message,"details":e.details}}),
                 );
             }
             e.exit_code() as u8
@@ -75,8 +82,9 @@ pub(crate) async fn run(cmd: SkillCmd) -> u8 {
         },
         SkillCmd::Install {
             download_proxy,
+            no_agent_skills,
             json,
-        } => install(download_proxy.as_deref(), json).await,
+        } => install(download_proxy.as_deref(), no_agent_skills, json).await,
         SkillCmd::List { json: as_json } => {
             let listing = match installed::list(&home) {
                 Ok(l) => l,

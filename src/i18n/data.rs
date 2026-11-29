@@ -21,6 +21,8 @@ message!(host(host: &str), en: "the Host {host:?} is not allowed; add it (withou
 
 message!(origin(origin: &str), en: "requests from the web page origin {origin:?} are not allowed; add it to allowed_origins in config.toml, or set allowed_origins = [\"*\"] to turn the check off", zh: "不允许来自网页源 {origin:?} 的请求；请将它加入 config.toml 的 allowed_origins，或以 allowed_origins = [\"*\"] 关闭检查");
 
+message!(cross_site(site: &str), en: "requests a web page sends from another site without an Origin header are not allowed (Sec-Fetch-Site: {site:?}); a browser client must send an Origin listed in allowed_origins, or set allowed_origins = [\"*\"] to turn the check off", zh: "不允许网页从别的站点发来、不带 Origin 头的请求（Sec-Fetch-Site: {site:?}）；浏览器里的客户端须带上 allowed_origins 里列出的 Origin，或以 allowed_origins = [\"*\"] 关闭检查");
+
 message!(request_size(limit_bytes: u64), en: "the request body exceeds the limit of {limit_bytes} bytes; raise max_request_mb in config.toml", zh: "请求体超过 {limit_bytes} 字节；可在 config.toml 中调大 max_request_mb");
 
 message!(response_size(limit_bytes: u64), en: "the upstream response exceeds the limit of {limit_bytes} bytes; raise max_response_mb in config.toml", zh: "上游响应超过 {limit_bytes} 字节；可在 config.toml 中调大 max_response_mb");

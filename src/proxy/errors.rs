@@ -258,6 +258,15 @@ impl Terminal {
         )
     }
 
+    /// 浏览器标记为跨站，但没有可与白名单比对的 Origin。
+    pub(super) fn inbound_cross_site(site: &str) -> Self {
+        Self::new(
+            "inbound_origin_rejected",
+            super::failure_text::cross_site(aproxy_ipc::i18n::Lang::En, site),
+            json!({ "origin": "" }),
+        )
+    }
+
     /// Upgrade（WebSocket）请求
     pub(super) fn upgrade_unsupported(upgrade: &str) -> Self {
         Self::new(

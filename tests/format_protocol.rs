@@ -4899,6 +4899,67 @@ async fn upstream_error_body_preview_redacts_credentials() {
     assert_eq!(preview.matches("<secret>").count(), 2, "{preview}");
 }
 
+/// 缺 Origin 的跨站浏览器请求不能冒充 CLI；带 Origin 的请求仍按白名单处理。
+#[tokio::test]
+async fn inbound_fetch_metadata_requires_cross_site_origin() {
+    let (up, calls) = upstream(&[200]).await;
+    let mut forwarded = 0;
+    for check in [true, false] {
+        let home = TestHome::new();
+        let (client, url) = running(
+            &home,
+            up,
+            if check {
+                "allowed_origins=['https://allowed.example']\n"
+            } else {
+                "allowed_origins=['*']\n"
+            },
+        );
+        for site in [
+            None,
+            Some("none"),
+            Some("same-origin"),
+            Some("same-site"),
+            Some("cross-site"),
+        ] {
+            for origin in [
+                None,
+                Some("https://allowed.example"),
+                Some("https://unlisted.example"),
+            ] {
+                let mut req = client.get(&url);
+                if let Some(site) = site {
+                    req = req.header("sec-fetch-site", site);
+                }
+                if let Some(origin) = origin {
+                    req = req.header("origin", origin);
+                }
+                let resp = req.send().await.unwrap();
+                let missing = origin.is_none() && matches!(site, Some("cross-site" | "same-site"));
+                if check && (missing || origin == Some("https://unlisted.example")) {
+                    assert_eq!(resp.status(), 403, "{site:?} {origin:?}");
+                    assert_eq!(resp.headers()["x-aproxy-error"], "inbound_origin_rejected");
+                    if missing {
+                        let body: Value = resp.json().await.unwrap();
+                        assert_eq!(
+                            body["error"]["message"],
+                            format!(
+                                "requests a web page sends from another site without an Origin header are not allowed (Sec-Fetch-Site: {:?}); a browser client must send an Origin listed in allowed_origins, or set allowed_origins = [\"*\"] to turn the check off",
+                                site.unwrap()
+                            )
+                        );
+                    }
+                } else {
+                    assert_eq!(resp.status(), 200, "{site:?} {origin:?}");
+                    forwarded += 1;
+                    resp.bytes().await.unwrap();
+                }
+                assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), forwarded);
+            }
+        }
+    }
+}
+
 /// 一个程序的 stop 即使别的字段合法，也不能从非法 delay 中抢救出来；改用下一票并记录 invalid_output。
 #[tokio::test]
 async fn decide_invalid_delay_discards_vote_and_counts_invalid_output() {

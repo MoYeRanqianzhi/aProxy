@@ -87,8 +87,11 @@ Notes:
   or `-DownloadProxy <URL>` (ps1) if the machine needs one. The default
   `HTTPS_PROXY` environment variable is honored automatically.
 - Skip the skill docs with `APROXY_NO_SKILLS=1` (sh and ps1) or `-NoSkills`
-  (ps1). `irm | iex` cannot pass arguments, so for PowerShell set the
-  environment variables instead (`$env:APROXY_PRE = "1"; irm ... | iex`).
+  (ps1). Skip only the small pointer skill the script puts in the user's agent
+  directories (step 5) with `APROXY_NO_AGENT_SKILLS=1` (sh, ps1 and cmd),
+  `--no-agent-skills` (sh) or `-NoAgentSkills` (ps1). `irm | iex` cannot pass
+  arguments, so for PowerShell set the environment variables instead
+  (`$env:APROXY_PRE = "1"; irm ... | iex`).
 - Windows PowerShell 5.1 cannot parse `install.ps1` when it is run locally with
   `-File` (the file is UTF-8 without BOM). Use the `irm | iex` line above, or
   `pwsh -File scripts/install.ps1`.
@@ -153,12 +156,12 @@ keeps the details.
 control each other's instances, so a 0.1.x `aproxy install` stops before
 changing anything, with an error containing `--version 输出无版本号`. Stop the
 instances with 0.1.x and reinstall, following "Moving from 0.1.x to 0.2.0" in
-the aproxy-cli skill's [compatibility.md](https://github.com/MoYeRanqianzhi/aProxy/blob/main/.claude/skills/aproxy-cli/references/latest/compatibility/from-0.1.md#moving-from-01x-to-020).
+the aproxy-cli skill's [0.1.x-to-0.2.x/moving.md](https://github.com/MoYeRanqianzhi/aProxy/blob/main/.agents/skills/aproxy-cli/references/0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020).
 0.2.0 refuses the 0.1.x settings.json and config keys, so after the reinstall
 run `aproxy migrate --dry-run`, show the user the plan, run `aproxy migrate`,
 and settle with the user whatever it leaves for review (a 0.1.x transformer, a
-global `api_key` without `defaults.base_url`): the same document, "Converting
-the files with aproxy migrate", explains each case.
+global `api_key` without `defaults.base_url`): `migrate.md` in the same folder
+explains each case.
 While 0.2.0 is a pre-release, the reinstall needs `--pre` (step 1), or the
 script installs 0.1.x again.
 
@@ -302,20 +305,28 @@ local endpoint: **`http://127.0.0.1:12345`**.
   address: the proxy has no authentication of its own and injects your upstream
   key into every request (see SECURITY.md).
 
-## 5. Skill documentation (optional, for agent self-service)
+## 5. Skill documentation
 
-The installer places all skill references under `~/.aproxy/skills/`
-(`aproxy-cli` = CLI/config/behavior reference; `aproxy-format` = guide for
-writing external transformer programs). To use them as your own skill
-documentation, link them into your skills directory, e.g. for Claude Code:
+The installer puts the full skills under `~/.aproxy/skills/` (`<home>/skills/`
+when `APROXY_HOME` is set), at the same version as the binary: `aproxy-cli`
+(commands, configuration, behavior, troubleshooting, moving from 0.1.x),
+`aproxy-format` (format programs), the `aproxy-audit-*` skills (judging whether a
+format program, theme or extension is safe) and `aproxy-contribute-security`.
+Read the one the task needs before improvising CLI flags.
 
-```sh
-ln -s ~/.aproxy/skills/aproxy-cli ~/.claude/skills/aproxy-cli
-ln -s ~/.aproxy/skills/aproxy-format ~/.claude/skills/aproxy-format
-```
+From 0.2.0 on it also writes a small pointer skill, `aproxy`, into
+`~/.agents/skills/aproxy/` and into Claude Code's skills directory
+(`~/.claude/skills/aproxy/`, or under `CLAUDE_CONFIG_DIR` when that is an
+absolute path). It only says where the full skills are, so your agent finds
+them in later sessions. It replaces only a copy aProxy wrote itself; a skill of
+the same name from elsewhere, or a link, is left alone with a warning. The
+install output names the files it wrote. Tell the user about them, and how to
+turn this off: `--no-agent-skills` on `aproxy install` or `aproxy skill
+install`, or `aproxy settings set update.agent_skills false`.
 
-They cover every command, config field, behavior semantics, and
-troubleshooting — read them before improvising CLI flags.
+`aproxy skill list` shows where the skills are and their versions;
+`aproxy skill show <name> [file]` prints one file when your sandbox cannot read
+the home directly.
 
 ## 6. Troubleshooting quick table
 

@@ -187,7 +187,7 @@ longer ones, such as long streams or requests waiting to retry.
   other's instances, so a 0.1.x `aproxy install` cannot install 0.2.0 (it exits
   with `--version 输出无版本号` after the download and changes nothing). Stop the
   instances and reinstall, following
-  [Moving from 0.1.x to 0.2.0](.claude/skills/aproxy-cli/references/latest/compatibility/from-0.1.md#moving-from-01x-to-020)
+  [Moving from 0.1.x to 0.2.0](.agents/skills/aproxy-cli/references/0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020)
   (the Chinese version is "从 0.1.x 迁移" in the [CHANGELOG](CHANGELOG.md)), then
   convert settings.json and the config files to the 0.2.0 keys with
   `aproxy migrate` (preview with `--dry-run`; each original is kept as
@@ -200,7 +200,7 @@ longer ones, such as long streams or requests waiting to retry.
   or `update.download_proxy` in settings.json to download through a proxy; it is
   unrelated to the upstream request proxy. The fields are described in the skill
   document
-  [settings-json.md](.claude/skills/aproxy-cli/references/latest/settings-json.md).
+  [settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md).
   Force install reads no settings.json and uses only the command line's
   `--download-proxy` (the system's proxy environment otherwise).
 - **Variants**: upgrades keep the installed variant (the first word in the
@@ -355,12 +355,61 @@ completes normally. (codex-cli 0.160.0 source and black-box test.)
 Apart from Claude Code, Codex and Gemini CLI, the table comes from reading
 source code and was not tested client by client. Versions, config locations and
 evidence are in the skill document
-[clients.md](.claude/skills/aproxy-cli/references/latest/clients.md).
+[clients.md](.agents/skills/aproxy-cli/references/latest/clients.md).
 
 Note: plain requests with `"stream": false` in the body have no keepalive
 channel (there is no response stream to inject heartbeats into), so the first
 byte arrives only after the whole generation; the client must raise its own
 timeout (for Claude Code, `API_TIMEOUT_MS`).
+
+## Skills for agents
+
+Every release ships a set of skills for the agents that operate aProxy for you:
+
+- `aproxy-cli`: commands, configuration, connecting clients, troubleshooting, and moving from
+  0.1.x to 0.2.x;
+- `aproxy-format`: configuring and writing format programs;
+- `aproxy-audit-format`, `aproxy-audit-theme`, `aproxy-audit-extension`: judging whether a
+  third-party format program, theme or extension is safe;
+- `aproxy-contribute-security`: reporting a danger signal the audit skills miss to this project.
+
+**Installed with aProxy.** Installs and upgrades put the full skills in `<home>/skills/`
+(`~/.aproxy/skills/` by default), at the same version as the binary.
+
+- `aproxy skill list` lists them with their versions;
+- `aproxy skill show <name> [file]` prints one file;
+- `aproxy skill install` installs the ones that match the current binary;
+- `--no-skills`, or `update.skill_auto_update = false` in settings.json, skips them.
+
+**The pointer skill.** After the full skills, aProxy also writes a very small skill named
+`aproxy` that only says where the full skills are, so an agent finds them as soon as aProxy comes
+up. It goes in two places:
+
+- `~/.agents/skills/aproxy/`, read by most agents other than Claude Code;
+- Claude Code's skills directory: `~/.claude/skills/aproxy/`, or under `CLAUDE_CONFIG_DIR` when
+  that is set to an absolute path.
+
+aProxy replaces only the copy it wrote itself and leaves a skill of the same name from anyone else,
+or a link, alone. When the home is not in the default place, the copy names the real path. To turn
+it off:
+
+- add `--no-agent-skills` to `aproxy install` or `aproxy skill install`;
+- or set `update.agent_skills = false` in settings.json;
+- for the install scripts, use `--no-agent-skills` (`-NoAgentSkills` in PowerShell) or the
+  environment variable `APROXY_NO_AGENT_SKILLS=1`.
+
+**From the repository with npx.** Without aProxy installed, the
+[skills](https://www.npmjs.com/package/skills) command line can install the skills for your agents:
+
+```sh
+npx skills add MoYeRanqianzhi/aProxy -g                     # asks which skills, for which agents
+npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # just one
+```
+
+`-g` installs at user level; without it the skills go into the current project. `-y` skips the
+questions. These copies follow the repository's main branch, which can be newer or older than the
+aProxy you run. Once aProxy is installed, prefer the copies in `<home>/skills/`, which match the
+binary; the pointer skill tells agents the same.
 
 ## Commands
 
@@ -379,6 +428,8 @@ timeout (for Claude Code, `API_TIMEOUT_MS`).
 | `aproxy find [keyword]` | Discover all configs in configured directories; `--aliased/--unaliased --port PORT` filters |
 | `aproxy config show\|get\|set\|unset` | View or modify the config: `show` prints the values written in the file, `--effective` adds the global and built-in defaults with each value's source, `--chain overrides\|formats` shows which layer sets each value and what it shadows, or the order the format programs run in at each stage (reads the file only, lists facts); `set`/`unset` change one key per command |
 | `aproxy settings show\|get\|set\|unset` | View or modify the global settings (`~/.aproxy/settings.json`): aliases, `defaults` global defaults, watchdog, logs, install updates; works even when settings.json has errors, to repair it |
+| `aproxy migrate [PATH...]` | Rewrite 0.1.x settings.json and config files into the 0.2.x form; `--dry-run` only previews, the original stays as `<file>.0.1.bak`, and whatever needs a decision is left untouched and listed |
+| `aproxy skill list\|show\|install` | Read or install the skill documents that ship with each release (see Skills for agents) |
 | `aproxy install [VERSION]` | Install or upgrade (alias `upgrade`), rolling-restarting instances after a precheck of each; `--check` only looks for a newer version, `--variant` switches the build, `--force` forces an install; see the upgrade notes under Getting started |
 | `aproxy desktop` | Open the desktop window (see below) |
 
@@ -535,7 +586,7 @@ exits 3 with the repair steps. Credentials in `defaults` (`api_key`, secret
 headers, proxy passwords) are inherited only by instances whose `base_url` /
 `proxy` names the same target; `aproxy config show --effective` lists what was withheld.
 The fields are documented in the skill file
-[settings-json.md](.claude/skills/aproxy-cli/references/latest/settings-json.md).
+[settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md).
 
 ### Keepalive (SSE heartbeats)
 
@@ -724,9 +775,9 @@ Known limits:
 
 The protocol field by field, each role's configuration file, and how to write
 a format program of your own are in the
-[aproxy-format skill](.claude/skills/aproxy-format/SKILL.md); everything
+[aproxy-format skill](.agents/skills/aproxy-format/SKILL.md); everything
 `[[format]]` does on the aProxy side is in
-[config-toml.md](.claude/skills/aproxy-cli/references/latest/config-toml.md).
+[config-toml.md](.agents/skills/aproxy-cli/references/latest/config-toml.md).
 
 ### Inbound origin checks
 

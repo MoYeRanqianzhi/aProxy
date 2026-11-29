@@ -24,6 +24,9 @@ rem Env:
 rem   APROXY_HOME       root dir (default %USERPROFILE%\.aproxy); a value of only
 rem                     spaces counts as unset, any other must be an absolute path
 rem   APROXY_NO_SKILLS  1 = skip skill docs
+rem   APROXY_NO_AGENT_SKILLS  1 = do not copy the small pointer skill
+rem                     aproxy/SKILL.md into ~/.agents/skills and Claude Code's
+rem                     skills dir (the full skill docs are still placed)
 rem   APROXY_PRE        1 = same as --pre
 rem
 rem First install only - upgrades are managed by `aproxy install`.

@@ -16,6 +16,9 @@
 # 链接 GTK 与 WebKitGTK，缺库或库太旧时连 --version 都起不来）：musl、glibc 低于
 # DESKTOP_MIN_GLIBC、找不到 libwebkit2gtk-4.1 的装 headless 并说明原因；下载后带界面的版本
 # 自检跑不起来（例如 WebKitGTK 低于 2.40）也改装 headless。指定了 desktop 而本机跑不了就报错退出。
+# 指路 skill：skill 文档落位后，由装好的 aproxy 把其中极简的 aproxy/SKILL.md 复制到
+# ~/.agents/skills/ 与 Claude Code 的 skills 目录，告诉 agent 完整 skill 在 $APROXY_HOME/skills/；
+# --no-agent-skills 或 APROXY_NO_AGENT_SKILLS=1 跳过这一步，完整 skill 照常落位。
 # 选版规则（无显式 tag 时）：
 #   1. 只认符合项目版本号文法的 tag：vX.Y.Z 或 vX.Y.Z-(alpha|beta|rc).N（同仓库的
 #      format-v* 是另一条发版线；v0.1.0-alpha.12t3 这类历史测试 tag 按 semver 会排在
@@ -29,6 +32,7 @@
 #   APROXY_HOME     目录根（默认 ~/.aproxy；空或只含空白视为未设，否则必须是绝对路径）
 #   APROXY_NO_PATH=1     跳过 PATH 配置（等效 --no-path）
 #   APROXY_NO_SKILLS=1   跳过 skill 文档
+#   APROXY_NO_AGENT_SKILLS=1  不往 agent 目录写指路 skill（等效 --no-agent-skills）
 #   APROXY_PRE=1    等效 --pre
 #   APROXY_VARIANT  等效 --variant（desktop 或 headless）
 #   APROXY_DL_PROXY 下载代理（仅本次；与上游请求代理完全无关）
@@ -481,7 +485,7 @@ main() {
                 else
                     false
                 fi \
-                    && { skills_published=1; echo "skill 文档已就位 $SKILLS_DIR（按所用 agent 的方式链接/复制到其 skills 目录）"; } \
+                    && { skills_published=1; echo "skill 文档已就位 $SKILLS_DIR"; } \
                     || echo "skill 文档解压失败（需要 unzip 或 python3），跳过（不影响安装）"
             else
                 echo "skill 文档 SHA256 校验失败，跳过（不影响安装）"

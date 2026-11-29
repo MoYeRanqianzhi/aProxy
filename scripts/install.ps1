@@ -6,7 +6,7 @@
 #
 # 用法：
 #   irm https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/scripts/install.ps1 | iex
-#   或本地执行：pwsh -File scripts/install.ps1 [-Version <tag>] [-Pre] [-NoSkills]
+#   或本地执行：pwsh -File scripts/install.ps1 [-Version <tag>] [-Pre] [-NoSkills] [-NoAgentSkills]
 #   irm | iex 无法传参，用环境变量代替：
 #     $env:APROXY_PRE = "1"; irm https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/scripts/install.ps1 | iex
 #
@@ -25,6 +25,7 @@
 #                     视为未设，否则必须是绝对路径
 #   APROXY_NO_PATH=1    跳过 PATH 配置（等效 -NoPath）
 #   APROXY_NO_SKILLS=1  跳过 skill 文档（等效 -NoSkills）
+#   APROXY_NO_AGENT_SKILLS=1  不往 agent 目录写指路 skill（等效 -NoAgentSkills）
 #   APROXY_PRE=1      等效 -Pre
 #   APROXY_DL_PROXY   下载代理（等效 -DownloadProxy；仅本次，与上游请求代理完全无关）
 #
@@ -39,7 +40,7 @@ param(
     [switch]$NoSkills,          # 跳过 skill 文档下载
     [string]$DownloadProxy = "", # 下载代理（仅本次；与上游请求代理完全无关）
     [switch]$Pre,               # 允许安装预发布（取版本号最大的 v* release）
-    [switch]$NoAgentSkills
+    [switch]$NoAgentSkills      # 不把极简的指路 skill aproxy/SKILL.md 复制到 ~/.agents/skills/ 与 Claude Code 的 skills 目录；完整 skill 照常落位
 )
 
 # 主体全部放进函数：`irm | iex` 在用户自己的会话里执行，顶层 exit 会直接关掉
@@ -219,7 +220,7 @@ function Install-AProxy {
                 Test-Sha256 $zipTmp $zipSha
                 Expand-Archive $zipTmp $SkillsDir -Force
                 $skillsPublished = $true
-                Write-Host "skill 文档已就位 $SkillsDir（按所用 agent 的方式链接/复制到其 skills 目录）"
+                Write-Host "skill 文档已就位 $SkillsDir"
             } catch {
                 Write-Host "skill 文档下载失败（不影响安装，可稍后用 aproxy install --skills-only 重试）: $_"
             }

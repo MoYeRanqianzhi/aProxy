@@ -50,6 +50,8 @@ message!(wrong_version(got:&str,target:&str), en: "The downloaded binary reports
 
 message!(download_variant(asset:&str,got:&str,want:&str), en: "Downloaded {asset} reports variant {got}; expected {want}.", zh: "下载的 {asset} 自报变体 {got}，不是要装的 {want}");
 
+message!(musl_desktop(), en: "There is no desktop build for musl; only headless builds are published for it. On a glibc Linux distribution, install the GNU desktop build instead. Nothing was changed.", zh: "musl 没有带界面的版本，只发布 headless 版本；在 glibc 的 Linux 发行版上，可以改装 gnu 构建的带界面版本。什么都没有改动。");
+
 message!(unknown(), en: "unknown", zh: "未知");
 
 message!(asset_failed(asset:&str,e:&str), en: "{asset} cannot run on this system ({e})", zh: "{asset} 在本机不可运行（{e}）");
@@ -89,6 +91,8 @@ pub enum Cause {
     SelfExe(String),
     /// 只有已经在规范位置的镜像才可跳过安装流水线。
     NotInstalledImage,
+    /// musl 发布只有 headless 产物，在线改装不能跨目标三元组。
+    MuslDesktop,
     /// 下载文件执行探测失败。
     CannotRun(Box<Cause>),
     /// 下载的文件不是可验证的 aProxy 发布产物。
@@ -199,6 +203,7 @@ impl Cause {
                 want,
             ),
             Self::NotInstalledImage => not_installed_image(lang).into(),
+            Self::MuslDesktop => musl_desktop(lang).into(),
             Self::SelfExe(e) => self_exe(lang, e),
             Self::CannotRun(e) => cannot_run(lang, &e.render(lang)),
             Self::BadDownload(e) => bad_download(lang, &e.render(lang)),

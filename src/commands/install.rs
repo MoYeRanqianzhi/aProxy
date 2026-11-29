@@ -118,8 +118,33 @@ pub(crate) async fn handle_install_cmd(args: InstallArgs) {
     install(args).await;
 }
 
+fn validate_online_variant(target: &str, variant: Option<&str>) -> Result<(), InstallFailure> {
+    if target.ends_with("-linux-musl") && variant == Some(aproxy::install::force::VARIANT_DESKTOP) {
+        return Err(InstallFailure::because(
+            "install_download_failed",
+            Cause::MuslDesktop,
+        ));
+    }
+    Ok(())
+}
+
 /// 参数已分流：只查询的命令不登记台账，普通安装从登记开始。
 async fn install(args: InstallArgs) {
+    // 变体切换不改变目标三元组；在认领安装或查询渠道前拒绝没有发布的组合。
+    // --from 只核对给定文件，不参与在线选版。
+    if args.from.is_none()
+        && let Err(e) = validate_online_variant(
+            aproxy::install::download::runtime_target(),
+            args.variant.as_deref(),
+        )
+    {
+        if args.check && args.json {
+            super::print_doc(
+                serde_json::json!({"error":{"code":e.code,"message":e.message,"details":e.details}}),
+            );
+        }
+        fail(e);
+    }
     if args.check {
         return run_check(&args).await;
     }
@@ -1003,6 +1028,25 @@ fn handle_abort(home: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn musl_rejects_an_explicit_desktop_download() {
+        use super::{Lang, validate_online_variant};
+        let err =
+            validate_online_variant("x86_64-unknown-linux-musl", Some("desktop")).unwrap_err();
+        assert_eq!(err.code, "install_download_failed");
+        assert_eq!(
+            err.message,
+            "There is no desktop build for musl; only headless builds are published for it. On a glibc Linux distribution, install the GNU desktop build instead. Nothing was changed."
+        );
+        assert_eq!(
+            err.render(Lang::Zh),
+            "musl 没有带界面的版本，只发布 headless 版本；在 glibc 的 Linux 发行版上，可以改装 gnu 构建的带界面版本。什么都没有改动。"
+        );
+        assert!(validate_online_variant("aarch64-unknown-linux-musl", Some("headless")).is_ok());
+        assert!(validate_online_variant("aarch64-unknown-linux-musl", None).is_ok());
+        assert!(validate_online_variant("x86_64-unknown-linux-gnu", Some("desktop")).is_ok());
+    }
+
     #[cfg(windows)]
     #[test]
     fn signalled_owner_can_exit_with_still_active_as_its_real_code() {

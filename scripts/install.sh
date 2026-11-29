@@ -493,8 +493,16 @@ main() {
     echo "aProxy 已安装: $BIN_DIR/$BIN_NAME（$VARIANT）"
     if [ -n "$headless_reason" ]; then
         echo "装的是无界面的 headless 版本（$headless_reason）：代理与命令行完全相同，只是没有 aproxy desktop 窗口。"
-        echo "  装好所需的系统库之后，可用 aproxy install --variant desktop 换成带界面的版本。"
     fi
+    # 自检过的资产可能已从 gnu 回退到 musl，即使最初没有检测到 musl。
+    case "$ASSET" in
+        *-unknown-linux-musl)
+            echo "  musl 构建只发布 headless 版本；在 glibc 的 Linux 发行版上，可以改装 gnu 构建的带界面版本。" ;;
+        *)
+            if [ -n "$headless_reason" ]; then
+                echo "  装好所需的系统库之后，可用 aproxy install --variant desktop 换成带界面的版本。"
+            fi ;;
+    esac
     # 文件已落位，复用二进制的环境集成；显式选了旧版、不认识该入口时仍是成功首装。
     set -- install --adopt --integrate-only
     if [ "$no_path" = 1 ]; then set -- "$@" --no-path; fi

@@ -4823,6 +4823,53 @@ async fn retry_gather_disconnect_finishes_attempt_history() {
     assert!(attempt["code"].is_null());
 }
 
+/// 直转的错误状态必须进实例统计，即使这个响应的体随后中断。
+#[tokio::test]
+async fn forward_http_status_is_counted_only_once() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    let (close, abort) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        for (body, gate) in [
+            ("4\r\nrate\r\n0\r\n\r\n", None),
+            ("4\r\nrate\r\n", Some(abort)),
+        ] {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(conn.read_u8().await.unwrap());
+            }
+            conn.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{body}").as_bytes()).await.unwrap();
+            if let Some(gate) = gate {
+                gate.await.unwrap();
+            }
+            conn.shutdown().await.unwrap();
+        }
+    });
+    let (client, url) = running(&home, up, "delivery='forward'\n");
+    for close in [None, Some(close)] {
+        let mut res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 429);
+        let complete = close.is_none();
+        if let Some(close) = close {
+            assert!(res.chunk().await.unwrap().is_some());
+            close.send(()).unwrap();
+        }
+        assert_eq!(res.bytes().await.is_ok(), complete);
+        let info =
+            aproxy::daemon::ipc_ping_in(&home.path().join("run"), url.rsplit(':').next().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            info.activity.by_code.get("upstream_status"),
+            Some(&if complete { 1 } else { 2 })
+        );
+        assert_eq!(info.activity.by_code.len(), 1);
+        assert_eq!(info.activity.last_error.unwrap().code, "upstream_status");
+    }
+}
+
 /// 一个程序的 stop 即使别的字段合法，也不能从非法 delay 中抢救出来；改用下一票并记录 invalid_output。
 #[tokio::test]
 async fn decide_invalid_delay_discards_vote_and_counts_invalid_output() {

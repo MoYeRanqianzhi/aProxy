@@ -482,7 +482,9 @@ pub(super) async fn forward_response(
     };
     rec.phase(Phase::Forwarding);
     if status.is_client_error() || status.is_server_error() {
-        tap.failure = Some(AttemptFailure::response(status));
+        let failure = AttemptFailure::response(status);
+        failure.record_in(&state.stats);
+        tap.failure = Some(failure);
         rec.settle(
             crate::history::Outcome::UpstreamError,
             Some("upstream_failed"),
@@ -566,6 +568,7 @@ pub(super) async fn forward_response(
                                     ))
                                     .is_ok()
                         });
+                        let already_counted = tap.failure.is_some();
                         tap.failure = Some(failure.clone());
                         if handed_back {
                             // 接收方将取消这次交付。先结清历史、释放连接，再停在这一层；
@@ -574,7 +577,10 @@ pub(super) async fn forward_response(
                             drop(resp);
                             return std::future::pending().await;
                         }
-                        failure.record_in(&state.stats);
+                        // 失败统计按尝试计数；错误状态已经计过，断流仍记进该次尝试的明细。
+                        if !already_counted {
+                            failure.record_in(&state.stats);
+                        }
                         tracing::warn!(code=%failure.code, error=%failure.message, forwarded_bytes=forwarded, "forward upstream response interrupted");
                         tap.rec.settle(
                             crate::history::Outcome::UpstreamError,

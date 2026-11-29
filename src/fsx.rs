@@ -119,12 +119,23 @@ pub(crate) fn write_atomic_preserving_acl(path: &Path, bytes: &[u8]) -> std::io:
     let result = (|| {
         // SAFETY: handle 是带 WRITE_DAC / WRITE_OWNER 的临时文件句柄，descriptor 仍有效。
         if unsafe { SetKernelObjectSecurity(handle, security, descriptor.0) } == 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            return Err(
+                if error.raw_os_error() == Some(ERROR_INVALID_SECURITY_DESCR as i32) {
+                    std::io::Error::new(error.kind(), format!("SetKernelObjectSecurity: {error}"))
+                } else {
+                    error
+                },
+            );
         }
-        // 若文件系统还是改了控制位或 ACE，就不写任何新内容。
-        if Descriptor::from_file(&file, DACL_SECURITY_INFORMATION)?.dacl_sddl()? != expected {
-            return Err(std::io::Error::from_raw_os_error(
-                ERROR_INVALID_SECURITY_DESCR as i32,
+        // 若文件系统还是改了控制位或 ACE，就不写任何新内容。诊断只取 DACL 的 SDDL，
+        // 受托人保留 SID（或其 SDDL 简写），不读取账户名或文件内容。
+        let actual = Descriptor::from_file(&file, DACL_SECURITY_INFORMATION)?.dacl_sddl()?;
+        if actual != expected {
+            let error = std::io::Error::from_raw_os_error(ERROR_INVALID_SECURITY_DESCR as i32);
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("{error}; DACL SDDL readback (expected={expected:?}, actual={actual:?})"),
             ));
         }
         file.write_all(bytes)?;

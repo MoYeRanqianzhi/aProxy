@@ -6792,7 +6792,6 @@ fn ipc_stats_reflect_real_traffic() {
 fn ipc_stats_reflect_forward_only_traffic() {
     const REQUESTS: u64 = 4;
 
-    let port = free_port();
     let home = TestHome::new();
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -6815,25 +6814,25 @@ fn ipc_stats_reflect_forward_only_traffic() {
     std::fs::write(
         &cfg_file,
         format!(
-            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:{port}\"\ndelivery = \"forward\"\n"
+            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:0\"\ndelivery = \"forward\"\n"
         ),
     )
     .unwrap();
-    home.stop_on_drop(port);
 
     let out = home
         .cmd()
-        .arg("start")
-        .arg("--config")
+        .args(["start", "--json", "--config"])
         .arg(&cfg_file)
         .output()
         .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
-        "start 应成功，stderr: {}",
+        "start 应成功，stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let port = home.track_started_port(&common::output_document(&out));
 
     let run_dir = home.path().join("run");
     let port_str = port.to_string();

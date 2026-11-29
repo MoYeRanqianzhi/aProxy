@@ -11,10 +11,11 @@ step 2 before you run either.
 aProxy is a local API proxy that gives agent workloads infinite retries. After
 installation, point your API base URL at it (step 4) — that is the whole point.
 
-Platform support: Windows and Linux (x86_64 / aarch64, glibc and musl) are fully
-supported. On macOS pre-built binaries are published but untested on real
-hardware; the watchdog, `aproxy install` and process-query-based instance
-management rely on Linux-only interfaces and are unavailable or degraded.
+Platform support: Windows (x64 / x86 / arm64), Linux (x86_64 / aarch64, glibc
+and musl) and macOS (Apple Silicon / Intel) are fully supported, including the
+watchdog, `aproxy install` and instance management. The whole test suite runs on
+Apple Silicon macOS for every commit; the Intel macOS build is cross-compiled and
+has not been run on an Intel Mac.
 
 ## 0. Check current state first
 
@@ -167,8 +168,6 @@ hand-over. It stops every aproxy process of this home (instances, watchdog,
 installers) through the process ledger, replaces the binary, and runs the new
 version's `restore` to bring the instances back from their desired-state
 records (the saved launch specs).
-It is also the route on macOS, where the rolling `aproxy install` is not
-supported yet (neither is verified on real macOS hardware).
 
 - It cuts every request in flight through aproxy at once, including your own
   if your client goes through aproxy. Ask the user first. The command asks too,

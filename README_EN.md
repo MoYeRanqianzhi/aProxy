@@ -409,7 +409,9 @@ npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # just one
 `-g` installs at user level; without it the skills go into the current project. `-y` skips the
 questions. These copies follow the repository's main branch, which can be newer or older than the
 aProxy you run. Once aProxy is installed, prefer the copies in `<home>/skills/`, which match the
-binary; the pointer skill tells agents the same.
+binary; the pointer skill tells agents the same. When npx installs `aproxy` for an agent as a link,
+aProxy's install does not write through the link: it prints a warning for that directory and
+finishes as usual.
 
 ## Commands
 

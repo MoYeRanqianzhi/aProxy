@@ -215,7 +215,7 @@ npx skills add MoYeRanqianzhi/aProxy -g                     # 逐项询问装哪
 npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # 只装一个
 ```
 
-`-g` 装到用户级目录，不加则装进当前项目；`-y` 跳过询问。这样装的是仓库 main 分支上的版本，可能比你装的 aProxy 新或旧。装了 aProxy 之后，以 `<home>/skills/` 里与二进制同版本的那份为准，指路 skill 也会这样告诉 agent。
+`-g` 装到用户级目录，不加则装进当前项目；`-y` 跳过询问。这样装的是仓库 main 分支上的版本，可能比你装的 aProxy 新或旧。装了 aProxy 之后，以 `<home>/skills/` 里与二进制同版本的那份为准，指路 skill 也会这样告诉 agent。npx 用链接把 `aproxy` 装给某个 agent 时，aProxy 安装不往链接里写，会为那个目录提示一行警告，安装照常完成。
 
 ## 命令
 

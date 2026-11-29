@@ -209,9 +209,13 @@ async fn handle(
     {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<Response>();
         let path_and_query = path_and_query.to_string();
+        // 保活响应体可能先被连接层丢弃，后台直到收到断开信号才结清尝试。
+        let join = delivery.join.get_or_insert_with(Default::default).clone();
+        trace.upstream_join = Arc::downgrade(&join);
         let task_trace = trace.clone();
         tokio::spawn(
             async move {
+                let _join = join;
                 let mut r = Responder::keepalive(
                     &state,
                     resp_tx,

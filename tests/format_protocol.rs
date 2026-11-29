@@ -4757,6 +4757,72 @@ async fn committed_short_response_spool_is_a_delivery_failure() {
     check_damaged_response_spool(true, false).await;
 }
 
+/// 客户端在上游还没有 EOF 时离开，已收到的字节和尝试时长先于完成通知入库。
+#[tokio::test]
+async fn retry_gather_disconnect_finishes_attempt_history() {
+    const PREFIX: usize = 2 * 1024 * 1024;
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.unwrap());
+        }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        const CHUNK: usize = 4096;
+        let mut chunk = format!("{CHUNK:x}\r\n").into_bytes();
+        chunk.extend_from_slice(&[b'x'; CHUNK]);
+        chunk.extend_from_slice(b"\r\n");
+        for _ in 0..PREFIX / CHUNK {
+            conn.write_all(&chunk).await.unwrap();
+        }
+        let _ = conn.read_u8().await;
+    });
+    let cfg = String::from("keepalive.trigger='accept'\nkeepalive.interval_secs=1\n")
+        + &layer(&home, "notice", "'notify'", &["echo"]);
+    let (client, url) = running(&home, up, &cfg);
+    let response = client
+        .get(&url)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // 看到 spool 就说明收集已越过驻留上限。Windows 的目录枚举不保证看到开着的文件的实时长度。
+    let gathered = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let spool = std::fs::read_dir(home.path().join("spool")).unwrap();
+            if spool
+                .flatten()
+                .flat_map(|dir| std::fs::read_dir(dir.path()).into_iter().flatten())
+                .flatten()
+                .next()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(gathered.is_ok(), "{}", launch_evidence(&home));
+    drop(response);
+    let end = observed_stage(&home, "notice", "notify", 1).await;
+    let id = end[0]["request_id"].as_str().unwrap();
+    let history = request_detail(&home, &url, id).await;
+    let record = &history["record"];
+    let attempt = &record["tries"][0];
+    assert_eq!(record["outcome"], "client_gone");
+    assert!(
+        attempt["response_bytes"].as_u64().unwrap() > 1024 * 1024,
+        "{attempt}"
+    );
+    assert!(attempt["duration_ms"].is_number());
+    assert!(attempt["code"].is_null());
+}
+
 /// 一个程序的 stop 即使别的字段合法，也不能从非法 delay 中抢救出来；改用下一票并记录 invalid_output。
 #[tokio::test]
 async fn decide_invalid_delay_discards_vote_and_counts_invalid_output() {

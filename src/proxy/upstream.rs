@@ -125,6 +125,7 @@ pub(super) fn attempt_headers(headers: &HeaderMap) -> HeaderMap {
 ///
 /// `rec` 与 `attempt`：请求历史里这个请求的记录，以及这是第几次尝试。响应头一到就记下，
 /// 响应体边收边交一份——中途断开的那次尝试，已经收到的部分也留得下来。
+/// `received` 随读取更新，取消时不必等写盘或保留的体结束才能结算尝试。
 pub(super) async fn gather_response(
     state: &AppState,
     resp: reqwest::Response,
@@ -132,6 +133,7 @@ pub(super) async fn gather_response(
     on_head: Option<tokio::sync::oneshot::Sender<(StatusCode, HeaderMap)>>,
     rec: &crate::history::Recorder,
     attempt: u32,
+    received: &mut u64,
 ) -> ForwardResult {
     let spool_dir = state.spool_dir.as_deref();
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -163,6 +165,7 @@ pub(super) async fn gather_response(
     loop {
         match next_chunk(&mut resp_stream, state, spool.len()).await {
             Ok(Some(chunk)) => {
+                *received += chunk.len() as u64;
                 // 各提前返回路径上 spool 随之 drop，半截磁盘文件由 SpoolPath 删除
                 if spool.len() + chunk.len() as u64 > max_spool_bytes as u64 {
                     return ForwardResult::TooLarge;

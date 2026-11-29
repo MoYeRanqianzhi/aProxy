@@ -482,6 +482,22 @@ pub(super) async fn finish_chain_stop(
     }
 }
 
+/// 收集还没给出结果就被丢弃时，保留已读的字节；客户端取消不算上游故障。
+struct GatherAttempt<'a> {
+    rec: &'a Recorder,
+    attempt: u32,
+    received: u64,
+    finished: bool,
+}
+
+impl Drop for GatherAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.rec.try_ended(self.attempt, self.received, None);
+        }
+    }
+}
+
 /// 一个请求的全部尝试：请求转换 → 逐次发往上游并判定 → 按出口收场。返回时结果已交给
 /// `r`（不保活出口取 [`Responder::into_response`]），或客户端已断开。`trace` 是这个请求的
 /// 标识与尝试计数，终态的错误体要带。
@@ -724,11 +740,25 @@ pub(super) async fn run_attempts(
                     }
                 }
                 Ok(resp) => {
-                    let gather =
-                        gather_response(state, resp, max_spool_bytes, head_tx, &rec, attempt);
+                    let mut progress = GatherAttempt {
+                        rec: &rec,
+                        attempt,
+                        received: 0,
+                        finished: false,
+                    };
+                    let gather = gather_response(
+                        state,
+                        resp,
+                        max_spool_bytes,
+                        head_tx,
+                        &rec,
+                        attempt,
+                        &mut progress.received,
+                    );
                     let Some(result) = r.wait(gather, head_rx, "upstream body").await else {
                         return;
                     };
+                    progress.finished = true;
                     result
                 }
                 Err(f) => *f,

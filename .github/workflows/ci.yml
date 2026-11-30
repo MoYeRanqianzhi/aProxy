@@ -87,46 +87,64 @@ jobs:
       # --locked：Cargo.lock 是权威解析（windows-sys 精确钉死的历史教训——
       # 无锁重解析曾观察到直接依赖漂移到不兼容的新版本线）
       - run: cargo clippy --workspace ${{ matrix.flags }} --all-targets --locked -- -D warnings
-      # 不带目标过滤的 cargo test 会顺带编译 examples——transform_integration
-      # 依赖已编译的 examples/format-echo，加 --lib/--test 过滤时须另行构建
-      # 让系统在 aproxy.exe 异常终止时留下完整的转储：测试里出现过 aproxy 以 0xC0000374（堆损坏）
-      # 退出，退出码之外没有任何输出，没有转储就无从查起。只对这两个可执行文件名生效，
-      # 写的是这台一次性 runner 的注册表。
-      - name: Keep crash dumps of aproxy
+      # 让系统在 aproxy 和测试拉起的 format 程序异常终止时留下完整的转储：测试里出现过 aproxy 以
+      # 0xC0000374（堆损坏）退出，退出码之外没有任何输出，没有转储就无从查起。format-start-clock 是
+      # 冻结了服务端时钟的 aproxy 命令行，启动窗口的测试拿它当真正的 start 来跑；format-echo、
+      # format-official 是测试里被拉起的 format 程序。只对这几个可执行文件名生效，写的是这台一次性
+      # runner 的注册表。光登记还不够，要配合下一步清掉继承来的错误模式，见那里的说明。
+      - name: Keep crash dumps of aproxy and the test programs
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dumps" | Out-Null
-          foreach ($exe in 'aproxy.exe', 'aproxy-format.exe') {
+          foreach ($exe in 'aproxy.exe', 'aproxy-format.exe', 'format-start-clock.exe', 'format-echo.exe', 'format-official.exe') {
             $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
             New-Item -Force -Path $key | Out-Null
             Set-ItemProperty -Path $key -Name DumpFolder -Type ExpandString -Value "$env:RUNNER_TEMP\dumps"
             Set-ItemProperty -Path $key -Name DumpType -Type DWord -Value 2
             Set-ItemProperty -Path $key -Name DumpCount -Type DWord -Value 4
           }
-          # 两次堆损坏都没留下 .dmp。先把 WER 服务的状态打出来，被禁用就改成手动启动，
-          # 否则 LocalDumps 不会生效；镜像本身只关了弹窗、把报告改成排队（ForceQueue）。
+          # WER 服务被禁用时 LocalDumps 同样不生效：打出服务状态，被禁用就改成手动启动。镜像上它是
+          # 按需启动的（Manual，平时 Stopped）；镜像本身只关了弹窗（DontShowUI）、把报告改成排队（ForceQueue）。
           Get-Service WerSvc | Format-List Name, Status, StartType
           if ((Get-Service WerSvc).StartType -eq 'Disabled') { Set-Service WerSvc -StartupType Manual }
-      - run: cargo test --workspace ${{ matrix.flags }} --locked --no-fail-fast --verbose
+      # 不带目标过滤的 cargo test 会顺带编译 examples——transform_integration
+      # 依赖已编译的 examples/format-echo，加 --lib/--test 过滤时须另行构建。
+      #
+      # runner 起的 shell 自带错误模式 SEM_NOGPFAULTERRORBOX（pwsh 里是 0x8003，Git Bash 里是 0x3），
+      # 子进程创建时原样继承。带着这一位的进程崩溃时系统根本不交给 WER：上一步登记的 LocalDumps 不生效，
+      # 应用日志里也没有崩溃事件。所以在起 cargo 的同一个 pwsh 里先清掉这一位（错误模式按进程记，换一个
+      # 步骤就是另一个 pwsh），cargo、测试二进制以及它们拉起的 aproxy、format 程序都继承清掉之后的模式。
+      # 其余位照旧，系统仍不弹「插入磁盘」一类的提示框；镜像设了 DontShowUI，崩溃也不会弹窗卡住测试。
+      - name: cargo test
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Ci -Name ErrorMode -MemberDefinition @'
+          [DllImport("kernel32.dll")] public static extern uint GetErrorMode();
+          [DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
+          '@
+          $mode = [Ci.ErrorMode]::GetErrorMode()
+          if ($mode -band 2) { [Ci.ErrorMode]::SetErrorMode($mode - 2) | Out-Null }
+          Write-Host ("error mode 0x{0:x} -> 0x{1:x}" -f $mode, [Ci.ErrorMode]::GetErrorMode())
+          cargo test --workspace ${{ matrix.flags }} --locked --no-fail-fast --verbose
       # 没有转储时，系统应用日志里的崩溃事件至少给出异常码、出错模块与偏移（事件 1000），
-      # 以及 WER 把报告与转储放到了哪里（事件 1001）。只挑提到 aproxy 的事件。
-      - name: Show crash events of aproxy
+      # 以及 WER 把报告与转储放到了哪里（事件 1001）。只挑提到 aproxy 或 format 程序的事件。
+      - name: Show crash events of aproxy and the test programs
         if: failure()
         shell: pwsh
         run: |
           Get-Service WerSvc | Format-List Name, Status, StartType
           Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026 } -MaxEvents 200 -ErrorAction SilentlyContinue |
-            Where-Object { $_.Message -match 'aproxy' } |
+            Where-Object { $_.Message -match 'aproxy|format-' } |
             Format-List TimeCreated, Id, ProviderName, Message
           Get-ChildItem -Recurse -ErrorAction SilentlyContinue "$env:ProgramData\Microsoft\Windows\WER" |
-            Where-Object { $_.FullName -match 'aproxy' } |
+            Where-Object { $_.FullName -match 'aproxy|format-' } |
             Format-Table FullName, Length -AutoSize
           # 排队的报告目录可能带着小转储；拷进转储目录，随下一步一起上传（上传步骤只认一个盘）
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dumps\wer" | Out-Null
           Get-ChildItem -Directory -ErrorAction SilentlyContinue "$env:ProgramData\Microsoft\Windows\WER\ReportQueue", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive" |
-            Where-Object { $_.Name -match 'aproxy' } |
+            Where-Object { $_.Name -match 'aproxy|format-' } |
             ForEach-Object { Copy-Item -Recurse -Force $_.FullName "$env:RUNNER_TEMP\dumps\wer\" }
-      # 转储要配上同一次构建的可执行文件与符号才读得出调用栈
+      # 转储要配上同一次构建的可执行文件与符号才读得出调用栈。example 的符号文件名里连字符换成下划线
       - name: Upload crash dumps
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -138,6 +156,12 @@ jobs:
             target/debug/aproxy.pdb
             target/debug/aproxy-format.exe
             target/debug/aproxy_format.pdb
+            target/debug/examples/format-start-clock.exe
+            target/debug/examples/format_start_clock.pdb
+            target/debug/examples/format-echo.exe
+            target/debug/examples/format_echo.pdb
+            target/debug/examples/format-official.exe
+            target/debug/examples/format_official.pdb
           if-no-files-found: ignore
           retention-days: 14
       - name: Smoke-test --version (C5)

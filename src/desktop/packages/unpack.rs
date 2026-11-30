@@ -138,12 +138,16 @@ impl<'a> Tree<'a> {
         if z.has_duplicate_names() {
             return Err(bad("collision", None));
         }
+        // 重名已拒绝，len 就是中央目录的项数；目录和随后跳过的项目也占用预算。
+        if z.len() as u64 > COUNT {
+            return Err(limit("files", COUNT, None));
+        }
         z.validate_header_consistency()
             .map_err(|_| bad("archive", None))?;
         let mut entries = Vec::new();
         let mut roots = BTreeSet::new();
         let mut flat = false;
-        let (mut count, mut total) = (0, 0);
+        let mut total = 0;
         for i in 0..z.len() {
             let f = z.by_index_raw(i).map_err(|_| bad("archive", None))?;
             let n = std::str::from_utf8(f.name_raw()).map_err(|_| bad("path", None))?;
@@ -171,10 +175,6 @@ impl<'a> Tree<'a> {
                 return Err(bad("file-type", Some(p)));
             }
             if !dir {
-                count += 1;
-                if count > COUNT {
-                    return Err(limit("files", COUNT, Some(p)));
-                }
                 if f.size() > FILE {
                     return Err(limit("file-bytes", FILE, Some(p)));
                 }

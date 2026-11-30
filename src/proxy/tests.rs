@@ -493,40 +493,66 @@ async fn dropped_disk_spool_buffer_deletes_partial_file() {
     );
 }
 
-#[tokio::test]
-async fn spool_chunk_dropped_mid_disk_transition_leaves_no_file() {
-    // 内存 → 磁盘迁移本身要好几次 await（建文件、写 1 MiB 内存前缀、写本块）；
-    // future 恰在这期间被 drop（客户端断开）时，已建出的文件也必须删除。
-    // 逐次 poll，文件一出现就丢弃 future——正落在迁移中途
-    let dir = tempfile::tempdir().unwrap();
-    let mut buf = SpoolBuffer::Memory(vec![b'x'; RESIDENT_LIMIT]);
-    let chunk = vec![b'y'; 1024];
-    let count = || std::fs::read_dir(dir.path()).unwrap().count();
-    {
-        let fut = spool_chunk(&mut buf, &chunk, Some(dir.path()));
-        tokio::pin!(fut);
-        loop {
-            let polled = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
-            assert!(polled.is_pending(), "前提：迁移不应在文件出现前就一次完成");
-            if count() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-    // 阻塞池里在途的写操作可能还持着句柄：删除已发出，等它收尾
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while count() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "迁移中途被丢弃的 spool 文件必须删除"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+fn spool_test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
 }
 
-#[tokio::test]
-async fn request_body_dropped_mid_upload_leaves_no_file() {
+/// 占住唯一的阻塞线程，直到发送端被丢弃。收到就位通知时，排在它前面的文件操作都已返回。
+async fn hold_spool_worker() -> tokio::sync::oneshot::Sender<()> {
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = wait.blocking_recv();
+    });
+    ready.await.unwrap();
+    release
+}
+
+#[test]
+fn spool_chunk_dropped_before_disk_create_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut buf = SpoolBuffer::Memory(vec![b'x'; RESIDENT_LIMIT]);
+    spool_test_runtime().block_on(async {
+        let hold = hold_spool_worker().await;
+        let mut fut = Box::pin(spool_chunk(&mut buf, b"y", Some(dir.path())));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(fut);
+        drop(hold);
+        // 让已排队的建文件操作跑完再查目录，不能把「还没创建」误判为「已清理」。
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn spool_chunk_dropped_mid_disk_transition_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut buf = SpoolBuffer::Memory(vec![b'x'; RESIDENT_LIMIT]);
+    let count = || std::fs::read_dir(dir.path()).unwrap().count();
+    spool_test_runtime().block_on(async {
+        let hold_create = hold_spool_worker().await;
+        let mut fut = Box::pin(spool_chunk(&mut buf, b"y", Some(dir.path())));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        drop(hold_create);
+
+        // 建文件已返回，此时才推进迁移：写前缀只能入队，写下一块必定在等前缀。
+        let hold_write = hold_spool_worker().await;
+        assert_eq!(count(), 1);
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        drop(fut);
+        drop(hold_write);
+    });
+    // 运行时退出已等在途写释放句柄；buf 仍存活，不能靠丢弃整个缓冲来通过断言。
+    assert_eq!(count(), 0, "迁移中途被丢弃的 spool 文件必须删除");
+}
+
+#[test]
+fn request_body_dropped_mid_upload_leaves_no_file() {
     // 客户端上传到一半断开：hyper 直接 drop handler future，read_request_body
     // 停在「等下一块」的 await 上、走不到任何显式出错分支——已溢写的
     // req-*.spooltmp 也必须当场删除。首块超过驻留阈值触发溢写，之后流
@@ -534,10 +560,15 @@ async fn request_body_dropped_mid_upload_leaves_no_file() {
     use futures_util::StreamExt as _;
     let dir = tempfile::tempdir().unwrap();
     let first = Bytes::from(vec![b'x'; RESIDENT_LIMIT + 1]);
-    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(first)])
-        .chain(futures_util::stream::pending());
+    let (waiting, next_chunk) = tokio::sync::oneshot::channel();
+    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(first)]).chain(
+        futures_util::stream::once(async move {
+            waiting.send(()).unwrap();
+            std::future::pending().await
+        }),
+    );
     let count = || std::fs::read_dir(dir.path()).unwrap().count();
-    {
+    spool_test_runtime().block_on(async {
         let fut = read_request_body(
             Body::from_stream(stream),
             usize::MAX,
@@ -546,28 +577,14 @@ async fn request_body_dropped_mid_upload_leaves_no_file() {
             None,
         );
         tokio::pin!(fut);
-        // 逐次 poll：文件出现后再推进一段时间，让溢写写完、future 停到
-        // 「等下一块」上（这正是客户端上传中途停住再断开的形态）
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut settled_polls = 0;
-        while settled_polls < 50 {
-            let polled = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
-            assert!(polled.is_pending(), "前提：请求体流未结束，读取不应完成");
-            assert!(std::time::Instant::now() < deadline, "溢写文件始终未出现");
-            if count() > 0 {
-                settled_polls += 1;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        // 只有处理完首块、再次索取数据才会收到通知；此时取消，覆盖等客户端续传的分支。
+        tokio::select! {
+            _ = &mut fut => panic!("前提：请求体流未结束，读取不应完成"),
+            result = next_chunk => result.unwrap(),
         }
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while count() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "上传中途被丢弃的请求体临时文件必须删除"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        assert_eq!(count(), 1, "前提：请求体已溢写磁盘");
+    });
+    assert_eq!(count(), 0, "上传中途被丢弃的请求体临时文件必须删除");
 }
 
 #[tokio::test]
@@ -601,7 +618,7 @@ fn preview_of_binary_shows_hex_not_mojibake() {
     // zstd magic 开头的压缩体（真实日志中出现过）
     let mut zstd_like = vec![0x28, 0xb5, 0x2f, 0xfd];
     zstd_like.extend((0..200u8).map(|i| i.wrapping_mul(37)));
-    let p = preview_body(&zstd_like, 500, zstd_like.len());
+    let p = preview_body(&zstd_like, 500, zstd_like.len(), &Default::default());
     assert!(p.contains("binary or compressed"), "{p}");
     assert!(p.contains("28 b5 2f fd"), "hex 应含 zstd magic: {p}");
     assert!(!p.contains('\u{FFFD}'), "不应输出替换符: {p}");
@@ -610,13 +627,13 @@ fn preview_of_binary_shows_hex_not_mojibake() {
 #[test]
 fn preview_of_text_is_plain_and_truncated() {
     let text = "上游过载：请稍后重试".repeat(50);
-    let p = preview_body(text.as_bytes(), 100, text.len());
+    let p = preview_body(text.as_bytes(), 100, text.len(), &Default::default());
     assert!(p.contains("上游过载"), "{p}");
     assert!(p.contains("truncated"), "{p}");
     // 正常 JSON 错误体
     let json = br#"{"type":"error","error":{"type":"overloaded"}}"#;
     assert_eq!(
-        preview_body(json, 500, json.len()),
+        preview_body(json, 500, json.len(), &Default::default()),
         String::from_utf8_lossy(json)
     );
 }
@@ -626,7 +643,12 @@ fn preview_byte_count_is_the_response_size_not_the_snapshot_size() {
     // 磁盘模式回归：喂进来的是 1 KiB 头部快照，字节数必须报**响应真实大小**
     //（spool 长度），否则日志会把 10 MB 的响应说成 1 KiB，误导排障
     let snapshot = "上游过载：请稍后重试".repeat(60); // > limit，触发截断分支
-    let p = preview_body(snapshot.as_bytes(), 100, 10 * 1024 * 1024);
+    let p = preview_body(
+        snapshot.as_bytes(),
+        100,
+        10 * 1024 * 1024,
+        &Default::default(),
+    );
     assert!(p.contains("truncated"), "{p}");
     assert!(
         p.contains("10485760 bytes total"),
@@ -638,7 +660,7 @@ fn preview_byte_count_is_the_response_size_not_the_snapshot_size() {
     );
     // 二进制分支同样按真实大小口径
     let bin = [0x28u8, 0xb5, 0x2f, 0xfd].repeat(500);
-    let p = preview_body(&bin, 500, 7_000_000);
+    let p = preview_body(&bin, 500, 7_000_000, &Default::default());
     assert!(p.contains("7000000 bytes"), "{p}");
 }
 
@@ -928,7 +950,13 @@ fn compressed_error_json_with_200_is_retried() {
     let payload = br#"{"type":"error","error":{"type":"overloaded_error"}}"#;
     let headers = headers_with_encoding("gzip");
     assert!(
-        should_retry_response(1, &StatusCode::OK, &headers, &gzip_bytes(payload)),
+        should_retry_response(
+            1,
+            &StatusCode::OK,
+            &headers,
+            &gzip_bytes(payload),
+            &Default::default()
+        ),
         "gzip 压缩的错误 JSON（HTTP 200）必须判定为需重试"
     );
     // 反向锚定：同一份 payload 不压缩时本就命中——证明样本有效，断言不是恒真
@@ -937,7 +965,8 @@ fn compressed_error_json_with_200_is_retried() {
             1,
             &StatusCode::OK,
             &reqwest::header::HeaderMap::new(),
-            payload
+            payload,
+            &Default::default(),
         ),
         "未压缩的同一 payload 必须命中（样本有效性锚点）"
     );
@@ -956,14 +985,20 @@ fn brotli_cloudflare_404_page_is_retried_and_readable() {
     let mut headers = headers_with_encoding("br");
     headers.insert(reqwest::header::CONTENT_TYPE, "text/html".parse().unwrap());
     assert!(
-        should_retry_response(1, &StatusCode::NOT_FOUND, &headers, &compressed),
+        should_retry_response(
+            1,
+            &StatusCode::NOT_FOUND,
+            &headers,
+            &compressed,
+            &Default::default()
+        ),
         "404 必须重试"
     );
 
     // 修复目标本身：预览必须读得出正文（此前只剩 hex 摘要）
     let decoded =
         crate::decode::for_inspection(Some("br"), &compressed).expect("br 应可解码（检查副本）");
-    let preview = preview_body(&decoded, 500, decoded.len());
+    let preview = preview_body(&decoded, 500, decoded.len(), &Default::default());
     assert!(
         preview.contains("404 Not Found"),
         "预览应含 404 页正文，实际: {preview}"
@@ -979,7 +1014,8 @@ fn uncompressed_responses_are_judged_without_decoding() {
         1,
         &StatusCode::OK,
         &reqwest::header::HeaderMap::new(),
-        plain
+        plain,
+        &Default::default(),
     ));
 }
 

@@ -10,6 +10,22 @@ use clap::{Parser, Subcommand};
 mod help;
 use std::path::PathBuf;
 
+/// 修复命令要保留完整的路径或键名，不能让其中的引号结束外层 shell 引号。
+pub fn quoted_arg(arg: &str) -> String {
+    let mut text = String::from("'");
+    for c in arg.chars() {
+        // PowerShell 的弯单引号也能关闭字符串；加一个单引号便保留原字符。
+        if cfg!(windows) && matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            text.push('\'');
+        } else if !cfg!(windows) && c == '\'' {
+            text.push_str("'\\'");
+        }
+        text.push(c);
+    }
+    text.push('\'');
+    text
+}
+
 #[derive(Parser, Debug, Clone)]
 // 不带任何参数时打印帮助（写到 stderr）并以 2 退出：那是一次没说要做什么的调用，按 clap 的
 // 惯例算用法错误。启动实例要写 `aproxy start`
@@ -30,6 +46,43 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+/// 三个可拉起实例的命令共用校验：在解析参数时拒绝无效值，不能先停实例再报错。
+#[derive(clap::Args, Debug, Clone, PartialEq, Default)]
+pub struct LaunchArgs {
+    #[arg(long, help = help::launch_reason(current()), value_parser = reason_parser(), allow_hyphen_values = true)]
+    reason: Option<String>,
+    #[arg(long, value_name = "TEXT", help = help::launch_note(current()), value_parser = parse_note, allow_hyphen_values = true)]
+    note: Option<String>,
+}
+
+impl LaunchArgs {
+    /// 只在没有显式指定来由时才采用命令本身的来由。
+    pub fn resolve(self, command: &str) -> crate::spec::Launch {
+        let mut launch = crate::spec::Launch::new(self.reason.as_deref().unwrap_or(command));
+        launch.note = self.note;
+        launch
+    }
+}
+
+// 先接收原生参数：非法 UTF-8 也是不认识的来由，也应列出可用值。
+fn reason_parser() -> impl clap::builder::TypedValueParser<Value = String> {
+    use clap::builder::TypedValueParser;
+    clap::builder::OsStringValueParser::new().try_map(|v| {
+        v.into_string()
+            .ok()
+            .filter(|s| crate::spec::CALLER_REASONS.contains(&s.as_str()))
+            .ok_or_else(|| {
+                help::invalid_launch_reason(current(), &crate::spec::CALLER_REASONS.join(", "))
+            })
+    })
+}
+
+fn parse_note(text: &str) -> Result<String, &'static str> {
+    crate::spec::Launch::valid_note(text)
+        .then(|| text.to_owned())
+        .ok_or(help::invalid_launch_note(current()))
 }
 
 /// `aproxy start` 的参数集：启动哪个配置，以及只对这次启动生效的覆盖。
@@ -73,6 +126,10 @@ pub struct StartArgs {
     #[arg(help = help::start_json(current()))]
     #[arg(long, conflicts_with = "foreground")]
     pub json: bool,
+
+    /// 只说明这次启动，不是配置覆盖。
+    #[command(flatten)]
+    pub launch: LaunchArgs,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -125,6 +182,8 @@ pub enum Commands {
         #[arg(help = help::results_json(current()))]
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        launch: LaunchArgs,
     },
 
     #[command(about = help::logs(current()))]
@@ -147,6 +206,8 @@ pub enum Commands {
         #[arg(help = help::restore_json(current()))]
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        launch: LaunchArgs,
     },
 
     #[command(about = help::login_restore(current()))]
@@ -161,6 +222,16 @@ pub enum Commands {
     Alias {
         #[command(subcommand)]
         cmd: AliasCmd,
+    },
+
+    #[command(about = help::migrate(current()))]
+    Migrate {
+        #[arg(value_name="PATH", help=help::migrate_paths(current()))]
+        paths: Vec<PathBuf>,
+        #[arg(long, help = help::migrate_preview(current()))]
+        dry_run: bool,
+        #[arg(long, help = help::json(current()))]
+        json: bool,
     },
 
     #[command(about = help::doctor(current()))]
@@ -242,7 +313,11 @@ pub enum Commands {
             long_about = None
         )
     )]
-    Desktop,
+    Desktop {
+        /// 菜单项按可执行文件所在的 bin 选择 home，不依赖桌面会话继承的环境。
+        #[arg(long, hide = true)]
+        installed_home: bool,
+    },
 }
 
 /// `aproxy install` 的参数集。
@@ -259,6 +334,18 @@ pub struct InstallArgs {
     #[arg(help = help::adopt(current()))]
     #[arg(long, conflicts_with_all = ["from", "abort", "version"])]
     pub adopt: bool,
+
+    /// 只在收编时提供 PATH 集成，普通升级不改用户环境。
+    #[arg(long, requires = "adopt", help = help::no_path(current()))]
+    pub no_path: bool,
+
+    /// 菜单项与 PATH 可以分别选择。
+    #[arg(long, requires = "adopt", help = help::no_shortcut(current()))]
+    pub no_shortcut: bool,
+
+    /// 引导脚本已验证并落位镜像，只做收编的用户环境部分，不交换、不下载。
+    #[arg(long, hide = true, requires = "adopt")]
+    pub integrate_only: bool,
 
     #[arg(help = help::abort(current()))]
     #[arg(long, conflicts_with_all = ["from", "adopt", "version"])]
@@ -312,6 +399,10 @@ pub struct InstallArgs {
     #[arg(long)]
     pub no_skills: bool,
 
+    /// 仍安装完整文档，只跳过用户 agent 目录里的指路文件。
+    #[arg(long, conflicts_with_all = ["force", "abort"], help = help::no_agent_skills(current()))]
+    pub no_agent_skills: bool,
+
     #[arg(help = help::skills_only(current()))]
     #[arg(long, hide = true, conflicts_with_all = ["from", "adopt", "abort", "continue_", "handover_from"])]
     pub skills_only: bool,
@@ -323,7 +414,7 @@ pub struct InstallArgs {
         long,
         conflicts_with_all = [
             "version", "from", "adopt", "abort", "continue_", "handover_from", "no_skills",
-            "allow_downgrade", "skills_only", "yes", "force"
+            "allow_downgrade", "skills_only", "yes", "force", "no_agent_skills"
         ]
     )]
     pub check: bool,
@@ -362,6 +453,9 @@ pub enum SkillCmd {
         #[arg(help = help::skill_proxy(current()))]
         #[arg(long, value_name = "URL")]
         download_proxy: Option<String>,
+        /// 不把该版本的指路 skill 写入用户的 agent 目录。
+        #[arg(long, help = help::no_agent_skills(current()))]
+        no_agent_skills: bool,
         #[arg(help = help::json(current()))]
         #[arg(long)]
         json: bool,
@@ -462,6 +556,8 @@ pub enum ConfigCmd {
         #[arg(help = help::effective(current()))]
         #[arg(long)]
         effective: bool,
+        #[arg(long, value_enum, value_name = "NAME", conflicts_with = "effective", help = help::config_chain(current()))]
+        chain: Option<Option<ConfigChain>>,
         #[arg(help = help::json(current()))]
         #[arg(long)]
         json: bool,
@@ -492,6 +588,28 @@ pub enum ConfigCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// 文件可以展示的链路。clap 的取值校验和目录都从这个枚举取名。
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigChain {
+    /// 每个配置键的来源及被遮住的值。
+    #[value(help = Self::Overrides.description(current()))]
+    Overrides,
+    /// 静态声明的程序及各阶段的执行顺序。
+    #[value(help = Self::Formats.description(current()))]
+    Formats,
+}
+
+impl ConfigChain {
+    /// 目录的一行说明；机器文档不随终端语言变化。
+    pub fn description(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Overrides => help::chain_overrides(lang),
+            Self::Formats => help::chain_formats(lang),
+        }
+    }
 }
 
 /// 构造实际解析用的完整命令树，包括 clap 自己生成的 help 子树，再统一附上文档入口。

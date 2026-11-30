@@ -31,7 +31,7 @@ Write your package so that this review goes well: publish the source, attach the
 expect users to install to a GitHub release, and declare what you use in the manifest. Users and
 their agents may review a package with the audit skills that ship with aProxy
 (`aproxy-audit-extension`, `aproxy-audit-theme`); the signals those skills look for are listed in
-`.claude/skills/aproxy-audit-*/references/signals.md`.
+`.agents/skills/aproxy-audit-*/references/signals.md`.
 
 ## Package layout
 

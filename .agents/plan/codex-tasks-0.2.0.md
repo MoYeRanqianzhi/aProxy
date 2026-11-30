@@ -20,6 +20,7 @@
 
 | 任务 | 做什么 | 状态（2026-11-20） |
 |---|---|---|
+| t19-launch-reason | 启动来由与备注（`--reason`、`--note`，实例记录的 `launch_reason`、`launch_note`），见 TODO 与 plugins 计划 | 做完并合入（2026-11-26，连同桌面一侧的 t19b，`2beb00da` 移出 TODO）。之后的 t20 到 t25b 也都已合入 master，正在跑的任务现在没有 |
 | t06-format | format 一线到 alpha.4：九个阶段（B10a、B10b、B10c、B10d、B11、W2c 的四段） | 第一段到第五段（B10a、B10b decide、B10c stream 与 forward 过链、B10d 按请求选投递方式与 notify、B11 官方 aproxy-format 改说协议 1 并删去旧信封）做完，gate 过了，第六段（W2c：convert 的流式转换与 heartbeat，连同第四、第五段审查的修复）与第七段（W2c：keys、route、rewrite，含混合渠道的协议选择）第八段（W2c：policy、adaptive、按请求覆盖）与第九段（W2c：`init`、`check`、`try`，连同第六到第八段审查的修复）也做完；**九段全部做完**（2026-11-21，完整 gate：headless 全量 1094 通过、三种 clippy 干净），都已挑进 master 并推送，main 的门槛任务全绿。还差最后两份审查（v18、v19）的结论与修复。原会话 2026-11-20 被接口报错打断且续不上，换了新会话接手（Revision 17） |
 | p01-perf-hw1 | 在服务器上给 0.2.0-alpha.3 与 0.1.0 测性能基线，交出能重跑的测量脚本 | 做完（2026-11-21）：八组场景，995 次有效试验；数字与发现在 [perf-0.2.0](perf-0.2.0.md)。启动与命令快了很多，处理请求的 CPU 多约三成，跑过请求之后的内存是 0.1.0 的 5.7 倍，小请求高负载下容易撞上内存上限 |
 | v18、v19 | 审查第九段的工具子命令；逐条复核 Revision 23 到 26 的修复 | 做完（2026-11-21）。五十来条，裁定写进 t06 的 Revision 27：产品里的崩溃与无界工作全修；`check` 说明查了什么没查什么并加 `--home`；`try` 的规则是「要么与实例一致，要么停下说明不模拟」；`init` 成功时列出文件与下一步、生成可读的 TOML；每个子命令有 `--help`。拒绝一条（init 输出目录的替换竞态）。发版线带上 aproxy-ipc 由主代理改了。P1 修完不再派新一轮。**修完并合入**（2026-11-21，Codex 的 811393f，57 个代码提交）：headless 全量 1132 通过、0 失败、11 忽略，三种 clippy 干净，离线 SDK 16 组都过 |
@@ -32,8 +33,7 @@
 
 ### alpha.4 之前（全部做完，alpha.4 于 2026-11-21 发布）
 
-发布时没结案的一件事：Windows 上 `aproxy start` 以 `0xC0000374` 退出，CI 上出现过两次，原因未明，
-见 [TODO](../TODO.md)；rc.1 之前必须结案。
+Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，见下面 t34 与记忆 windows-named-pipe-mio-double-free）。
 
 1. **每段的审查**：第一段 v01 到 v06、第二段 v07 与 v08、第三段 v09 与 v10 已派。每段两份：一份审这一段的新功能，
    一份逐条复核上一轮审查之后的修复。结论逐条裁定；成立的进 t06 的下一条 Revision，改动落在下一段之前或之中的 fix 提交里。
@@ -131,8 +131,13 @@
      并顺带修 CI 上的两个失败：macOS 上 `tests/desktop_packages.rs:534`（代理指向绑定未监听的端口，macOS 不返回
      `Network`，从 ba8e4d35 起 macOS 一直红）和 ubuntu 上 `format_protocol` 的端口竞争（`free_port()` 先挑后放，
      改成端口 0 加 `start --json` 读实际端口）。
-   - 之后依次：**t13-migrate**（`aproxy migrate`，任务书已写好）、**t14-english-text**（审查 v26 的英文文案，49 条，
-     裁定写在任务书第 2 节：记录统一叫 desired-state record，launch spec 不改，因为 README 与 skill 都这么叫）。
+   - 之后依次：**t13-migrate**（`aproxy migrate`，已做完）、**t14-english-text**（审查 v26 的英文文案，49 条，
+     裁定：记录统一叫 desired-state record，launch spec 不改，因为 README 与 skill 都这么叫）。用户 2026-11-27 定：文字工作
+     一律不交给 Codex 写，只能让它审查，所以 t14 由主代理自己改文案；Codex 只跑门槛、把钉住旧文案的测试照搬成新文案，
+     并审查改后的文字。**做完（2026-11-27，推到 main 的 `856dbf71`）**：v26 的 49 条、其余命令行英文的通读、错误码说明的
+     通读都由主代理改；Codex 的 t25、t25b 对齐测试并两轮审查（57 条，成立的约 40 条由主代理改，其余裁定不改，理由写在
+     `t25b-text-tests.md`）。桌面界面的字符串表（`aproxy-desktop/ui/src/lib/i18n.ts`）随后也由主代理通读：改了二十来条说错或说过头的，
+     删掉 24 个没有引用的键（`b9df872a`）；README、架构文档与一条命令行提示里「升级对客户端无感」的说法改成 10 秒宽限的实情（`7479461a`）。
 9a. **随 t10b 顺带**：`cargo update -p url`（到 ≥2.5.9）。RUSTSEC-2026-0592（`Url::origin()` 对嵌套
    `blob:` 递归、栈溢出），2026-11-22 起 main 的 Review 工作流（cargo-deny）因此失败；aproxy-format 的 convert/keys/route
    对配置与上游地址调用 `origin()`，都不是客户端给的输入，风险低。只动 Cargo.lock，验收是 cargo-deny 过、两个变体全量过。
@@ -147,22 +152,116 @@
     - 分工：Codex 做机制与迁移，中文与英文的文案由主代理写；Codex 只搬运、不翻译。
     - 2026-11-23 主代理审了 Codex 起草的 156 条中文（清单在私有的 `t11-i18n.strings.md`，按回执里各段列出的标识符找），
       质量可用，只改了 4 条用词（forward 诊断的「投递方式」、TooLarge、ipc 的 run_changed、stop 的 generation）。英文草稿只抽看了
-      diagnostic、ipc、help、format_fault 几个模块，没发现要改的；其余约 700 条英文还没逐条过，排在 W5d 的文字通读里。
+      diagnostic、ipc、help、format_fault 几个模块，没发现要改的；其余约 700 条英文已在 2026-11-27 随 t14 由主代理逐条通读并改写。
       注意 `src/i18n/data.rs` 的英文会写进 HTTP、SSE 与快照，清点时按整句比对还原，改它会让旧记录还原不出中文，不要随手改。
     - 连带：doctor 给人看的诊断现在直接显示登记表里的英文摘要（第四段的审查指出，新加的两条 forward 提示也是）；
       随这一项改成按语言显示，`--json` 里的英文不动。
-12. **tag beta.1**。
+12. **tag beta.1**。✓ 2026-11-27 打在 `b86f4afa`：Release 47 个资产，npm 两组的 `next` 与 crates.io 四个包都是 0.2.0-beta.1，tag 已加进 ci.yml 的 `PREV_VERSIONS`。打之前的演练跑了五轮：一个只在 Linux 上出现的测试竞态、一处格式问题、cargo 1.100 把打好的包放到 `target/package/tmp-crate/` 与 `tmp-registry/`（release.yml 的核对改成按文件名找、逐份核对）。
 
 ### beta.1 到 rc.1（阶段 4）
 
-13. **p02：功能齐了之后重测**。用 p01 交出的测量脚本，对 beta.1 的构建跑同一套场景，同 p01 的基线逐项对比；
+13. **p02：功能齐了之后重测**。状态：✓ 2026-11-29 做完，结论在 [perf-0.2.0](perf-0.2.0.md) 的「重测」一节。2026-11-27 派出（任务书 `.agents/codex.local/p02-perf-beta1.md`，gpt-6.2-sol，工作目录
+    `p02-work/`，服务器上在 `/root/aproxy-bench/p02/`）。在 p01 的场景之外加了：同一施加速率下比 alpha.3 与 beta.1、请求历史预算
+    （64、16、0）对内存的影响、挂 format 的吞吐（新场景 S9，含 B10d 的门槛）、带符号构建的 CPU 剖析。用 p01 交出的测量脚本，对 beta.1 的构建跑同一套场景，同 p01 的基线逐项对比；
     format 链（官方 aproxy-format 的各个角色）是新增的场景。见 [perf-0.2.0](perf-0.2.0.md)。
 14. **t12：性能优化**。依据 p01、p02 的发现，一项一项做，每项先有会失败的测量、后有改动、再有重测。见 [perf-0.2.0](perf-0.2.0.md)。
+    - t28：响应错误检查的扫描器改成线性、事件行先排除不可能是错误的再解析 JSON。起因是 p02 测到大请求的 forward 每请求
+      CPU 是 alpha.3 的十倍。2026-11-28 做完并合入（两个提交），两个变体全量各 1353、1355 通过。本机测量：扫描器每 MiB
+      从 9.8 到 65.8 毫秒（随块大小变）降到约 0.85 毫秒；heavy 8 并发每请求实例 CPU，forward 117 → 36 毫秒、retry 128 → 59
+      毫秒（Windows，不能与服务器的数直接比）。附带修了一处：一次喂入超过 512 KiB 时开头的完整行不再被丢掉不判。
+      服务器上的复测等 p02 做完再派；forward 剩下的约 36 毫秒里还有多少是 beta.1 新加的，要看复测与 S8 的剖析。
+    - t29：实例接受的连接设 `TCP_NODELAY`（axum 的 `ListenerExt::tap_io`，设不上照常服务）。起因是 p02 里 convert 的小请求
+      每个都在响应头之后晚约 40 毫秒才到体（Linux 延迟确认的下限）。2026-11-29 做完并合入；本机 Windows 的回环上本来就看不到
+      这个停顿，改前改后一样。出站的 reqwest 默认就开着 `TCP_NODELAY`，没有地方关掉它。
+    - p03（✓ 2026-11-29 做完，结果在 [perf-0.2.0](perf-0.2.0.md) 的「复测（p03）」；任务书 `.agents/codex.local/p03-perf-candidate.md`）：在服务器上拿 master 的构建（发版演练 46182165429 的产物，
+      版本号填 `0.2.0-beta.1.perf.1`，不发布）与 beta.1 交替测 t28、t29 对应的点，外加几处防退化的点。
 15. **t13：W6 修复**。restart 的偶发失败（先让失败的断言打印 stdout 与 stderr，再查）、`install --from` 的降级检查、
     0.1.x 的 settings.json 迁移、0.1.0 skill 支线的防护（skills 资产换名、npm 包内路径换、crate 不带 `.claude/skills/`），
     以及 TODO 里「已知缺口」的各条。
 16. **v 系列：发布前的全量审查**。按维度分给几个审查会话（安全、并发、契约、升级路径、Windows 与 Linux 的平台差异），
     结论由主代理裁定。
+    2026-11-29 派出四个会话，审 `df95c5c5`（只读的工作树 `.worktrees/review-rc1`）：v30 安全、v31 并发与生命周期、v32 升级与兼容
+    （含 C1–C8 契约）、v33 平台差异。共用规则在 `.agents/codex.local/v30-rc1-common.md`，各自的检查清单在 `v30-security.md`、
+    `v31-concurrency.md`、`v32-upgrade.md`、`v33-platform.md`，报告写进同名的 `.report.md`。已定的事（契约冻结项、扩展不设沙箱、
+    过载与历史预算另定、文案归主代理）写在共用规则里，不当成发现。
+    - v30 安全：Codex 的会话被服务端的内容过滤拦下（把威胁模型当成了风险内容），改由 Claude 子代理按同一份任务书审完。
+      没有 P1，1 条 P2、7 条 P3，逐条对照代码核实，全部采纳：Windows 上 `config set` 改写家目录外的配置时文件的 ACL 换成所在
+      目录的（P2，改写时沿用原文件的安全描述符）；没有 `Origin` 的浏览器 GET 能带着用户的 key 发到上游（按 `Sec-Fetch-Site`
+      拒掉跨站的无 Origin 请求；对外监听时警告里要讲 `allowed_hosts` 防 DNS 重绑定，文案归主代理）；上游错误体的日志预览没有
+      替换已知密钥；安装出错时回显带凭据的源地址；npm 缺 integrity 时不校验、binstall 不校验（文档说都校验）；SECURITY.md 说扩展
+      能改 format 的 `command`，实际不能（文案归主代理）；已装的包文件被换之后仍显示已核验；ZIP 里的目录条目不计入条目上限。
+    - v31 并发（18 条）、v32 升级（14 条）、v33 平台（15 条）：每份报告另派一个 Claude 子代理逐条对照代码、尽量推翻
+      （`.agents/codex.local/v3N-*.verify.md`）。报的 12 条 P1 没有一条站得住 P1：多数要毫秒级的窗口、两个安装同时跑、
+      墙上时钟跳几十分钟、只差大小写的两个路径、手工加的 macOS ACL，或者是已定的设计（npm 升级后换成带界面的包、提示
+      改装 headless，见 2026-10-12 的决定）。采纳并派给 t30 的：磁盘回放的文件打不开或提前读完时报成干净的成功（降为
+      P2，但正中「不丢请求」的使命，早先审计 C5 定过「一律报错」只做了一半）；安装状态的认领不是原子的；restore 途中
+      落下的 stop 会被撤销；安装广播期间新起的实例不进重启与核验；看门狗被替换时丢掉等着重试的实例；断开时历史的终态
+      字段没写；forward 的 HTTP 失败不进统计；暂存复制碰上共享冲突不重试（可能就是 TODO 里那个偶发）；预检失败时 skill
+      文档已经换了；Windows 安装脚本不分架构一律装 x64；sh 脚本对 0.1.x 用了 0.2 的资产名（今天装稳定版在无界面的
+      Linux 上 404）、装了 musl 还建议换带界面的版本；npm 提示改装 headless 时没钉版本（正式版之前会装到 0.0.0 占位包）；
+      fish 的 PATH 钩子不认 `XDG_CONFIG_HOME`；`endpoint.rs` 一处注释说错了 `Local\` 的作用域。
+      归主代理改文案的：0.1.x 迁移指南（备份步骤假定 `<home>/bin`、npm 换 headless 要先卸载、回滚按渠道写）、旧布局的
+      skill 提示与指南第 8 步要先挪开旧目录、alpha.1 停后要先 migrate、CHANGELOG 说 0.2.0 会退役 0.1.0 的看门狗（决定是
+      不认）、INSTALL_AGENT.md 的 macOS 说法（已改）。
+      不采纳或推到 0.2.1 的（理由在各 verify 文件）：Unix 看门狗按 pid 发 SIGKILL 的毫秒窗口（代码注释已认下，0.2.1 可在
+      Linux 上改用 pidfd）、CLI stop 不核对运行代次、关停应答丢失时先删了恢复记录、两个看门狗认领同一记录、stop 等端口
+      消失而不是进程退出、IPC 不读的对端、历史预算的一次超额、无体流响应的关闭不限时、format worker 不进台账（已定）、
+      空闲判定的陈旧样本、墙上时钟跳变（空闲停止、看门狗心跳）、Windows 路径按小写比较、macOS 扩展 ACL、Unix socket 路径
+      长度（已有提示）、并发启动时清理陈旧 socket、非 UTF-8 的家目录、Windows 跨会话的心跳、旧 ConPTY 的自启登记、降级时
+      预检的是安装器而不是目标、广播窗口里起的实例与挂住的实例、两个引导脚本同时装、`--adopt` 回退到旧的托管二进制、
+      库 crate 的公开类型是穷尽的。
+    - t30（2026-11-29，gpt-6.2-sol；途中机器重启，接着原会话续跑）：上面采纳的各条全部修好，23 个修复提交加 2 个测试提交，
+      每条都有先失败后通过的测试（脚本用桩输入验证，注释那条除外）；F1 1374、F1d 1376 全过，F2、F3 通过；冻结文件没动。
+      主代理逐个审过 diff 后合入 master。合入后主代理补的文字：`install.cmd` 的三句报错改回英文（任务书误要求中文，该脚本
+      刻意只输出英文）、下载未校验的警告改成不分渠道并带 `source`、跨站拒绝的日志与另两种拒绝同一开头；README、SECURITY.md、
+      architecture.md、技能写上 Sec-Fetch-Site 与 DNS 重绑定，architecture.md 改准各渠道的校验，技能写准 fish 钩子位置与手动卸载，
+      CHANGELOG 记下 t28、t29、t30 的可观察变化。
+    - t31：Windows 外部配置原样保留 DACL（`bb260803`）。合入后 GitHub 的 Windows runner 上两个测试失败（1338 与
+      `DesktopUnavailable`），本机不复现，交给 t33 的 C 部分。
+    - t32（2026-11-29，用户定）：随版 skill 从 `.claude/skills` 搬到 `.agents/skills`（crate 渠道两种布局都认），安装后往
+      `~/.agents/skills/aproxy/` 与 Claude Code 的 skills 目录写指路 skill，`--no-agent-skills`、`update.agent_skills`、
+      `APROXY_NO_AGENT_SKILLS` 关掉。四个提交审过合入（`8381f26c`..`54ba172b`）。合入后主代理：skill 分版本文件夹
+      （aproxy-cli 与 aproxy-format 都有 `latest/`、`0.1.x/`、`0.1.x-to-0.2.x/`），写 0.1.x 文档与迁移指南、指路 skill
+      的说明，README 写 npx 安装，脚本注释与提示，指路 skill 的 home 段落改成一行（非默认 home 那句原来插在句子中间）。
+    - t33（2026-11-29 至 11-30，gpt-6.2-sol，三轮 Revision）：做完，main 的 CI 与 Review 全绿（run 46284765117）。
+      A：测试依赖 `serde_yaml`（带出已停止维护的 `unsafe-libyaml`）换成 `yaml-rust2`（关默认特性）；Codex 先选的 `oneyaml`
+      发布两个月、下载约 2300 次，退回重做（`92126fef`）。B：`aproxy migrate` 的 `section` 改指 `0.1.x-to-0.2.x/`，文字、
+      JSON 与按 GitHub 规则核对文件和标题的测试共用一张表（`3a733cae`）。C：两轮诊断（`fc5dd418`、`0f2830a0`）查明
+      Windows Server 2025 上 DACL 与属主、标签等同一次查询会清掉 ACE 的继承标志，改为 DACL 单独查询、同口径校验
+      （`2c6612d2`，见记忆 windows-dacl-query）；macOS 端口竞态改为绑定端口 0。
+    - t34（2026-11-30 启动，gpt-6.2-sol，任务书 `codex.local/t34-heap-corruption.md`，分支 `codex/t34-heap` 在
+      `.worktrees/codex-t19`）：给 Windows 上 `aproxy start` 的 `0xC0000374` 下结论（rc.1 之前必须结案）。A 清点 11-15 起
+      所有 Windows CI 任务里有没有再出现、WER 记下了什么；B 列出 start 这个 CLI 进程能走到的全部 unsafe 与 Windows FFI，
+      逐条看异步 I/O 缓冲、释放函数、长度与退出时仍在跑的线程；C 用 ASan（nightly，装在用户目录）或加压循环试着复现；
+      D 修确认的缺陷，结论分三种（找到并修好／修了一个可能的原因但无证据／什么都没找到），不许把第二种说成第一种。
+      Codex 两次都在开头被 OpenAI 的内容过滤拦下（「possible cybersecurity risk」；第二次已把任务书改成普通的崩溃排查措辞，
+      仍被拦，日志 `codex.local/t34-heap-corruption.blocked{1,2}.jsonl`）。同 v30 的处理，改由 Claude 子代理按同一份任务书做。
+      以后这类内存错误、sanitizer 方向的排查直接交 Claude 子代理。
+      结论（第二种：修了一个能造成这个现象的缺陷，没有证据证明 CI 上那几次就是它）：A 清点 11-15 以来 1322 个 Windows 任务
+      （656 个跑测试），失败的 91 个逐个搜日志，共 7 次而不是 4 次，start、stop、restart 都有，11-26 之后 124 个任务没再出现；
+      7 次都没有转储或 WER 事件。B 逐条核对我们自己在这条路径上的 unsafe 与 Windows 调用，没有缺陷。C：mio 1.2.3 的命名管道
+      在读写刚提交就失败时多释放一次（tokio-rs/mio#2011，1.2.4 修复）；mio 自带的竞态测试在 1.2.3 上 16 次全失败；ASan 构建
+      的 aproxy 11 轮里复现一次与 CI 同形的失败，报告指向 CLI 自己 `wait_ready` → `ipc_ping_in` 里释放的管道对象；1.2.4 上
+      18 轮干净。主代理核对了 mio 两版的源码差异、上游 CHANGELOG 与那份 ASan 报告。合入 `c4449be6`（mio 1.2.4，只改
+      Cargo.lock 里 mio 一项，加守住下限的测试）；不用 1.2.5（它重写了命名管道代码）。合入后 main 的 CI 与 Review 全绿
+      （`51054f2c`，CI run 46340857060、Review run 46340856968，cargo-deny 对 mio 1.2.4 无异议）。
+      子代理另建议 ci.yml 的 LocalDumps 加上测试里的 format 程序、另设跑 ASan 的手动任务；用户 2026-11-30 交主代理决定。
+      主代理在排查分支 `probe/wer-dumps` 上实测，查明 LocalDumps 对测试拉起的进程不生效：runner 的 shell 自带
+      SEM_NOGPFAULTERRORBOX，子进程继承后崩溃不交给 WER（那 5 次没有转储与此吻合）。`7afd592f` 让测试步骤先清掉这一位，并登记、上传三个 format 程序，
+      见记忆 [ci-windows-crash-dumps](../memory/ci-windows-crash-dumps.md)。ASan 手动任务不加：缺陷已修，CI 上再崩溃
+      有转储可看，本机做法记在 mio 那条记忆里。改动后 main 的 CI（run 46353218639）两个 Windows 任务都过了，测试步骤
+      打印了 `error mode 0x8003 -> 0x8001`，用时没有变长；同一次 run 里 Ubuntu headless 有一个与此无关的测试竞态，交 t35。
+    - t35（2026-11-30 启动，默认模型，任务书 `codex.local/t35-watchdog-settings-race.md`，分支
+      `codex/t35-watchdog-race` 在 `.worktrees/codex`，target `%TEMP%\aproxy-t19-target`，pid 46788，会话
+      `01a22acb-6ac9-7ef1-bbdd-57d92c755cf6`）：`restart_integration::replacement_watchdog_keeps_slow_retries` 在 CI run
+      46353218639 的 Ubuntu headless 上失败（第 690 行，重试时刻不在 60 秒之后）。主代理的判断：测试先拉起看护者、之后才
+      写 `max_restarts: 1`，看护者偶尔抢先读到默认值 5，实例的死亡又在它第一次重读设置之前处理，于是按 1 秒退避入队。
+      A 用 500 毫秒的人为延迟验证这个机制（不提交），B 让看护者起来之前就写好设置，并排查 tests/ 里同样形状的写法。
+      只改测试，不动产品代码。
+      结论：机制成立。A 加 500 毫秒延迟后 3 次都在同一断言失败；B 新增 `spawn_watchdog_with_settings`，拉起前写好
+      `max_restarts: 1`，修后带延迟 3/3、不带延迟 20/20 通过，restart_integration 全文件 25 过。B.2 逐个看了 tests/ 下
+      38 个文件，没有别处是同样的竞态。合入 `c36d714f`。合入后 main 的 CI 与 Review 全绿（`ddb6cbf2`，CI run
+      46357419041、Review run 46357419040）。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

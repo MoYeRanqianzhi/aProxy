@@ -11,11 +11,10 @@
 //! - 变体（desktop / headless）：每个渠道都按 [`DownloadCtx::variant`] 取对应的
 //!   产物——GitHub 资产与 binstall 地址用 `aproxy-headless-` 前缀，npm 用
 //!   `@meowo/aproxy-headless-<平台>` 包，cargo 编译加 `--no-default-features`。
-//! - 校验矩阵（信任锚）：github=sha256 强校验（release 附 .sha256）；
-//!   npm=registry integrity（sha512）强校验；url 模板=弱档（能拼出
-//!   `.sha256` 则验，否则提示「非官方镜像、未校验」后接受）；
-//!   cargo-binstall=模板 checksum（有则验）；cargo(build)=crates.io
-//!   checksum + 本地编译自证。
+//! - GitHub 要求发布资产的 `.sha256`；npm 先验 registry 的 `dist.integrity`（SHA-512），
+//!   缺失时用 `dist.shasum`（SHA-1）。URL 模板与 cargo-binstall 比对取得的 `.sha256`；
+//!   npm 两种摘要均缺失或这两个通道没有取得 sidecar 时，记录未独立校验后继续。
+//!   cargo(build) 信任 crates.io 提供的源码并本地编译；落位前仍会试跑二进制的 `--version`。
 //! - **下载代理与请求代理绝对分离**（用户定调）：`settings.download_proxy`
 //!   与 CLI --download-proxy 仅管 install 下载，config.toml 的 `proxy`
 //!   是上游请求转发。两者都未配置时 reqwest 自然回退环境变量。
@@ -312,12 +311,12 @@ pub struct DownloadCtx {
     /// [`VARIANT_HEADLESS`](super::force::VARIANT_HEADLESS)。[`DownloadCtx::build`] 取正在
     /// 运行的这个二进制的变体（升级保持原变体），调用方按 `--variant` 与本机情况改写
     pub variant: &'static str,
-    /// 指令集档的资产名后缀：`-v3` 或空
+    /// 指令集档的资产名后缀：`-v3` 或空。自动选档同时看本机 CPU 和目标是否发布 v3 档
     pub cpu_suffix: &'static str,
 }
 
-/// 本机是否选 x86-64-v3 档的产物（发布的 -v3 产物以 `-C target-cpu=x86-64-v3` 构建）：
-/// CPU 支持 AVX2 就选。普通在线安装与强制安装共用这一条规则。AVX2 检测只在 x86 目标上
+/// 本机 CPU 是否优先选 x86-64-v3 档（发布的 -v3 产物以 `-C target-cpu=x86-64-v3` 构建）：
+/// 支持 AVX2 就优先。普通在线安装另按目标判断是否发布了该档，强制安装查发布清单。AVX2 检测只在 x86 目标上
 /// 可用（aarch64 等目标上 is_x86_feature_detected! 编译不过——CI unix job 曾因此全红），
 /// 其余目标恒为 false。
 pub fn prefers_x86_64_v3() -> bool {
@@ -331,14 +330,14 @@ pub fn prefers_x86_64_v3() -> bool {
     }
 }
 
-/// 发布 x86-64-v3 档产物的目标：只有 x86_64 的 Windows 与 linux-gnu（release.yml 的构建
-/// 矩阵）。别的 x86 目标（macOS x86_64、i686 Windows、musl）只有基线档，CPU 支持 AVX2 也
+/// 发布 x86-64-v3 档产物的目标：只有 x86_64 的 Windows、linux-gnu 与 macOS（release.yml 的构建
+/// 矩阵）。别的 x86 目标（i686 Windows、musl）只有基线档，CPU 支持 AVX2 也
 /// 不能去取 `-v3`：普通在线安装按名字找资产，取不到就 404、落到后面的渠道。强制安装读发布
 /// 清单，清单里没有 v3 档就自己退回基线档（`Manifest::select`），用不着这一条。
 fn publishes_v3(target: &str) -> bool {
     matches!(
         target,
-        "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu"
+        "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin"
     )
 }
 
@@ -645,9 +644,7 @@ pub async fn fetch_artifact(
             let r = match step {
                 ChainStep::Github => github::fetch(ctx, artifact, &dest).await,
                 ChainStep::Npm => npmpkg::fetch(ctx, artifact, &dest).await,
-                ChainStep::Binstall => crates::fetch(ctx, artifact, &dest)
-                    .await
-                    .map_err(Into::into),
+                ChainStep::Binstall => crates::fetch(ctx, artifact, &dest).await,
                 ChainStep::Cargo => crates::fetch_build(ctx, artifact, &dest)
                     .await
                     .map_err(Into::into),
@@ -687,18 +684,24 @@ pub async fn fetch_artifact(
     } else {
         "install_download_failed"
     };
-    Err(super::InstallFailure::because(
-        code,
-        super::reason::Cause::Sources {
-            asset,
-            failures: errors,
-        },
-    ))
+    let mut cause = super::reason::Cause::Sources {
+        asset,
+        failures: errors,
+    };
+    // 记下可重译的原因之前去掉整个地址：URL 的 userinfo、路径或查询都可能含凭据。
+    cause.scrub_download_urls(&scrub_url);
+    Err(super::InstallFailure::because(code, cause))
 }
 
-/// url 模板通道：填充模板下载产物；能拼出 `<产物url>.sha256` 则强校验，
-/// 否则弱档接受（调用方由 sha256 是否为占位可知——此处直接在无校验文件时
-/// 计算实际 sha256 并如实返回，信任锚 = 用户自己选择的源）。
+fn scrub_url(value: &mut String) {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)[a-z][a-z0-9+.\-]*://\S+").unwrap());
+    if let std::borrow::Cow::Owned(s) = URL.replace_all(value, "[URL redacted]") {
+        *value = s;
+    }
+}
+
+/// URL 模板通道下载产物，有校验文件时比对；否则记录未独立校验。
 async fn fetch_url_template(
     ctx: &DownloadCtx,
     template: &str,
@@ -707,8 +710,22 @@ async fn fetch_url_template(
 ) -> Result<Fetched, super::InstallFailure> {
     let url = ctx.fill_template(template, artifact);
     download_to(&ctx.client, &url, dest, artifact).await?;
-    // 弱档校验尝试：<url>.sha256 拼得出且下载成功 → 比对
-    let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
+    let sum = optional_sha256(ctx, &url, artifact, dest, "url").await?;
+    Ok(Fetched {
+        path: dest.to_path_buf(),
+        sha256: sum,
+        source: "url",
+    })
+}
+
+/// URL 模板与 binstall 的校验文件都不是所有发布都提供；缺失可以继续，不匹配不行。
+async fn optional_sha256(
+    ctx: &DownloadCtx,
+    url: &str,
+    artifact: Artifact,
+    dest: &Path,
+    source: &str,
+) -> Result<String, super::InstallFailure> {
     let sum = crate::install::staging::hash_for_install(dest)?;
     match ctx
         .client
@@ -738,18 +755,20 @@ async fn fetch_url_template(
                 ));
             }
         }
-        None => {
-            tracing::warn!(
-                asset,
-                "unofficial URL-template source: artifact not independently verified"
-            );
-        }
+        None => warn_unverified(ctx, artifact, source),
     }
-    Ok(Fetched {
-        path: dest.to_path_buf(),
-        sha256: sum,
-        source: "url",
-    })
+    Ok(sum)
+}
+
+/// URL 模板、cargo-binstall 取不到 `.sha256`，或 npm 的元数据两种摘要都没有时调用：产物照装，
+/// 但没有一份独立于下载内容本身的摘要可比，日志如实说明来源（`source` 取渠道名）。
+fn warn_unverified(ctx: &DownloadCtx, artifact: Artifact, source: &str) {
+    let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
+    tracing::warn!(
+        asset,
+        source,
+        "the download source published no checksum for this artifact; it was installed without independent verification"
+    );
 }
 
 #[cfg(test)]
@@ -799,6 +818,14 @@ mod tests {
         assert_eq!(
             Artifact::Binary.asset_name("x86_64-unknown-linux-gnu", "desktop", "-v3"),
             "aproxy-x86_64-unknown-linux-gnu-v3"
+        );
+        assert_eq!(
+            Artifact::Binary.asset_name("x86_64-apple-darwin", "desktop", "-v3"),
+            "aproxy-x86_64-apple-darwin-v3"
+        );
+        assert_eq!(
+            Artifact::Binary.asset_name("x86_64-apple-darwin", "headless", "-v3"),
+            "aproxy-headless-x86_64-apple-darwin-v3"
         );
         assert_eq!(
             Artifact::Binary.asset_name("aarch64-apple-darwin", "headless", ""),
@@ -877,7 +904,8 @@ mod tests {
             version: "0.2.0".into(),
             target,
             variant,
-            cpu_suffix: "-v3",
+            // 固定 CPU 偏好为 v3，不让测试机的指令集决定期望的资产名。
+            cpu_suffix: if publishes_v3(target) { "-v3" } else { "" },
         };
         let names = |attempts: Vec<DownloadCtx>| {
             attempts
@@ -907,22 +935,38 @@ mod tests {
                 ]
             );
         }
-        let windows = "x86_64-pc-windows-msvc";
-        assert_eq!(
-            names(ctx(windows, VARIANT_DESKTOP).attempts(false)),
-            [
+        for (target, desktop, headless) in [
+            (
+                "x86_64-pc-windows-msvc",
                 "aproxy-x86_64-pc-windows-msvc-v3.exe",
                 "aproxy-headless-x86_64-pc-windows-msvc-v3.exe",
-            ]
-        );
-        assert_eq!(
-            names(ctx(windows, VARIANT_DESKTOP).attempts(true)),
-            ["aproxy-x86_64-pc-windows-msvc-v3.exe"]
-        );
-        assert_eq!(
-            names(ctx(windows, VARIANT_HEADLESS).attempts(false)),
-            ["aproxy-headless-x86_64-pc-windows-msvc-v3.exe"]
-        );
+            ),
+            (
+                "x86_64-apple-darwin",
+                "aproxy-x86_64-apple-darwin-v3",
+                "aproxy-headless-x86_64-apple-darwin-v3",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "aproxy-aarch64-apple-darwin",
+                "aproxy-headless-aarch64-apple-darwin",
+            ),
+        ] {
+            assert_eq!(
+                names(ctx(target, VARIANT_DESKTOP).attempts(false)),
+                [desktop, headless]
+            );
+            assert_eq!(
+                names(ctx(target, VARIANT_DESKTOP).attempts(true)),
+                [desktop]
+            );
+            for explicit in [false, true] {
+                assert_eq!(
+                    names(ctx(target, VARIANT_HEADLESS).attempts(explicit)),
+                    [headless]
+                );
+            }
+        }
     }
 
     /// 只有发布了 v3 档的目标才会按 CPU 选 `-v3`
@@ -930,8 +974,9 @@ mod tests {
     fn v3_is_only_picked_where_it_is_published() {
         assert!(publishes_v3("x86_64-pc-windows-msvc"));
         assert!(publishes_v3("x86_64-unknown-linux-gnu"));
+        assert!(publishes_v3("x86_64-apple-darwin"));
         for target in [
-            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
             "i686-pc-windows-msvc",
             "x86_64-unknown-linux-musl",
             "aarch64-unknown-linux-gnu",
@@ -1054,6 +1099,41 @@ mod tests {
                     assert_eq!(SAMPLE.with(|s| s.get()), Some((3, total)));
                 })
                 .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_download_failure_redacts_urls_in_messages_and_state() {
+        use crate::install::state::{self, InstallSource, InstallState};
+        let ctx = DownloadCtx {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            version: "0.2.0".into(),
+            target: runtime_target(),
+            variant: crate::install::force::VARIANT_HEADLESS,
+            cpu_suffix: "",
+        };
+        let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = bound.local_addr().unwrap();
+        drop(bound);
+        let secret = "fixture_private_query_token";
+        let chain = [ChainStep::Url {
+            url: format!("http://{addr}/{{asset}}?key={secret}"),
+        }];
+        let home = tempfile::tempdir().unwrap();
+        let error = fetch_artifact(&ctx, &chain, Artifact::Binary, home.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "install_download_failed");
+        let mut install = state::create_new_in(
+            home.path(),
+            InstallState::new_marking("0.2.0", InstallSource::Url),
+        )
+        .unwrap();
+        state::fail_in(home.path(), &mut install, &error);
+        let state = std::fs::read_to_string(state::state_path_in(home.path())).unwrap();
+        for msg in [error.message, state] {
+            assert!(!msg.contains(secret), "{msg}");
+            assert!(msg.contains("[URL redacted]"), "{msg}");
         }
     }
 

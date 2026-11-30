@@ -53,18 +53,15 @@ pub fn discover_in(settings: &Settings, home: &std::path::Path) -> Vec<Discovere
         settings,
         &crate::settings::settings_path_in(home),
     );
-    for dir in settings::effective_config_dirs_in(settings, home) {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                continue;
+    scan(
+        settings::effective_config_dirs_in(settings, home),
+        |path, result| {
+            if result.is_err() {
+                return;
             }
             let key = settings::path_match_key(&path.display().to_string());
             if !seen.insert(key.clone()) {
-                continue;
+                return;
             }
             let aliases = alias_map.get(&key).cloned().unwrap_or_default();
             let is_default = default_keys.contains(&key);
@@ -81,10 +78,33 @@ pub fn discover_in(settings: &Settings, home: &std::path::Path) -> Vec<Discovere
                 aliases,
                 is_default,
             });
-        }
-    }
+        },
+    );
     out.sort_by_key(|a| a.path.display().to_string());
     out
+}
+
+/// 只枚举传入目录的直接 TOML 子项。观察命令忽略读取错误，迁移还要单独检查别名与默认文件。
+pub(crate) fn scan(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    mut visit: impl FnMut(PathBuf, std::io::Result<()>),
+) {
+    for dir in dirs {
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(e) if e.path().extension().is_some_and(|x| x == "toml") => {
+                            visit(e.path(), Ok(()))
+                        }
+                        Ok(_) => (),
+                        Err(e) => visit(dir.clone(), Err(e)),
+                    }
+                }
+            }
+            Err(e) => visit(dir, Err(e)),
+        }
+    }
 }
 
 /// 过滤：别名归属（Some(true)=仅已配别名、Some(false)=仅未配别名、None=全部）

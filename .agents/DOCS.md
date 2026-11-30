@@ -6,14 +6,16 @@
   （**待同步**：main.rs 拆分后的模块分工、磁盘缓存双模缓冲）
 - `docs/benchmark-memory.md` — 高并发压测与磁盘缓存优化报告（before/after 实证）
 
-## 面向 AI 用户（.claude/skills/）
+## 面向 AI 用户（.agents/skills/）
 
-- `aproxy-cli/` — aProxy CLI 全量参考（SKILL.md 导航 + references/latest/ 五分文件）；
-  版本留存策略与持续更新义务见 `.agents/memory/2026-09-07-aproxy-cli-skill-versioning.md`
-- `aproxy-format/` — 外部转换器 format 程序编写指南（SKILL.md + references/
-  protocol/guide/examples/troubleshooting：信封协议逐字段、标准工具结构、
-  配置易错点、官方 aproxy-format 二进制用法）；设计决策见
+- `aproxy/` — 极简指路 skill，安装时复制到用户的 `~/.agents/skills/` 与 Claude Code 的 skills 目录
+- `aproxy-cli/` — aProxy CLI 全量参考（SKILL.md 导航 + `references/latest/` 描述 0.2.x，`references/0.1.x/`
+  是 0.1.0 的文档，`references/0.1.x-to-0.2.x/` 是迁移指南）；位置、版本文件夹与持续更新义务见
+  `.agents/memory/2026-09-07-aproxy-cli-skill-versioning.md` 与 `.agents/memory/skill-version-folders.md`
+- `aproxy-format/` — format 程序编写指南（同样分 `references/latest/`、`0.1.x/`、`0.1.x-to-0.2.x/`：
+  协议逐字段、模板、官方 aproxy-format 各角色、排错）；设计决策见
   `.agents/memory/2026-09-23-transform-format.md`
+- `aproxy-audit-*`、`aproxy-contribute-security/` — 审查第三方 format、主题、扩展，与向项目提交危险信号
 
 ## 面向 agent（./.agents/）
 

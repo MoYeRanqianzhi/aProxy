@@ -10,6 +10,11 @@ struct Record {
     source: PackageSource,
     github: Option<GithubFacts>,
     kind: Option<PackageKind>,
+    // 没有内容凭据的旧记录也能读取，但不能证明磁盘上的包来自哪次安装。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_sha256: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Records {
@@ -97,6 +102,70 @@ fn data_bytes(store: &Store, id: &str) -> R<u64> {
     }
     Ok(total.min(SafeUint::MAX))
 }
+/// 对排序后的目录与文件做有边界的编码：名字和内容都带长度，目录边界也入摘要。
+/// 用已打开的父目录逐级读，不能让安装目录里的链接把核对扩展到包外。
+fn tree_sha256(dir: &Dir) -> R<String> {
+    fn visit(dir: &Dir, prefix: &str, digest: &mut Sha256, total: &mut u64) -> R<()> {
+        for name in dir.names().map_err(|e| file_error(e, None))? {
+            let name = name.to_str().ok_or_else(|| bad("path", None))?;
+            let path = format!("{prefix}{name}");
+            if !valid_path(&path) {
+                return Err(bad("path", Some(&path)));
+            }
+            let node = dir
+                .node(name)
+                .map_err(|e| file_error(e, Some(&path)))?
+                .ok_or_else(|| bad("missing", Some(&path)))?;
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name.as_bytes());
+            match node {
+                Node::Dir(child) => {
+                    digest.update(b"d");
+                    visit(&child, &format!("{path}/"), digest, total)?;
+                }
+                Node::File(mut f) => {
+                    digest.update(b"f");
+                    let bytes = f.metadata().map_err(|_| bad("io", Some(&path)))?.len();
+                    if bytes > FILE {
+                        return Err(limit("file-bytes", FILE, Some(&path)));
+                    }
+                    *total += bytes;
+                    if *total > TOTAL {
+                        return Err(limit("total-bytes", TOTAL, Some(&path)));
+                    }
+                    digest.update(bytes.to_le_bytes());
+                    let mut remaining = bytes;
+                    let mut buffer = [0u8; 16 << 10];
+                    while remaining != 0 {
+                        let n = remaining.min(buffer.len() as u64) as usize;
+                        f.read_exact(&mut buffer[..n])
+                            .map_err(|_| bad("io", Some(&path)))?;
+                        digest.update(&buffer[..n]);
+                        remaining -= n as u64;
+                    }
+                    if f.read(&mut buffer[..1])
+                        .map_err(|_| bad("io", Some(&path)))?
+                        != 0
+                    {
+                        return Err(bad("changed", Some(&path)));
+                    }
+                }
+            }
+        }
+        // 长度为零表示退出目录，不可能与实际名字混淆。
+        digest.update(0u64.to_le_bytes());
+        Ok(())
+    }
+
+    let mut digest = Sha256::new();
+    visit(dir, "", &mut digest, &mut 0)?;
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 fn inspect(
     dir: &Dir,
     id: &str,
@@ -104,9 +173,7 @@ fn inspect(
     enabled: &[String],
     size: u64,
 ) -> PackageEntry {
-    let mut kind = record
-        .and_then(|r| r.kind)
-        .unwrap_or(PackageKind::Extension);
+    let mut kind = PackageKind::Extension;
     let result = (|| {
         let m = installed_manifest(dir, id)?;
         kind = m.kind;
@@ -151,6 +218,14 @@ fn inspect(
         ),
         Err(_) => unreachable!(),
     };
+    let record = record.filter(|r| {
+        manifest
+            .as_ref()
+            .is_some_and(|m| r.version.as_ref() == Some(&m.version))
+            && r.tree_sha256
+                .as_ref()
+                .is_some_and(|expected| tree_sha256(dir).is_ok_and(|current| &current == expected))
+    });
     PackageEntry {
         kind,
         id: id.into(),
@@ -268,6 +343,7 @@ pub(super) fn install(
     let size = data_bytes(store, id)?;
     let mut ledger = Ledger::read(store)?;
     let when = crate::watchdog::now_millis();
+    let digest = tree_sha256(&Dir::open(pending.stage.path()).map_err(|e| file_error(e, None))?)?;
     ledger.records.packages.insert(
         id.clone(),
         Record {
@@ -275,6 +351,8 @@ pub(super) fn install(
             installed_at: when,
             source: c.source.clone(),
             github: pending.github.clone(),
+            version: Some(c.manifest.version.clone()),
+            tree_sha256: Some(digest),
         },
     );
     if upgrade {

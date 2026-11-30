@@ -3,7 +3,7 @@ mod common;
 use common::ReportExit as _;
 #[path = "common/manual_clock.rs"]
 mod manual_clock;
-use common::{TestHome, format_echo_path, free_port};
+use common::{TestHome, format_echo_path, free_port, refused_address};
 use manual_clock::Clock;
 use serde_json::Value;
 
@@ -208,6 +208,7 @@ async fn restart_stale_selection() {
         &selected,
         StopMode::Graceful,
         std::path::Path::new("missing-fixture.exe"),
+        &aproxy::spec::Launch::new("restart"),
     )
     .await
     .err()
@@ -3008,13 +3009,6 @@ async fn decide_stop_with_response_returns_it_as_retry_stopped() {
         );
     }
 }
-/// 只占住端口而不 listen，确保整个尝试期间都拒绝连接，不误连另一个测试的监听器。
-fn refused_address() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
-    let reservation = tokio::net::TcpSocket::new_v4().unwrap();
-    reservation.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let addr = reservation.local_addr().unwrap();
-    (reservation, addr)
-}
 /// 有上游时保留原错体，没有上游时生成带 last_code 的 502。
 #[tokio::test]
 async fn decide_stop_without_response_passes_the_upstream_response_through() {
@@ -4030,17 +4024,27 @@ async fn client_disconnect_aborts_open_streams_on_their_own_workers() {
     assert_eq!(prefix, b"[[first");
     drop(res);
     for name in ["outer", "inner"] {
-        let messages = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let pid_log = format!("{name}-pids");
+        let (messages, pids) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let messages = observed_stage(&home, name, "stream", 1).await;
                 if messages.last().is_some_and(|v| v["event"] == "abort") {
-                    break messages;
+                    // 夹具先记录帧，再往另一个文件写 pid；看到 abort 还不能断言 pid 已写齐。
+                    let pids: Vec<_> = frames(&home, &pid_log)
+                        .into_iter()
+                        .filter(|v| v["event"] == "stream")
+                        .collect();
+                    if pids.len() >= messages.len() {
+                        break (messages, pids);
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!("{name}: timed out waiting for abort and its worker observations")
+        });
         assert_eq!(
             messages.last().unwrap()["reason"],
             serde_json::json!({"code":"client_gone"})
@@ -4049,10 +4053,6 @@ async fn client_disconnect_aborts_open_streams_on_their_own_workers() {
             assert_eq!(frame["seq"], idx + 1);
             assert_eq!(frame["stream_id"], messages[0]["stream_id"]);
         }
-        let pids: Vec<_> = frames(&home, &format!("{name}-pids"))
-            .into_iter()
-            .filter(|v| v["event"] == "stream")
-            .collect();
         assert_eq!(pids.len(), messages.len());
         assert!(pids.iter().all(|v| v["pid"] == pids[0]["pid"]));
     }
@@ -4642,6 +4642,322 @@ async fn decide_unreadable_request_spool_is_a_local_terminal() {
     assert_eq!(frames(&home, "late").len(), 1);
     assert_eq!(frames(&home, "full").len(), 1);
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+/// 咨询看到完整响应之后才碰 spool 文件；放行前客户端是否已经收到头由测试明确控制。
+async fn check_damaged_response_spool(committed: bool, missing: bool) {
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    let app = axum::Router::new().fallback(|| async {
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 2 * 1024 * 1024])),
+            Ok(bytes::Bytes::from_static(b"\n\n")),
+        ]);
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(chunks),
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gate = home.path().join("response.release");
+    let cfg = String::from("keepalive.trigger='accept'\nkeepalive.interval_secs=1\n")
+        + &layer(
+            &home,
+            "policy",
+            "'decide'",
+            &["gate-decide", gate.to_str().unwrap()],
+        )
+        .replace(
+            "env={",
+            "decide_timeout_secs=0\nenv={ ECHO_DECIDE_SUCCESS='1',",
+        );
+    let (client, url) = running(&home, up, &cfg);
+    let req = tokio::spawn(
+        client
+            .get(&url)
+            .header(
+                "accept",
+                if committed {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .send(),
+    );
+    let vote = observed_stage(&home, "policy", "decide", 1).await;
+    let id = vote[0]["request_id"].as_str().unwrap();
+    let mut opened = None;
+    let mut pending = None;
+    if committed {
+        let mut resp = req.await.unwrap().unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(!resp.headers().contains_key("x-aproxy-error"));
+        assert!(resp.chunk().await.unwrap().unwrap().starts_with(b":"));
+        opened = Some(resp);
+    } else {
+        assert!(!req.is_finished());
+        pending = Some(req);
+    }
+
+    let dirs = std::fs::read_dir(home.path().join("spool")).unwrap();
+    let files: Vec<_> = dirs
+        .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    if missing {
+        std::fs::remove_file(&files[0]).unwrap();
+    } else {
+        std::fs::write(&files[0], b"short").unwrap();
+    }
+    std::fs::write(gate, b"release").unwrap();
+
+    let record = in_phase(&home, &url, id, "done").await;
+    let message = if missing {
+        "reading the response body back from the disk cache failed"
+    } else {
+        "the response body in the disk cache ended before its recorded length"
+    };
+    if let Some(req) = pending {
+        let resp = req.await.unwrap().unwrap();
+        assert_eq!(resp.status(), 507, "{record}");
+        assert_eq!(resp.headers()["x-aproxy-error"], "local_storage_failed");
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains(message));
+    } else {
+        let error = opened.unwrap().bytes().await.unwrap_err();
+        assert!(!error.is_timeout(), "{error}: {record}");
+    }
+    assert_eq!(record["outcome"], "aproxy_error");
+    assert_eq!(record["code"], "local_storage_failed");
+    assert_eq!(record["tries"][0]["code"], "local_storage_failed");
+    assert!(!files[0].exists());
+}
+
+/// 缺失的 spool 在提交前可回 JSON，提交后只能中断 HTTP 消息。
+#[tokio::test]
+async fn missing_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(false, true).await;
+}
+
+#[tokio::test]
+async fn committed_missing_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(true, true).await;
+}
+
+/// 缓存文件少了字节，即使上游以 chunked 发送也不能静默截短。
+#[tokio::test]
+async fn short_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(false, false).await;
+}
+
+#[tokio::test]
+async fn committed_short_response_spool_is_a_delivery_failure() {
+    check_damaged_response_spool(true, false).await;
+}
+
+/// 客户端在上游还没有 EOF 时离开，已收到的字节和尝试时长先于完成通知入库。
+#[tokio::test]
+async fn retry_gather_disconnect_finishes_attempt_history() {
+    const PREFIX: usize = 2 * 1024 * 1024;
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.unwrap());
+        }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        const CHUNK: usize = 4096;
+        let mut chunk = format!("{CHUNK:x}\r\n").into_bytes();
+        chunk.extend_from_slice(&[b'x'; CHUNK]);
+        chunk.extend_from_slice(b"\r\n");
+        for _ in 0..PREFIX / CHUNK {
+            conn.write_all(&chunk).await.unwrap();
+        }
+        let _ = conn.read_u8().await;
+    });
+    let cfg = String::from("keepalive.trigger='accept'\nkeepalive.interval_secs=1\n")
+        + &layer(&home, "notice", "'notify'", &["echo"]);
+    let (client, url) = running(&home, up, &cfg);
+    let response = client
+        .get(&url)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // 看到 spool 就说明收集已越过驻留上限。Windows 的目录枚举不保证看到开着的文件的实时长度。
+    let gathered = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let spool = std::fs::read_dir(home.path().join("spool")).unwrap();
+            if spool
+                .flatten()
+                .flat_map(|dir| std::fs::read_dir(dir.path()).into_iter().flatten())
+                .flatten()
+                .next()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(gathered.is_ok(), "{}", launch_evidence(&home));
+    drop(response);
+    let end = observed_stage(&home, "notice", "notify", 1).await;
+    let id = end[0]["request_id"].as_str().unwrap();
+    let history = request_detail(&home, &url, id).await;
+    let record = &history["record"];
+    let attempt = &record["tries"][0];
+    assert_eq!(record["outcome"], "client_gone");
+    assert!(
+        attempt["response_bytes"].as_u64().unwrap() > 1024 * 1024,
+        "{attempt}"
+    );
+    assert!(attempt["duration_ms"].is_number());
+    assert!(attempt["code"].is_null());
+}
+
+/// 直转的错误状态必须进实例统计，即使这个响应的体随后中断。
+#[tokio::test]
+async fn forward_http_status_is_counted_only_once() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    let (close, abort) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        for (body, gate) in [
+            ("4\r\nrate\r\n0\r\n\r\n", None),
+            ("4\r\nrate\r\n", Some(abort)),
+        ] {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(conn.read_u8().await.unwrap());
+            }
+            conn.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{body}").as_bytes()).await.unwrap();
+            if let Some(gate) = gate {
+                gate.await.unwrap();
+            }
+            conn.shutdown().await.unwrap();
+        }
+    });
+    let (client, url) = running(&home, up, "delivery='forward'\n");
+    for close in [None, Some(close)] {
+        let mut res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 429);
+        let complete = close.is_none();
+        if let Some(close) = close {
+            assert!(res.chunk().await.unwrap().is_some());
+            close.send(()).unwrap();
+        }
+        assert_eq!(res.bytes().await.is_ok(), complete);
+        let info =
+            aproxy::daemon::ipc_ping_in(&home.path().join("run"), url.rsplit(':').next().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            info.activity.by_code.get("upstream_status"),
+            Some(&if complete { 1 } else { 2 })
+        );
+        assert_eq!(info.activity.by_code.len(), 1);
+        assert_eq!(info.activity.last_error.unwrap().code, "upstream_status");
+    }
+}
+
+/// 日志既不能留下完整凭据，也不能留下预览截断点前的凭据前缀。
+#[tokio::test]
+async fn upstream_error_body_preview_redacts_credentials() {
+    const SECRET: &str = "fixture-credential-for-upstream";
+    let home = TestHome::new();
+    let (up, listener) = mock_listener().await;
+    let app = axum::Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            format!("preview {SECRET}{}{SECRET}", "a".repeat(450)),
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = format!(
+        "api_key='{SECRET}'\nlog_file='preview.log'\n[[retry.rules]]\nstatus=[401]\nmax_attempts=1\n"
+    );
+    let (client, url) = running(&home, up, &cfg);
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    response.bytes().await.unwrap();
+    let logs = std::fs::read_to_string(home.path().join("preview.log")).unwrap();
+    let preview = logs
+        .lines()
+        .find(|line| line.contains("Error response preview"))
+        .unwrap();
+    assert!(!preview.contains("fixture-cred"), "{preview}");
+    assert_eq!(preview.matches("<secret>").count(), 2, "{preview}");
+}
+
+/// 缺 Origin 的跨站浏览器请求不能冒充 CLI；带 Origin 的请求仍按白名单处理。
+#[tokio::test]
+async fn inbound_fetch_metadata_requires_cross_site_origin() {
+    let (up, calls) = upstream(&[200]).await;
+    let mut forwarded = 0;
+    for check in [true, false] {
+        let home = TestHome::new();
+        let (client, url) = running(
+            &home,
+            up,
+            if check {
+                "allowed_origins=['https://allowed.example']\n"
+            } else {
+                "allowed_origins=['*']\n"
+            },
+        );
+        for site in [
+            None,
+            Some("none"),
+            Some("same-origin"),
+            Some("same-site"),
+            Some("cross-site"),
+        ] {
+            for origin in [
+                None,
+                Some("https://allowed.example"),
+                Some("https://unlisted.example"),
+            ] {
+                let mut req = client.get(&url);
+                if let Some(site) = site {
+                    req = req.header("sec-fetch-site", site);
+                }
+                if let Some(origin) = origin {
+                    req = req.header("origin", origin);
+                }
+                let resp = req.send().await.unwrap();
+                let missing = origin.is_none() && matches!(site, Some("cross-site" | "same-site"));
+                if check && (missing || origin == Some("https://unlisted.example")) {
+                    assert_eq!(resp.status(), 403, "{site:?} {origin:?}");
+                    assert_eq!(resp.headers()["x-aproxy-error"], "inbound_origin_rejected");
+                    if missing {
+                        let body: Value = resp.json().await.unwrap();
+                        assert_eq!(
+                            body["error"]["message"],
+                            format!(
+                                "requests a web page sends from another site without an Origin header are not allowed (Sec-Fetch-Site: {:?}); a browser client must send an Origin listed in allowed_origins, or set allowed_origins = [\"*\"] to turn the check off",
+                                site.unwrap()
+                            )
+                        );
+                    }
+                } else {
+                    assert_eq!(resp.status(), 200, "{site:?} {origin:?}");
+                    forwarded += 1;
+                    resp.bytes().await.unwrap();
+                }
+                assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), forwarded);
+            }
+        }
+    }
 }
 
 /// 一个程序的 stop 即使别的字段合法，也不能从非法 delay 中抢救出来；改用下一票并记录 invalid_output。

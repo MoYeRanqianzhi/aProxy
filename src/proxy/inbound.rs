@@ -23,6 +23,8 @@ pub(super) enum InboundRejection {
     Host(String),
     /// Origin 不在白名单（值为请求的 Origin，已截断）
     Origin(String),
+    /// 浏览器从其他源或站点发送请求，却没有 Origin 可供检查。
+    CrossSite(String),
 }
 
 /// 回环名单：Host 校验生效时恒放行。这三者只能指向本机，攻击者的域名无论
@@ -132,6 +134,17 @@ impl InboundPolicy {
             }
         }
         if let Some(allowed) = &self.origins {
+            // 浏览器的 no-cors GET/HEAD 可以不带 Origin；只有 Fetch Metadata 指出跨源时拒绝。
+            // 没有 Fetch Metadata 的 CLI / SDK 请求仍按原规则放行。
+            if !headers.contains_key(http::header::ORIGIN)
+                && let Some(site) = headers
+                    .get_all("sec-fetch-site")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .find(|s| matches!(*s, "cross-site" | "same-site"))
+            {
+                return Some(InboundRejection::CrossSite(site.into()));
+            }
             for v in headers.get_all(http::header::ORIGIN) {
                 let Ok(s) = v.to_str() else {
                     return Some(InboundRejection::Origin("<non-ASCII>".to_string()));
@@ -162,6 +175,10 @@ pub(super) fn inbound_rejection_response(
         InboundRejection::Origin(origin) => {
             tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, origin = %origin, "Inbound request rejected: Origin is not in allowed_origins; request was not forwarded");
             Terminal::inbound_origin_rejected(origin)
+        }
+        InboundRejection::CrossSite(site) => {
+            tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, sec_fetch_site = %site, "Inbound request rejected: a page on another site sent no Origin; request was not forwarded");
+            Terminal::inbound_cross_site(site)
         }
     };
     terminal.into_response(trace)

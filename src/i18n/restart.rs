@@ -11,7 +11,7 @@ message!(done(new_port: &str, pid: u32, old: u32, addr: &str), en: "Restarted (p
 
 message!(starting_state(), en: "Instance is still starting; no restart was attempted.", zh: "实例仍在启动，未尝试重启。");
 
-message!(unsupported_state(), en: "no launch record; the old instance is still running", zh: "没有可用来重新拉起它的记录，旧实例保持运行");
+message!(unsupported_state(), en: "no desired-state record; the old instance is still running", zh: "没有可用来重新拉起它的记录，旧实例保持运行");
 
 message!(precheck_state(), en: "preflight failed; the old instance is still running", zh: "预检未通过，旧实例保持运行");
 
@@ -21,13 +21,13 @@ message!(stop_state(), en: "stop not confirmed; no new instance was started", zh
 
 message!(start_state(), en: "the old instance stopped and its replacement is not ready; service is interrupted", zh: "旧实例已停止、新实例未就绪，服务已中断");
 
-message!(failed_count(total: usize, failed: usize), en: "\nRestart failed for {failed} of {total} instances. The remaining instances were restarted:", zh: "\n{total} 个实例中有 {failed} 个重启失败（已跳过，其余照常重启）：");
+message!(failed_count(total: usize, failed: usize), en: "\nRestart failed for {failed} of the {total} instances attempted. Failed instances:", zh: "\n尝试重启的 {total} 个实例中有 {failed} 个失败，其余已重启。失败的实例：");
 
 message!(state(port: &str, state: &str), en: "  Port {port}: {state}", zh: "  端口 {port}：{state}");
 
-message!(starting(port: &str), en: "Instance on port {port} is still starting; retry after it begins serving.", zh: "端口 {port} 的实例仍在启动；开始提供服务后再试。");
+message!(starting(port: &str), en: "Instance on port {port} is still starting; retry once it is ready to accept requests.", zh: "端口 {port} 的实例仍在启动；开始提供服务后再试。");
 
-message!(unsupported(port: &str), en: "Port {port} was not restarted: this instance has no launch record. Restart foreground instances in their own terminal. The old instance is still running.", zh: "端口 {port} 未重启：这个实例没有可用来重新拉起它的记录（前台运行的实例要在它自己的终端里重启），旧实例保持运行。");
+message!(unsupported(port: &str), en: "Port {port} was not restarted: there is no desired-state record for this instance, so aProxy cannot restart it automatically. To restart a foreground instance, stop it and start it again yourself. The old instance is still running.", zh: "端口 {port} 未重启：这个实例没有可用来重新拉起它的记录（前台运行的实例请自行停止后重新启动），旧实例保持运行。");
 
 message!(precheck(port: &str, cause: &str), en: "Port {port} was not restarted: preflight failed. The old instance is still running.\n{cause}", zh: "端口 {port} 未重启：预检未通过，旧实例保持运行。\n{cause}");
 
@@ -37,7 +37,7 @@ message!(unreadable(reason: &str), en: "Cannot read the desired-state record for
 
 message!(missing(path: std::path::Display<'_>), en: "Configuration file no longer exists ({path})", zh: "配置文件已不存在（{path}）");
 
-message!(taken(pid: u32, port: &str), en: "An aProxy instance (pid {pid}) is already running on the new configuration’s listening port {port}.", zh: "新配置的监听端口 {port} 上已有 aProxy 实例（pid {pid}）在运行");
+message!(taken(pid: u32, port: &str), en: "An aProxy instance (pid {pid}) is already running on the new configuration's listening port {port}.", zh: "新配置的监听端口 {port} 上已有 aProxy 实例（pid {pid}）在运行");
 
 message!(format_flags(), en: "Do not combine --format with --force or --idle-threshold-secs.", zh: "--format 不能与 --force 或 --idle-threshold-secs 同用。");
 message!(format_selection(), en: "Use --format all alone, or specify one or more format names.", zh: "请单独使用 --format all，或指定一个或多个 format 条目名。");

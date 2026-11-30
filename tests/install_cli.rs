@@ -61,6 +61,50 @@ fn run(h: &TestHome, args: &[&str], code: i32) -> Output {
     out
 }
 
+/// fish 读的是当前配置目录，收编不能因默认路径里已有旧钩子就跳过它。
+#[cfg(unix)]
+#[test]
+fn fish_hook_follows_absolute_xdg_config_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = TestHome::new();
+    let profile = h.path().join("profile");
+    let tools = h.path().join("tools");
+    let xdg = profile.join("xdg-config");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    let fish = tools.join("fish");
+    fs::write(&fish, b"").unwrap();
+    fs::set_permissions(fish, fs::Permissions::from_mode(0o700)).unwrap();
+    let exe = swap::bin_path_in(h.path());
+    binary(&exe);
+    let run = |config: &Path| {
+        let out = h
+            .cmd_with(&exe)
+            .args(["install", "--adopt", "--integrate-only", "--no-shortcut"])
+            .env("HOME", &profile)
+            .env("PATH", &tools)
+            .env("XDG_CONFIG_HOME", config)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let name = "fish/conf.d/aproxy.fish";
+    let legacy = profile.join(".config").join(name);
+    let actual = xdg.join(name);
+    run(Path::new("relative"));
+    let hook = fs::read(&legacy).unwrap();
+    run(&xdg);
+    assert_eq!(fs::read(&actual).unwrap(), hook);
+    assert!(!legacy.exists());
+
+    // 用户如果在旧位置写了其他内容，不能让重装删掉它。
+    let with_user_line = [hook.as_slice(), b"# user \xff\n"].concat();
+    fs::write(&legacy, &with_user_line).unwrap();
+    run(&xdg);
+    assert_eq!(fs::read(&legacy).unwrap(), with_user_line);
+    assert_eq!(fs::read(&actual).unwrap(), hook);
+}
+
 /// 已退出的安装者留在 downloaded 相位；不用模拟旧进程，也不引入在线安装。
 fn downloaded(h: &TestHome) {
     let v = env!("CARGO_PKG_VERSION");
@@ -72,7 +116,7 @@ fn downloaded(h: &TestHome) {
     st.staged_path = Some(staged.display().to_string());
     st.installer_pid = u32::MAX;
     st.installer_version = None;
-    state::write_in(h.path(), &mut st).unwrap();
+    state::create_new_in(h.path(), st).unwrap();
 }
 
 /// 活进程写合法台账，却没有可读的实例记录。守卫只终止自己创建的这个子进程。
@@ -305,6 +349,98 @@ async fn continuation_fails_before_broadcast_with_foreground_instances() {
     );
 }
 
+/// 即使本地下载源立刻给出新文档，预检失败也不得动现有技能。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_docs_are_published_only_after_binary_installation() {
+    use std::io::Write;
+    let (h, from, bin) = fixture();
+    binary(&bin);
+    let (_p, _child) = instance(&h, &bin, false).await;
+    let cfg = h.path().join("instance.toml");
+    let valid = fs::read(&cfg).unwrap();
+    let file = "aproxy-cli/SKILL.md";
+    let manifest = |version, body: &[u8]| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "version": version,
+            "files": {file: {"size": body.len(),
+                "sha256": aproxy::install::download::sha256_bytes(body)}}
+        }))
+        .unwrap()
+    };
+    let root = h.path().join("skills");
+    fs::create_dir_all(root.join("aproxy-cli")).unwrap();
+    fs::write(root.join(file), b"old docs").unwrap();
+    fs::write(root.join("manifest.json"), manifest("0.1.0", b"old docs")).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("manifest.json", opts).unwrap();
+    zip.write_all(&manifest(env!("CARGO_PKG_VERSION"), b"new docs"))
+        .unwrap();
+    zip.start_file(file, opts).unwrap();
+    zip.write_all(b"new docs").unwrap();
+    let bytes = axum::body::Bytes::from(zip.finish().unwrap().into_inner());
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/{{asset}}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/aproxy-skills.zip",
+        axum::routing::get(move || async move { bytes }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    h.settings(&serde_json::json!({"watchdog":{"enabled":false},"update":{"download_chain":[{"url":url}],"skill_auto_update":true}}).to_string());
+    fs::write(&cfg, b"not_a_config_key = true").unwrap();
+    let args = ["install", "--from", from.to_str().unwrap()];
+    run(&h, &args, 3);
+    assert_eq!(fs::read(root.join(file)).unwrap(), b"old docs");
+    fs::write(&cfg, valid).unwrap();
+    let completed = run(&h, &args, 0);
+    assert_eq!(
+        fs::read(root.join(file)).unwrap(),
+        b"new docs",
+        "{completed:?}"
+    );
+    server.abort();
+}
+
+/// 镜像未提供 integrity 时，错误的 dist.shasum 仍须在解包与自证前被拒绝。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn npm_download_checks_dist_shasum_without_integrity() {
+    let h = TestHome::new();
+    h.settings(r#"{"watchdog":{"enabled":false},"update":{"download_chain":["npm"]}}"#);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let registry = format!("http://{}", listener.local_addr().unwrap());
+    fs::write(h.path().join(".npmrc"), format!("registry={registry}")).unwrap();
+    let version = "99.0.0";
+    let metadata = serde_json::json!({"versions": {version: {"dist":{
+        "tarball":format!("{registry}/binary.tgz"),
+        "shasum":"0000000000000000000000000000000000000000"
+    }}}});
+    let app = axum::Router::new()
+        .route(
+            "/binary.tgz",
+            axum::routing::get(|| async { "not a tarball" }),
+        )
+        .fallback(move || async move { axum::Json(metadata) });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let out = h
+        .cmd()
+        .env(aproxy_ipc::home::USER_DIR_ENV, h.path())
+        .args(["install", version, "--no-skills", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        events(&out).last().unwrap()["error"]["code"],
+        "install_checksum_mismatch",
+        "{out:?}"
+    );
+    assert!(!swap::bin_path_in(h.path()).exists());
+    server.abort();
+}
+
 /// 无效 settings 在安装入口只是告警，但目标版本不能拿它去停掉仍在服务的实例。
 #[tokio::test]
 async fn install_precheck_failure_changes_nothing() {
@@ -409,7 +545,7 @@ fn status_does_not_resume_a_leftover_install() {
     let h = TestHome::new();
     let mut st = InstallState::new_marking("x", InstallSource::From);
     st.phase = InstallPhase::Aborted;
-    state::write_in(h.path(), &mut st).unwrap();
+    state::create_new_in(h.path(), st).unwrap();
     let path = state::state_path_in(h.path());
     let before = fs::read(&path).unwrap();
     run(&h, &["status"], 0);
@@ -428,7 +564,7 @@ async fn restore_does_not_spawn_a_continuation_for_a_halted_install() {
     st.halted = true;
     st.instance_snapshot.push(p.to_string());
     st.installer_pid = u32::MAX;
-    state::write_in(h.path(), &mut st).unwrap();
+    state::create_new_in(h.path(), st).unwrap();
     let path = state::state_path_in(h.path());
     let before = fs::read(&path).unwrap();
     run(&h, &["restore"], 0);
@@ -476,6 +612,70 @@ fn events(out: &Output) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// 同一个可执行探针在备料、交换后的规范位置都能自报版本，不依赖脚本扩展名。
+#[test]
+fn local_downgrade_requires_consent_and_never_overrides_the_floor() {
+    let h = TestHome::new();
+    let from = h.path().join(aproxy::install::staging::binary_name());
+    let source = h.path().join("probe.rs");
+    fs::write(&source, r#"fn main() { assert_eq!(std::env::args().nth(1).as_deref(), Some("--version")); println!("aproxy v{} (headless; fake)", std::env::var("PROBE_VERSION").unwrap()); }"#).unwrap();
+    let built = h
+        .cmd_with("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&from)
+        .output()
+        .report_exit()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let older = "0.2.0-alpha.1";
+    let bin = swap::bin_path_in(h.path());
+    fs::create_dir(bin.parent().unwrap()).unwrap();
+    fs::write(&bin, b"original image").unwrap();
+    for (version, allow, error) in [
+        (older, false, Some("install_failed")),
+        ("0.1.5", false, Some("install_below_floor")),
+        ("0.1.5", true, Some("install_below_floor")),
+        (older, true, None),
+    ] {
+        let mut cmd = h.cmd();
+        cmd.args(["install", "--json", "--no-skills", "--from"])
+            .arg(&from)
+            .env("PROBE_VERSION", version);
+        if allow {
+            cmd.arg("--allow-downgrade");
+        }
+        let out = cmd.output().report_exit().unwrap();
+        let lines = events(&out);
+        let result = lines.last().unwrap();
+        assert_eq!(result["event"], "result");
+        assert_eq!(result["version"], version);
+        if let Some(code) = error {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(lines.len(), 1);
+            assert_eq!(result["outcome"], "failed");
+            assert_eq!(result["error"]["code"], code);
+            assert_eq!(result["error"]["details"], serde_json::json!({}));
+            if version == older {
+                assert_eq!(
+                    result["error"]["message"],
+                    format!(
+                        "Target version {older} is older than the current version {}. Use --allow-downgrade to downgrade.",
+                        env!("CARGO_PKG_VERSION")
+                    )
+                );
+            }
+            assert_eq!(fs::read(&bin).unwrap(), b"original image");
+            assert_eq!(fs::read_dir(bin.parent().unwrap()).unwrap().count(), 1);
+            assert!(!h.path().join("install").exists());
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(result["outcome"], "installed");
+            assert_eq!(fs::read(&bin).unwrap(), fs::read(&from).unwrap());
+        }
+    }
+}
+
 /// 一次从规范镜像运行的真实滚动跨过交棒，验证完整的相位、实例和最终应答。
 #[tokio::test]
 async fn install_json_reports_plan_phases_instances_and_result() {
@@ -517,7 +717,7 @@ async fn install_json_reports_plan_phases_instances_and_result() {
     );
     assert_eq!(
         lines.last().unwrap(),
-        &serde_json::json!({"schema":1,"event":"result","outcome":"installed","version":env!("CARGO_PKG_VERSION")})
+        &serde_json::json!({"schema":1,"event":"result","outcome":"installed","version":env!("CARGO_PKG_VERSION"),"agent_skills":{"status":"skipped","touched":[],"failed":[]}})
     );
     assert_ne!(pid(&h, p).await, child.0.id());
 }
@@ -572,7 +772,11 @@ fn private_install_causes_survive_handover_and_unknown_ids_fall_back() {
     use aproxy::install::{InstallFailure, reason::Cause, state::ExitEvidence};
     use aproxy_ipc::i18n::Lang;
     let h = TestHome::new();
-    let mut st = InstallState::new_marking("test", InstallSource::From);
+    let mut st = state::create_new_in(
+        h.path(),
+        InstallState::new_marking("test", InstallSource::From),
+    )
+    .unwrap();
     let failure =
         InstallFailure::because("install_unmanaged_instances", Cause::Unmanaged(vec![77]));
     state::fail_in(h.path(), &mut st, &failure);

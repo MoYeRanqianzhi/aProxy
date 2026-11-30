@@ -23,7 +23,7 @@ resolver = "3"
 
 [package]
 name = "aproxy"
-version = "0.2.0-alpha.4"
+version = "0.2.0-beta.1"
 # edition 2024 本身要 1.85，依赖树把下限抬到 1.88：aproxy-ipc/src/decode.rs 引入的 ruzstd
 # 要 1.87，url→idna→idna_adapter 拖进来的 icu_* 一族要 1.88（这些 crate 在依赖图里
 # 是实打实被编译的，非可选）。本包自己再抬到 1.89：安装锁（永久兼容契约 C4 的
@@ -46,7 +46,7 @@ categories = ["network-programming", "web-programming"]
 # 任意层级（实测 npm/ 子目录的 README 混进过包）
 # build.rs 必须在白名单里：它导出的编译期常量（目标三元组）是代码的一部分，
 # 缺了它 crates.io 上的包（以及 install 的 cargo 渠道）编译不过。
-include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/.claude/skills/**"]
+include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/.agents/skills/**"]
 
 [[bin]]
 name = "aproxy"
@@ -77,7 +77,7 @@ pkg-fmt = "bin"
 # aproxy-desktop/Cargo.toml）。
 [features]
 default = ["desktop"]
-desktop = ["dep:aproxy-desktop"]
+desktop = ["dep:aproxy-desktop", "dep:windows"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -104,6 +104,7 @@ tokio-util = { version = "0.7", features = ["io", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 # install 下载校验：github 渠道 .sha256 强校验 / npm integrity 换算 / --from 完整性记录
 sha2 = "0.11"
+ring = "0.17"
 # 桌面窗口的比较令牌以系统随机数为密钥，不把配置散列暴露给页面。
 getrandom = "0.4"
 # skill 解包区在目标卷独占创建，正常退出自动回收。
@@ -128,24 +129,26 @@ regex = "1"
 # version 依赖，见 release 说明）。0.2.0 正式版之前它与本包同号发预发布版，要求
 # 同样用 `=` 精确钉住：预发布版之间的接口不守 semver。发布前 align-version.py 按正则
 # 把这一行与版本一起改成 tag 版本，改这一行的写法要同步改那个脚本（同下）。
-aproxy-envelope = { version = "=0.2.0-alpha.4", path = "aproxy-envelope" }
+aproxy-envelope = { version = "=0.2.0-beta.1", path = "aproxy-envelope" }
 # aproxy 与同它打交道的程序共用的契约（home 的解析、进程台账）。version + path 双写、
 # `=` 精确钉住、由 align-version.py 改写，理由都同上。
-aproxy-ipc = { version = "=0.2.0-alpha.4", path = "aproxy-ipc", features = ["config-file", "body-inspection", "desktop"] }
+aproxy-ipc = { version = "=0.2.0-beta.1", path = "aproxy-ipc", features = ["config-file", "body-inspection", "desktop"] }
 # 桌面界面（desktop 特性）：Tauri 外壳与嵌入的前端。version + path 双写，理由同上；
 # 版本与本包同步。它不依赖本包（否则成环），需要的东西（home、运行时）由 bin 在启动
 # 界面时传进去。版本要求用 `=` 精确钉住：两者总是同号一起发布，aproxy-desktop 的接口
 # 只为同号的 aproxy 服务、不守 semver，不带 --locked 的 `cargo install aproxy` 不能挑到
 # 别的版本。发布前 .github/scripts/align-version.py 按正则把这一行与两边的版本一起改成
 # tag 版本：改这一行的写法（换行、调换键的顺序）要同步改那个脚本，否则发布在对齐这步失败。
-aproxy-desktop = { version = "=0.2.0-alpha.4", path = "aproxy-desktop", optional = true }
+aproxy-desktop = { version = "=0.2.0-beta.1", path = "aproxy-desktop", optional = true }
 # config.toml 的严格解析与写回：解析结果带每个键在原文里的位置（诊断要报行列），改写时保留
 # 用户的注释、空行与键的顺序。上面的 toml 包两样都不给。
 toml_edit = "0.25"
 
 [target.'cfg(windows)'.dependencies]
-# 当前用户的登录登记只使用固定的 Run 值。
+# 当前用户的登录登记与用户环境；Path 读写保留注册表值的原始类型。
 winreg = "0.56"
+# 桌面菜单快捷方式使用系统 COM ShellLink，沿用桌面库锁定的 Win32 绑定。
+windows = { version = "0.62", optional = true, features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell_PropertiesSystem"] }
 # spawn_detached 手写 CreateProcessW（bInheritHandles=FALSE，std 无稳定 API 可关）。
 # 精确钉死 =0.52.0：HANDLE 在 windows-sys 0.59+ 从 isize 改为 *mut c_void，
 # 本仓库句柄逻辑（看门狗/force_terminate）全部按 isize 书写；CI 首跑曾观察到
@@ -163,7 +166,7 @@ winreg = "0.56"
 # Win32_System_IO：安装锁直接调用 LockFileEx / UnlockFileEx（它们的 OVERLAPPED 参数在
 # 这个 feature 里）——锁原语是永久兼容契约 C4，不经 std 的 File::try_lock。
 # home 的解析（C1）与台账（C3）要的 Win32_UI_Shell、Win32_System_Com 在 aproxy-ipc 里声明。
-windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Environment", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_Security", "Win32_Security_Authorization"] }
 
 [target.'cfg(unix)'.dependencies]
 # 安装锁（src/install/mod.rs）直接调用 flock：锁原语是永久兼容契约 C4，不经 std 的
@@ -178,6 +181,8 @@ tokio = { version = "1", features = ["full", "test-util"] }
 # 仅测试用：造 brotli 压缩样本需要编码器（CompressorWriter），生产路径不需要。
 # 放在这里既让 `cargo test` 拿得到，又让常规/release 构建完全不编译编码器。
 brotli = "9.0.0"
+# 用 YAML 解码发布文档的 front matter，而不是把引号和转义当作描述正文。
+yaml-rust2 = { version = "0.13", default-features = false }
 
 # release 优化：代理是网络 IO 密集型（转发时间花在等上游/等客户端，CPU 占比
 # 极低），speed 与 size 基本不冲突，可兼得：

@@ -93,7 +93,13 @@ pub fn run_version(bin: &Path) -> Result<String, String> {
 pub fn version_output(bin: &Path) -> Result<String, FileIssue> {
     use std::io::Read;
     let spawn = || {
-        std::process::Command::new(bin)
+        let mut command = std::process::Command::new(bin);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
+        command
             .arg("--version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -250,7 +256,17 @@ pub fn stage_from_in(
     let dir = staging_dir_in(home, target_version);
     crate::fsx::create_dir_all(&dir).map_err(|e| FileIssue::StageDir { e: e.to_string() })?;
     let staged = dir.join(binary_name());
-    std::fs::copy(from, &staged).map_err(|e| FileIssue::StageCopy { e: e.to_string() })?;
+    // 同一版本共用 staging 文件名，刚退出的接手者镜像仍可能短暂被 Windows 占用。
+    let mut waits = 0..5;
+    loop {
+        match std::fs::copy(from, &staged) {
+            Ok(_) => break,
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && waits.next().is_some() => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(e) => return Err(FileIssue::StageCopy { e: e.to_string() }.into()),
+        }
+    }
     ensure_executable(&staged);
     let sum = hash_for_install(&staged)?;
     // 校验对象是 staged 副本本身（不是源）——校验的就是要装的东西

@@ -2007,13 +2007,24 @@ impl Recorder {
     /// 第 `attempt` 次尝试结束了。`response_bytes` 是这次从上游收到的响应体字节数；
     /// `failure` 是它没成功的原因（成功为 None）。
     pub fn try_ended(&self, attempt: u32, response_bytes: u64, failure: Option<Failure<'_>>) {
+        self.finish_try(attempt, Some(response_bytes), failure);
+    }
+
+    /// 交付失败不会改变已经记下的上游响应字节数和尝试耗时。
+    pub(crate) fn try_delivery_failed(&self, attempt: u32, failure: Failure<'_>) {
+        self.finish_try(attempt, None, Some(failure));
+    }
+
+    fn finish_try(&self, attempt: u32, response_bytes: Option<u64>, failure: Option<Failure<'_>>) {
         self.update(|inner, live| {
             let Some(t) = inner.try_mut(attempt) else {
                 return;
             };
             t.duration_ms
                 .get_or_insert_with(|| t.started.elapsed().as_millis() as u64);
-            t.response_bytes = response_bytes;
+            if let Some(bytes) = response_bytes {
+                t.response_bytes = bytes;
+            }
             if let Some(failure) = failure {
                 t.code = Some(failure.code);
                 if !failure.has_response {

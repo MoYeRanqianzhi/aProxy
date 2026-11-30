@@ -11,7 +11,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PREFIX = b".claude/skills/"
+PREFIX = b".agents/skills/"
 ASSET = "aproxy-skills.zip"
 
 

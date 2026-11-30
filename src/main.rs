@@ -56,7 +56,18 @@ pub(crate) fn main() -> std::process::ExitCode {
     if let Some(settings) = terminal_settings(std::env::args_os().skip(1)) {
         aproxy_ipc::i18n::init_terminal(|| settings.then(aproxy_ipc::home::resolve_home)?.ok());
     }
-    let cli = Cli::from_arg_matches_mut(&mut aproxy::cli::command_tree().get_matches())
+    let args = std::env::args_os();
+    // LaunchServices 直接启动包内的原生可执行文件，没有命令行参数。只在这个进程消费
+    // 应用包的标记；从窗口启动的命令仍按普通 CLI 解析。
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    let args = {
+        let app = std::env::var_os("APROXY_BUNDLE_LAUNCH").is_some_and(|v| v == "1");
+        // SAFETY: 尚无其他线程读取环境。
+        unsafe { std::env::remove_var("APROXY_BUNDLE_LAUNCH") };
+        let launch = app && args.len() == 1;
+        args.chain(launch.then(|| std::ffi::OsString::from("desktop")))
+    };
+    let cli = Cli::from_arg_matches_mut(&mut aproxy::cli::command_tree().get_matches_from(args))
         .unwrap_or_else(|e| e.exit());
     // `-V`/`--version` 与别的参数写在一起（`aproxy -V start`）时走到这里，输出同一行。
     // 这种写法要靠 clap 才分得清 `-V` 是版本参数还是别的参数的取值，所以排在解析之后；
@@ -70,7 +81,16 @@ pub(crate) fn main() -> std::process::ExitCode {
     // 而在 block_on 里的主线程处于异步上下文，Tauri 回调里任何 block_on 都会 panic。它自己
     // 建运行时、交给 Tauri 后再进事件循环，见 commands::desktop。不读配置与 settings，界面
     // 自己按 home 寻址
-    if cli.command == Some(Commands::Desktop) {
+    if let Some(Commands::Desktop { installed_home }) = &cli.command {
+        if *installed_home {
+            // 只有已安装镜像由菜单用这个参数拉起；后续窗口、实例与看护者继承同一 home。
+            let exe = std::env::current_exe().expect("current executable");
+            let Some(home) = exe.parent().and_then(std::path::Path::parent) else {
+                return std::process::ExitCode::FAILURE;
+            };
+            // SAFETY: 尚未启动日志线程、事件循环或异步运行时。
+            unsafe { std::env::set_var(aproxy_ipc::home::HOME_ENV, home) };
+        }
         commands::desktop::handle_desktop_cmd();
     }
 
@@ -203,6 +223,31 @@ async fn run(cli: Cli) -> u8 {
         util::exit(0);
     }
 
+    // 链路目录描述本版本的能力，不依赖某份配置或设置能否加载。
+    if let Some(Commands::Config(aproxy::cli::ConfigArgs {
+        cmd:
+            aproxy::cli::ConfigCmd::Show {
+                chain: Some(None),
+                json,
+                ..
+            },
+        ..
+    })) = &cli.command
+    {
+        commands::config::list_chains(*json);
+        return 0;
+    }
+
+    // 迁移必须见到磁盘原文，不能在旧设置上提前退出或触发安装续作。
+    if let Some(Commands::Migrate {
+        paths,
+        dry_run,
+        json,
+    }) = cli.command
+    {
+        return commands::migrate::run(&home, &paths, dry_run, json);
+    }
+
     // settings.json 的检查，每次运行都做。文件无效时（不认识的键、类型不对、schema 更高……）：
     // - `settings` 的各个子命令与 doctor 照常运行：它们就是用来查看与修复它的，自己会报告；
     // - stop、status、install 照常运行、用内置默认，把错误作为告警打印：任何时候都要能停
@@ -245,9 +290,16 @@ async fn run(cli: Cli) -> u8 {
                 boot::using_defaults(current())
             );
         } else {
-            commands::settings::print_repair_hints(&settings_path);
+            let legacy = commands::settings::print_repair_hints(&settings_path, &loaded);
             if let Some(mode) = output {
-                commands::print_doc(mode.error_document(serde_json::json!({"code":"config_invalid","message":boot::settings_errors(Lang::En),"details":{"diagnostics":loaded.diagnostics}})));
+                let mut message = boot::settings_errors(Lang::En).to_owned();
+                if legacy {
+                    message.push('\n');
+                    message.push_str(
+                        &aproxy_ipc::i18n::diagnostic::Reason::LegacyConfig.render(Lang::En),
+                    );
+                }
+                commands::print_doc(mode.error_document(serde_json::json!({"code":"config_invalid","message":message,"details":{"diagnostics":loaded.diagnostics}})));
             }
             return aproxy_ipc::code::EXIT_CONFIG;
         }
@@ -297,27 +349,44 @@ async fn run(cli: Cli) -> u8 {
             json,
         }) => return commands::stop::handle_stop_cmd(target, threshold, force, json).await,
         Some(Commands::Restart {
+            launch,
             formats,
             target,
             threshold,
             force,
             json,
         }) => {
-            return commands::restart::handle_restart_cmd(target, threshold, force, formats, json)
-                .await;
+            return commands::restart::handle_restart_cmd(
+                target,
+                threshold,
+                force,
+                formats,
+                launch.resolve("restart"),
+                json,
+            )
+            .await;
         }
         Some(Commands::Logs {
             target,
             lines,
             follow,
         }) => commands::logs::handle_logs_cmd(target, lines, follow).await,
-        Some(Commands::Restore { json }) => {
-            return commands::restore::handle_restore_cmd(&home, json).await;
+        Some(Commands::Restore { json, launch }) => {
+            return commands::restore::handle_restore_cmd(&home, launch.resolve("restore"), json)
+                .await;
         }
         Some(Commands::RestoreAtLogin { .. }) => {
-            return commands::restore::handle_restore_cmd(&home, false).await;
+            return commands::restore::handle_restore_cmd(
+                &home,
+                aproxy::spec::Launch::new("login"),
+                false,
+            )
+            .await;
         }
         Some(Commands::Alias { cmd }) => commands::alias::handle_alias_cmd(cmd),
+        Some(Commands::Migrate { .. }) => {
+            unreachable!("migration handled before settings preflight")
+        }
         Some(Commands::Doctor { json }) => commands::doctor::handle_doctor_cmd(json).await,
         Some(Commands::Find {
             aliased,
@@ -330,7 +399,7 @@ async fn run(cli: Cli) -> u8 {
         Some(Commands::Settings { cmd }) => commands::settings::handle_settings_cmd(cmd).await,
         Some(Commands::Install(args)) => commands::install::handle_install_cmd(args).await,
         Some(Commands::Skill { cmd }) => return commands::skill::run(cmd).await,
-        Some(Commands::Desktop) => {
+        Some(Commands::Desktop { .. }) => {
             unreachable!("desktop was dispatched before the runtime was built")
         }
         Some(Commands::Serve { .. } | Commands::Watchdog { .. }) => {
@@ -400,11 +469,12 @@ fn resumes_install(command: &Commands) -> bool {
         },
         Commands::Status { .. }
         | Commands::Logs { .. }
+        | Commands::Migrate { .. }
         | Commands::Find { .. }
         | Commands::Doctor { .. }
         | Commands::Install(_)
         | Commands::Skill { .. }
-        | Commands::Desktop
+        | Commands::Desktop { .. }
         | Commands::Serve { .. }
         | Commands::Watchdog { .. } => false,
     }

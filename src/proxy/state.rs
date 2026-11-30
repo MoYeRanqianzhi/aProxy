@@ -1,6 +1,9 @@
 //! 实例共享状态 AppState：配置、上游 client、转换器进程池、观测计数。
 
 use super::*;
+use axum::serve::{Listener, ListenerExt};
+use std::net::SocketAddr;
+use tokio::net::{TcpListener, TcpStream};
 
 /// 共享状态
 #[derive(Clone)]
@@ -60,6 +63,15 @@ pub fn first_matching_rule(
                 .is_none_or(|codes| codes.contains(&status))
         })
         .map(|(index, rule)| (*index, rule.max_attempts))
+}
+
+/// 关闭客户端连接的 Nagle，避免流式响应的后续小块等前一次写入的 ACK。
+fn client_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(tcp_nodelay_error = %error);
+        }
+    })
 }
 
 impl AppState {
@@ -213,7 +225,7 @@ impl AppState {
     /// 承载 HTTP 直到停止。截止前允许在途连接排空；返回 true 表示已强退进程，不可再等待在途请求。
     pub async fn serve_until_stopped(
         &self,
-        listener: tokio::net::TcpListener,
+        listener: TcpListener,
         app: Router,
         stopping: impl std::future::Future<Output = ()> + Clone + Send + 'static,
     ) -> bool {
@@ -237,6 +249,7 @@ impl AppState {
                     .announce_closing(if swapping { "swap" } else { "shutdown" });
             }
         };
+        let listener = client_listener(listener);
         tokio::select! {
             () = async {
                 axum::serve(listener, app).with_graceful_shutdown(graceful).await.unwrap();
@@ -326,5 +339,20 @@ impl AppState {
             self.last_activity_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         ) / 1000
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_listener_sets_nodelay_on_accepted_stream() {
+        let mut listener = client_listener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await;
+        assert!(stream.nodelay().unwrap());
     }
 }

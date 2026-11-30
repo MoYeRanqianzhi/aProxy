@@ -12,6 +12,7 @@ pub(crate) mod doctor;
 pub(crate) mod find;
 pub(crate) mod install;
 pub(crate) mod logs;
+pub(crate) mod migrate;
 pub(crate) mod restart;
 pub(crate) mod restore;
 pub(crate) mod settings;
@@ -31,6 +32,8 @@ use serde_json::{Value, json};
 pub(crate) enum JsonOutput {
     /// 普通命令和只读安装检查输出一个文档。
     Document,
+    /// 独立安装文档也要在预检失败时说明指路文件未处理。
+    SkillInstall,
     /// 普通安装的进度按行追加，最后一行才表示完成。
     InstallEvents,
 }
@@ -49,8 +52,10 @@ impl JsonOutput {
             Commands::Install(a) => a.json,
             Commands::Start(a) => a.json,
             Commands::Skill {
-                cmd:
-                    aproxy::cli::SkillCmd::Install { json, .. } | aproxy::cli::SkillCmd::List { json },
+                cmd: aproxy::cli::SkillCmd::Install { json, .. },
+            } => return json.then_some(Self::SkillInstall),
+            Commands::Skill {
+                cmd: aproxy::cli::SkillCmd::List { json },
             } => *json,
             Commands::Skill {
                 cmd:
@@ -58,7 +63,8 @@ impl JsonOutput {
             } => false,
             Commands::Stop { json, .. }
             | Commands::Restart { json, .. }
-            | Commands::Restore { json }
+            | Commands::Restore { json, .. }
+            | Commands::Migrate { json, .. }
             | Commands::Doctor { json }
             | Commands::Status { json, .. }
             | Commands::Find { json, .. }
@@ -79,7 +85,7 @@ impl JsonOutput {
             },
             Commands::Alias { .. }
             | Commands::Logs { .. }
-            | Commands::Desktop
+            | Commands::Desktop { .. }
             | Commands::RestoreAtLogin { .. }
             | Commands::Serve { .. }
             | Commands::Watchdog { .. } => false,
@@ -96,8 +102,11 @@ impl JsonOutput {
     pub(crate) fn error_document(self, error: Value) -> Value {
         match self {
             Self::Document => json!({"error": error}),
+            Self::SkillInstall => {
+                json!({"error": error,"agent_skills":install::agent_skills_json(&Default::default())})
+            }
             Self::InstallEvents => {
-                json!({"event":"result","outcome":"failed","version":null,"error":error})
+                json!({"event":"result","outcome":"failed","version":null,"error":error,"agent_skills":install::agent_skills_json(&Default::default())})
             }
         }
     }
@@ -111,7 +120,7 @@ pub(crate) fn finish_json(code: i32) {
     {
         let name = match mode {
             JsonOutput::InstallEvents => "install_failed",
-            JsonOutput::Document => "command_failed",
+            JsonOutput::Document | JsonOutput::SkillInstall => "command_failed",
         };
         let message = aproxy_ipc::code::lookup(name)
             .expect("registered error")
@@ -208,7 +217,12 @@ impl Failure {
         }
         use aproxy_ipc::code::ExitCode;
         match aproxy_ipc::code::lookup(self.code).and_then(|code| code.exit) {
-            Some(ExitCode::Fixed(code) | ExitCode::ChildOr(code)) => code,
+            Some(ExitCode::Fixed(code)) => code,
+            Some(ExitCode::ChildOr(fallback)) => self.details["code"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|&n| n != 0)
+                .unwrap_or(fallback),
             None => aproxy_ipc::code::EXIT_CONFIG,
         }
     }
@@ -364,9 +378,25 @@ pub(crate) fn spawn_failure(
                 .startup_log()
                 .map(|log| log.lines.clone())
                 .unwrap_or_default();
-            Failure::rendered("start_failed", message, json!({"startup_log": lines}))
+            let mut details = json!({"startup_log": lines});
+            if let SpawnError::Exited {
+                code: Some(code), ..
+            } = error
+            {
+                details["code"] = json!(code);
+            }
+            Failure::rendered("start_failed", message, details)
         }
     }
+}
+
+/// 操作码描述整个命令的失败；状态清点仍保留对端声明的协议版本。
+pub(crate) fn incompatible_instance(port: &str, reason: &str) -> Failure {
+    Failure::rendered(
+        aproxy_ipc::enumerate::CODE_INSTANCE_INCOMPATIBLE,
+        |lang| stop::text::incompatible(lang, port),
+        json!({"port":port_value(port),"reason":reason}),
+    )
 }
 
 /// 监听地址绑定不了：被占用是 `port_in_use`；无权限、地址不可用是这个地址本来就起不来，
@@ -453,10 +483,49 @@ mod tests {
     async fn lifecycle_results_return_to_the_runtime_owner() {
         assert_eq!(stop::handle_stop_cmd(None, Some(1), false, false).await, 2);
         assert_eq!(
-            restart::handle_restart_cmd(None, Some(1), false, Vec::new(), false).await,
+            restart::handle_restart_cmd(
+                None,
+                Some(1),
+                false,
+                Vec::new(),
+                aproxy::spec::Launch::new("restart"),
+                false
+            )
+            .await,
             2
         );
         assert_eq!(Results::new(None).finish(false), 0);
+    }
+
+    #[test]
+    fn start_failed_preserves_child_status_but_only_exits_with_portable_failure_codes() {
+        use aproxy::spawn::{SpawnError, StartupLog};
+        for (code, exit) in [
+            (Some(3), 3),
+            (Some(255), 255),
+            (Some(0), 1),
+            (Some(256), 1),
+            (Some(0xc0000374), 1),
+            (None, 1),
+        ] {
+            let error = SpawnError::Exited {
+                pid: 7,
+                code,
+                format: None,
+                report: None,
+                startup_log: StartupLog {
+                    path: "startup.log".into(),
+                    lines: Vec::new(),
+                },
+            };
+            let failure = spawn_failure(&error, |lang| error.render(lang));
+            assert_eq!(failure.code, "start_failed");
+            assert_eq!(
+                failure.details.get("code").map(|v| v.as_u64().unwrap()),
+                code.map(u64::from)
+            );
+            assert_eq!(failure.exit_code(), exit);
+        }
     }
 
     #[test]

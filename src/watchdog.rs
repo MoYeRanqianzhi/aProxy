@@ -16,6 +16,7 @@
 
 use crate::process::{RecordIdentity, record_identity};
 use crate::settings;
+use aproxy_ipc::registry::PendingRetryRecord;
 pub use aproxy_ipc::registry::{
     FRESH_FLOOR_SECS, KIND_CRASH, KIND_HANG, RECORD_SCHEMA, RESTARTS_KEPT, RestartEvent,
     WatchdogRecord, record_path_in,
@@ -125,7 +126,7 @@ pub fn watchdog_in_effect_in(run_dir: &Path, fallback_fresh_secs: u64, now_ms: u
 /// 找看护者靠台账（role 为 watchdog）而不是看护者记录：记录的格式会随版本变，台账的格式
 /// 是永久兼容契约，任何版本的看护者都在那里登记过；结束进程也走台账的「核验 pid + 启动
 /// 标记之后结束」，与进程叫什么无关。被结束的看护者来不及收拾的东西替它收掉：它的台账
-/// 条目，以及属主已经不在的看护者记录。
+/// 条目，以及属主已不在且无待重试实例的看护者记录。
 pub fn terminate_watchdogs_in(home: &Path, older_than: Option<&semver::Version>) -> usize {
     use aproxy_ipc::ledger;
     let me = std::process::id();
@@ -160,6 +161,7 @@ pub fn terminate_watchdogs_in(home: &Path, older_than: Option<&semver::Version>)
     if terminated > 0
         && let RecordRead::Readable(record) = read_record_in(&run_dir)
         && !record.owner_alive()
+        && record.pending_retries.is_empty()
     {
         remove_record_in(&run_dir);
     }
@@ -371,6 +373,33 @@ struct Watched {
     start: String,
 }
 
+/// 保留最初的死亡证据；退避后不能用一次拉起失败的结果冒充原实例的退出码。
+#[derive(Debug, Clone, Copy)]
+enum DeathCause {
+    Exited(Option<u32>),
+    Hung,
+}
+
+impl DeathCause {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Exited(_) => KIND_CRASH,
+            Self::Hung => KIND_HANG,
+        }
+    }
+
+    fn launch(self) -> crate::spec::Launch {
+        let note = match self {
+            Self::Exited(Some(code)) => format!("previous process exited with code {code}"),
+            Self::Exited(None) => "previous process exited".into(),
+            Self::Hung => "previous process stopped responding".into(),
+        };
+        let mut launch = crate::spec::Launch::new("watchdog");
+        launch.note = Some(note);
+        launch
+    }
+}
+
 /// 待重试的崩溃实例（重拉失败后的退避队列条目）。
 /// 实例从 watched 摘除后进队列——失败期间不存在可等待的进程句柄，
 /// 死亡事件不会再来，「下轮重试」只能由时间驱动。
@@ -378,7 +407,7 @@ struct Watched {
 struct PendingRetry {
     port: String,
     /// 这个实例当初为什么没了（[`KIND_CRASH`] 或 [`KIND_HANG`]），记进重拉记录
-    kind: &'static str,
+    cause: DeathCause,
     /// 连续重拉失败次数（crashloop 计数挂在队列条目上，跨收养周期累计）
     failures: u32,
     /// 下次重试时刻（退避序列 1s→2s→4s…封顶 300s）
@@ -413,7 +442,7 @@ pub struct WatchdogState {
     /// 「旧日志的清理因读不懂的记录而暂停」已经告过警：每个周期都会遇到同一批记录，
     /// 只在进入这个状态时说一次
     gc_pause_reported: bool,
-    /// 本看护者的记录：每个步进周期带着新的 `last_scan_at` 与最近的重拉整份写回
+    /// 本看护者的记录：每个步进周期带着新的 `last_scan_at`、重拉历史与退避队列整份写回
     record: WatchdogRecord,
     /// 因挂死被本看护者结束、死亡事件还没到的实例端口：死亡事件到来时据此把起因记成挂死
     hung_ports: Vec<String>,
@@ -533,6 +562,7 @@ impl WatchdogState {
                 start,
             });
             self.spawn_death_watcher(entry.port.clone(), info.pid, handle);
+            self.pending.retain(|p| p.port != entry.port);
             adopted.push(entry.port);
         }
         adopted
@@ -608,15 +638,16 @@ impl WatchdogState {
             return DeathOutcome::Unknown;
         };
         let w = self.watched.swap_remove(idx);
-        crate::process::close_handle(w.handle);
         // 起因：被本看护者按挂死结束的，死亡事件到这里才来；其余都算崩溃
-        let kind = match self.hung_ports.iter().position(|p| p == port) {
+        let cause = match self.hung_ports.iter().position(|p| p == port) {
             Some(i) => {
                 self.hung_ports.swap_remove(i);
-                KIND_HANG
+                DeathCause::Hung
             }
-            None => KIND_CRASH,
+            None => DeathCause::Exited(crate::process::handle_exit_code(w.handle)),
         };
+        crate::process::close_handle(w.handle);
+        let kind = cause.kind();
         // 看护关系终止即清理心跳残留：优雅退出路径守护会自清，崩溃/强杀路径
         // 靠这里兜底（Windows 节对象由内核回收，这里是 no-op；unix 上是 run 目录里
         // 的心跳文件）。删到同端口刚起来的新实例也只丢一拍，它的
@@ -656,7 +687,7 @@ impl WatchdogState {
             w.consecutive_failures
         };
         if failures >= self.cfg.max_restarts {
-            return self.slow_retry(port, failures, kind);
+            return self.slow_retry(port, failures, cause);
         }
         let delay = backoff_delay_secs(failures);
         if delay > 0 {
@@ -664,18 +695,12 @@ impl WatchdogState {
             self.log(&format!(
                 "the instance on port {port} went down again ({kind}) soon after a respawn; next attempt in {delay} s"
             ));
-            self.pending.push(PendingRetry {
-                port: port.to_string(),
-                kind,
-                failures,
-                next_retry: std::time::Instant::now() + Duration::from_secs(delay),
-            });
-            self.after_watch_removal();
+            self.enqueue_retry(port, failures, cause, delay);
             return DeathOutcome::RespawnFailed;
         }
 
         tracing::warn!(port = %port, "Instance crashed; respawning immediately");
-        match respawn_instance(&self.cfg.home, &self.cfg.run_dir, port).await {
+        match respawn_instance(&self.cfg.home, &self.cfg.run_dir, port, cause).await {
             Ok((pid, actual_port)) => {
                 self.note_restart(port, kind, Ok(pid));
                 self.admit_respawned_at(port, &actual_port, pid, failures);
@@ -684,9 +709,21 @@ impl WatchdogState {
             Err(e) => {
                 let why = e.to_string();
                 self.note_restart(port, kind, Err(&why));
-                self.queue_retry(port, failures, kind, why)
+                self.queue_retry(port, failures, cause, why)
             }
         }
+    }
+
+    fn enqueue_retry(&mut self, port: &str, failures: u32, cause: DeathCause, delay: u64) {
+        self.pending.push(PendingRetry {
+            port: port.to_owned(),
+            cause,
+            failures,
+            next_retry: std::time::Instant::now() + Duration::from_secs(delay),
+        });
+        // 入队就写，不等下一次扫描：本进程可能在下一次扫描前退出或被替换。
+        self.refresh_record();
+        self.after_watch_removal();
     }
 
     /// 处理退避队列：到期的条目逐个重拉。成功 → 重新收养；失败 → 计数+1
@@ -704,10 +741,10 @@ impl WatchdogState {
         // 从大到小摘除，保证索引在多次 remove 中保持有效
         for i in due.into_iter().rev() {
             let p = self.pending.remove(i);
-            tracing::info!(port = %p.port, attempt = p.failures + 1, "Backoff elapsed; retrying respawn");
-            match respawn_instance(&self.cfg.home, &self.cfg.run_dir, &p.port).await {
+            tracing::info!(port = %p.port, attempt = p.failures.saturating_add(1), "Backoff elapsed; retrying respawn");
+            match respawn_instance(&self.cfg.home, &self.cfg.run_dir, &p.port, p.cause).await {
                 Ok((pid, actual_port)) => {
-                    self.note_restart(&p.port, p.kind, Ok(pid));
+                    self.note_restart(&p.port, p.cause.kind(), Ok(pid));
                     self.admit_respawned_at(&p.port, &actual_port, pid, p.failures)
                 }
                 // 记录没了 = 用户在退避期间 stop 了它：不再是要恢复的实例，出队
@@ -721,8 +758,8 @@ impl WatchdogState {
                 }
                 Err(e) => {
                     let why = e.to_string();
-                    self.note_restart(&p.port, p.kind, Err(&why));
-                    self.queue_retry(&p.port, p.failures, p.kind, why);
+                    self.note_restart(&p.port, p.cause.kind(), Err(&why));
+                    self.queue_retry(&p.port, p.failures, p.cause, why);
                 }
             }
         }
@@ -794,22 +831,16 @@ impl WatchdogState {
         &mut self,
         port: &str,
         failures: u32,
-        kind: &'static str,
+        cause: DeathCause,
         err: String,
     ) -> DeathOutcome {
         let failures = failures.saturating_add(1);
         tracing::error!(port = %port, error = %err, attempt = failures, "Respawn failed");
         if failures >= self.cfg.max_restarts {
-            return self.slow_retry(port, failures, kind);
+            return self.slow_retry(port, failures, cause);
         }
         let delay = backoff_delay_secs(failures);
-        self.pending.push(PendingRetry {
-            port: port.to_string(),
-            kind,
-            failures,
-            next_retry: std::time::Instant::now() + Duration::from_secs(delay),
-        });
-        self.after_watch_removal();
+        self.enqueue_retry(port, failures, cause, delay);
         DeathOutcome::RespawnFailed
     }
 
@@ -818,7 +849,8 @@ impl WatchdogState {
     /// 说一遍（用户排查「实例为什么没回来」的第一个入口），之后的重试只进日志。
     ///
     /// `max_restarts = 0` 的含义是「只看不拉」：一次都不重拉，记录留着等人工 restore。
-    fn slow_retry(&mut self, port: &str, failures: u32, kind: &'static str) -> DeathOutcome {
+    fn slow_retry(&mut self, port: &str, failures: u32, cause: DeathCause) -> DeathOutcome {
+        let kind = cause.kind();
         if self.cfg.max_restarts == 0 {
             self.log(&format!(
                 "the instance on port {port} is down ({kind}); watchdog.max_restarts is 0, so it is not respawned (run `aproxy restore` to bring it back)"
@@ -844,13 +876,7 @@ impl WatchdogState {
                 "the instance on port {port} failed to come back {failures} times in a row; retrying every {SLOW_RETRY_SECS} s until it starts or `aproxy stop {port}` is run"
             ));
         }
-        self.pending.push(PendingRetry {
-            port: port.to_string(),
-            kind,
-            failures,
-            next_retry: std::time::Instant::now() + Duration::from_secs(SLOW_RETRY_SECS),
-        });
-        self.after_watch_removal();
+        self.enqueue_retry(port, failures, cause, SLOW_RETRY_SECS);
         DeathOutcome::SlowRetry
     }
 
@@ -882,8 +908,8 @@ impl WatchdogState {
         Tick::Continue
     }
 
-    /// 重读 settings.json：开关被关掉就退出（删掉看护者记录，让以后重新打开时能立刻拉起新的；
-    /// 期望状态记录不动，重新打开之后崩溃的实例照样被拉回），其余可调项跟着文件变。
+    /// 重读 settings.json：开关被关掉就退出。无待重试任务时删除记录，否则留给下一个看护者；
+    /// 期望状态记录不动，其余可调项跟着文件变。
     /// 扫描周期不在这里改：它决定心跳多久算新鲜，别的进程是按启动时的值判断本看护者
     /// 在不在任的。
     fn reload_settings(&mut self) -> Tick {
@@ -894,7 +920,11 @@ impl WatchdogState {
         if !s.watchdog {
             tracing::info!("watchdog.enabled was turned off in settings.json; watchdog exiting");
             self.log("watchdog.enabled was turned off in settings.json; exiting");
-            remove_record_in(&self.cfg.run_dir);
+            if self.pending.is_empty() {
+                remove_record_in(&self.cfg.run_dir);
+            } else {
+                self.refresh_record();
+            }
             return Tick::Retire;
         }
         self.log_rotate_bytes = s.log_rotate_mb.saturating_mul(1024 * 1024);
@@ -961,7 +991,27 @@ impl WatchdogState {
             }
             _ => {}
         }
-        self.record.last_scan_at = now_millis();
+        let wall = now_millis();
+        let now = std::time::Instant::now();
+        self.record.last_scan_at = wall;
+        self.record.pending_retries = self
+            .pending
+            .iter()
+            .filter_map(|p| {
+                Some(PendingRetryRecord {
+                    port: p.port.parse().ok()?,
+                    kind: p.cause.kind().into(),
+                    exit_code: match p.cause {
+                        DeathCause::Exited(code) => code,
+                        DeathCause::Hung => None,
+                    },
+                    failures: p.failures,
+                    retry_at: wall.saturating_add(
+                        p.next_retry.saturating_duration_since(now).as_millis() as u64,
+                    ),
+                })
+            })
+            .collect();
         // 原子写：原地写时，并发的读者可能读到截断到一半的记录
         let Ok(json) = serde_json::to_string(&self.record) else {
             return Tick::Continue;
@@ -1124,6 +1174,7 @@ async fn respawn_instance(
     home: &Path,
     run_dir: &Path,
     port: &str,
+    cause: DeathCause,
 ) -> Result<(u32, String), RespawnError> {
     let entry = match crate::spec::read_restore_in(run_dir, port) {
         Ok(Some(entry)) => entry,
@@ -1153,7 +1204,21 @@ async fn respawn_instance(
     // 实测坑）。spawn_from_spec 只读注册表、不做 list_instances_in 那种验活清理：后者的副作用
     // 会在轮询里顺带删掉同注册表其他死实例的记录，其死亡事件随后被混合态误判为优雅退出、静默
     // 失去自动恢复（P6 死亡风暴实测）。新实例启动即死时立即返回，不空等到时限，退避照常推进。
-    match crate::spawn::spawn_from_spec(home, &exe, &entry.spec, crate::spawn::READY_TIMEOUT).await
+    let Some(launch) = cause.launch().restoring(&entry) else {
+        return Err(RespawnError::NoRecord);
+    };
+    if !matches!(crate::spec::read_restore_in(run_dir, port), Ok(Some(current)) if current == entry)
+    {
+        return Err(RespawnError::NoRecord);
+    }
+    match crate::spawn::spawn_from_spec(
+        home,
+        &exe,
+        &entry.spec,
+        &launch,
+        crate::spawn::READY_TIMEOUT,
+    )
+    .await
     {
         Ok(live) => Ok((
             live.instance.pid,
@@ -1169,7 +1234,7 @@ async fn respawn_instance(
 /// 看护者主循环（CLI 入口调用）：接管看护者记录 → tick 循环。
 /// 记录被另一个在任的看护者持有时安静退出（唯一性落点）。
 pub async fn serve(cfg: WatchdogConfig) {
-    let mine = WatchdogRecord::for_current_process(cfg.scan_secs);
+    let mut mine = WatchdogRecord::for_current_process(cfg.scan_secs);
     if !acquire_record_in(&cfg.run_dir, &mine) {
         // 已有记录：有效 = 另一个看护者在任，让位退出
         let fallback = heartbeat_fresh_secs(&settings::load());
@@ -1211,6 +1276,9 @@ pub async fn serve(cfg: WatchdogConfig) {
         }
         // 只删刚才判为无效的那一份：这期间另一个竞争者可能已经删掉它、写下了自己的
         if read_record_in(&cfg.run_dir) == stale {
+            if let RecordRead::Readable(old) = stale {
+                mine.pending_retries = old.pending_retries;
+            }
             remove_record_in(&cfg.run_dir);
         }
         if !acquire_record_in(&cfg.run_dir, &mine) {
@@ -1239,6 +1307,33 @@ pub async fn serve(cfg: WatchdogConfig) {
 
     let mut state = WatchdogState::new(cfg);
     // 记录的属主身份与开始时刻以刚才接管时写下的那一份为准
+    if state.cfg.max_restarts != 0 {
+        let wall = now_millis();
+        let now = std::time::Instant::now();
+        state.pending = mine
+            .pending_retries
+            .iter()
+            .filter_map(|p| {
+                let port = p.port.to_string();
+                if !crate::spec::restore_path_in(&state.cfg.run_dir, &port).is_file() {
+                    return None;
+                }
+                let cause = match p.kind.as_str() {
+                    KIND_CRASH => DeathCause::Exited(p.exit_code),
+                    KIND_HANG => DeathCause::Hung,
+                    _ => return None,
+                };
+                // 时钟拨回也不能让已有的慢速重试多等一个任意长的窗口。
+                let remaining = p.retry_at.saturating_sub(wall).min(SLOW_RETRY_SECS * 1000);
+                Some(PendingRetry {
+                    port,
+                    cause,
+                    failures: p.failures,
+                    next_retry: now + Duration::from_millis(remaining),
+                })
+            })
+            .collect();
+    }
     state.record = mine;
     state.adopt_scan().await;
     let scan = Duration::from_secs(state.cfg.scan_secs.max(1));
@@ -1534,7 +1629,7 @@ mod imp_heart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     use crate::process::tests::{spawn_unrelated_child, wait_child_exit};
 
     /// 给 `port` 写一份期望状态记录；规格指向一个不存在的配置文件（这些测试都不会
@@ -1554,6 +1649,8 @@ mod tests {
     /// 一份测试用的实例记录：给定 pid、端口与登记的启动标记，其余字段随意。
     fn sample_record(pid: u32, port: &str, start: &str) -> crate::daemon::InstanceRecord {
         crate::daemon::InstanceRecord {
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
             pid,
             start: start.to_string(),
             instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -1629,6 +1726,7 @@ mod tests {
                 kind: "crash".into(),
                 ok: true,
             }],
+            pending_retries: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
@@ -1766,7 +1864,7 @@ mod tests {
 
     /// 比本版本旧的看护者被实例启动时退役；同版本、更新版本、版本说不清的不动，别的角色
     /// 不动。找它们靠台账，被测进程的名字与 aProxy 无关——身份只认 pid + 启动标记
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn instance_startup_retires_only_older_watchdogs() {
         use aproxy_ipc::ledger;
@@ -1889,7 +1987,7 @@ mod tests {
     /// 收养按「pid + 登记的启动标记」核验：名字与 aProxy 无关的进程只要记录里的
     /// 标记一致即被收养（改名二进制的单元级等价物）；标记不符（pid 复用）
     /// 与未登记标记的一律不收养；收养后死亡 watcher 挂在正确的进程上
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn adopt_scan_uses_start_time_identity_not_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -1929,7 +2027,7 @@ mod tests {
 
     /// 处决关卡按收编时的启动标记：不符（pid 已被复用）不杀，一致即杀——
     /// 被测进程名字与 aProxy 无关，旧名称关卡会一律跳过处决
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn health_scan_execution_guard_uses_start_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -2243,7 +2341,17 @@ mod tests {
         assert!(st.hung_ports.is_empty(), "起因用过一次就清掉");
         assert_eq!(st.record.restarts.len(), 1);
         assert_eq!(st.record.restarts[0].kind, KIND_HANG);
-        assert_eq!(st.pending[0].kind, KIND_HANG, "之后的重试沿用同一个起因");
+        let launch = st.pending[0].cause.launch();
+        assert_eq!(launch.reason, "watchdog");
+        assert_eq!(
+            launch.note.as_deref(),
+            Some("previous process stopped responding")
+        );
+        assert_eq!(
+            st.pending[0].cause.kind(),
+            KIND_HANG,
+            "之后的重试沿用同一个起因"
+        );
 
         for i in 0..(RESTARTS_KEPT as u32 + 5) {
             st.note_restart("59905", KIND_CRASH, Ok(i));
@@ -2294,7 +2402,7 @@ mod tests {
         let cfg = test_cfg(dir.path()); // max_restarts = 2
         let mut st = WatchdogState::new(cfg);
         st.pending.push(PendingRetry {
-            kind: KIND_CRASH,
+            cause: DeathCause::Exited(None),
             port: port.to_string(),
             failures: 1, // 再失败一次即达上限
             next_retry: std::time::Instant::now() - Duration::from_secs(1),
@@ -2351,7 +2459,7 @@ mod tests {
         };
         let mut st = WatchdogState::new(cfg);
         st.pending.push(PendingRetry {
-            kind: KIND_CRASH,
+            cause: DeathCause::Exited(None),
             port: port.to_string(),
             failures: 1,
             next_retry: std::time::Instant::now() + Duration::from_secs(3600), // 远期

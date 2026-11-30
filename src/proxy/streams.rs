@@ -14,6 +14,8 @@ pub(super) struct End {
     reason: Box<wire::Failure>,
     /// 已经转换到当前协议的中断结尾。
     tail: Option<Bytes>,
+    /// 本地回放故障不能用程序提供的尾帧伪装成正常的 HTTP 消息。
+    storage: Option<Box<Terminal>>,
 }
 impl End {
     /// 上游中断还没有客户端协议的收尾，由外层决定。
@@ -21,6 +23,7 @@ impl End {
         Self {
             reason: Box::new(wire::Failure::new("upstream_body_interrupted".into())),
             tail: None,
+            storage: None,
         }
     }
     /// 转发期间的读空闲、断流等沿用尝试的失败码；程序不会把读超时误诊为传输中断。
@@ -30,6 +33,16 @@ impl End {
         Self {
             reason: Box::new(reason),
             tail: None,
+            storage: None,
+        }
+    }
+
+    fn storage(error: std::io::Error) -> Self {
+        let t = ReplayFailure::terminal(&error);
+        Self {
+            reason: Box::new(wire::Failure::new(t.code().into())),
+            tail: None,
+            storage: Some(Box::new(t)),
         }
     }
 }
@@ -44,14 +57,15 @@ pub(super) enum Content {
 }
 impl Content {
     /// 从内存或磁盘边回放边读；取消读者也会收走文件。
-    async fn flow(self) -> Flow {
+    async fn flow(self) -> Result<Flow, Terminal> {
         match self {
-            Self::Flow(f) => f,
-            Self::Saved(mut b) => b
+            Self::Flow(f) => Ok(f),
+            Self::Saved(mut b) => Ok(b
                 .into_stream()
                 .await
-                .map(|r| r.map_err(|_| End::upstream()))
-                .boxed(),
+                .map_err(|error| ReplayFailure::terminal(&error))?
+                .map(|r| r.map_err(End::storage))
+                .boxed()),
         }
     }
     /// 只有声明 response 的层才需要读到尾；沿用响应上限和磁盘溢写。
@@ -67,6 +81,9 @@ impl Content {
             let bytes = match item {
                 Ok(b) => b,
                 Err(end) => {
+                    if let Some(t) = end.storage {
+                        return Err(*t);
+                    }
                     interrupted = Some(end);
                     break;
                 }
@@ -323,6 +340,7 @@ impl Layer {
                                 .send(Err(End {
                                     reason: Box::new(reason),
                                     tail: Some(self.tail),
+                                    storage: None,
                                 }))
                                 .await;
                             return;
@@ -367,11 +385,14 @@ impl Layer {
                 }
             }
             Err(reason) => {
-                if self.required {
+                if end.as_ref().is_some_and(|e| e.storage.is_some()) {
+                    let _ = tx.send(Err(end.unwrap())).await;
+                } else if self.required {
                     let _ = tx
                         .send(Err(End {
                             reason: Box::new(reason),
                             tail: Some(self.tail),
+                            storage: None,
                         }))
                         .await;
                 } else if let Some(end) = end {
@@ -403,7 +424,7 @@ pub(super) async fn chain(
             let (body, interrupted) = content.gather(state).await?;
             if let Some(end) = interrupted {
                 // 整包层不处理半截响应；已收前缀和真实中断继续向外，逐块层仍须发 abort。
-                let prefix = Content::Saved(body).flow().await;
+                let prefix = Content::Saved(body).flow().await?;
                 content = Content::Flow(
                     prefix
                         .chain(futures_util::stream::once(async move { Err(end) }))
@@ -529,7 +550,7 @@ pub(super) async fn chain(
             });
             break;
         }
-        let mut f = content.flow().await;
+        let mut f = content.flow().await?;
         if let Some(encoding) = encoding
             && encoding
                 .split(',')
@@ -574,6 +595,7 @@ impl Output {
         self,
         state: &AppState,
         committed: bool,
+        attempt: u32,
     ) -> Result<Response, Terminal> {
         let Self {
             converted_stream,
@@ -600,17 +622,26 @@ impl Output {
                     spool_limit_bytes(&state.config),
                 )
                 .await
-                .map_err(|_| decode_failure())?,
+                .map_err(|error| match error {
+                    ReplayDecodeError::Read(e) => ReplayFailure::terminal(&e),
+                    ReplayDecodeError::Decode(_) => decode_failure(),
+                })?,
             );
         }
-        let f = content.flow().await;
+        let f = content.flow().await?;
+        let replay = ReplayFailure::new(state, &rec, attempt);
         let out = futures_util::stream::unfold((client, f), move |mut output| {
             let rec = rec.clone();
+            let replay = replay.clone();
             async move {
                 let item = output.1.next().await?;
                 let b = match item {
                     Ok(b) => b,
                     Err(end) => {
+                        if let Some(t) = end.storage {
+                            replay.record(&t, true);
+                            return Some((Err(std::io::Error::other(t.code())), output));
+                        }
                         rec.stream_aborted();
                         match end.tail {
                             Some(b) => b,

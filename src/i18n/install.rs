@@ -9,7 +9,7 @@ message!(checking(channel: &str), en: "Checking the latest version in the {chann
 
 message!(empty_channel(), en: "no release in this channel", zh: "通道内无版本");
 
-message!(npm_fallback(gh_err: &str, version: &str), en: "GitHub query failed ({gh_err}). npm fallback: {version}", zh: "github 查询失败（{gh_err}），npm 兜底结果：{version}");
+message!(npm_fallback(gh_err: &str, version: &str), en: "Could not query GitHub ({gh_err}); latest version on npm: {version}", zh: "查询 GitHub 失败（{gh_err}），改查 npm 的最新版本：{version}");
 
 message!(proxy_hint(), en: "Use --download-proxy <URL> to try another download proxy.", zh: "可尝试：--download-proxy <URL> 更换出口。");
 
@@ -21,7 +21,7 @@ message!(empty(label: &str, current: &semver::Version), en: "No release is avail
 
 message!(use_pre(), en: "Use --pre to include pre-releases.", zh: "（如需预发布版本，可加 --pre）");
 
-message!(explicit_hint(), en: "Specify a version with install <version> to skip the latest-version query, or try --download-proxy <URL>.", zh: "可尝试：install <具体版本号>（跳过 latest 查询），或 --download-proxy <URL> 更换出口。");
+message!(explicit_hint(), en: "Run aproxy install <version> to skip the latest-version lookup, or retry with aproxy install --download-proxy <URL>.", zh: "可尝试：aproxy install <具体版本号>（跳过 latest 查询），或 aproxy install --download-proxy <URL> 更换出口。");
 
 message!(no_install(current: &semver::Version, label: &str, latest: &str), en: "Up to date: current version {current}, latest in {label}: {latest}. No installation needed.", zh: "已是最新：当前 {current}，{label} 通道最新为 {latest}，无需安装。");
 
@@ -31,7 +31,7 @@ message!(download(target: &str, variant: &str, chain: &str), en: "Downloading aP
 
 message!(next(previous: &str, asset: &str), en: "{previous}. Trying {asset}...", zh: "{previous}，改用 {asset}...");
 
-message!(unavailable(), en: "The default variant includes the desktop interface. If this release has no desktop build for this system, use --variant headless. Alternatively, aproxy install --force checks the release manifest and chooses headless if no desktop build exists. It stops all aProxy processes and interrupts active requests.", zh: "没写 --variant，要装的是带桌面界面的版本。若这一版没有为本机发布它，可加 --variant headless 改装无界面版本；或者用 aproxy install --force（会先结束全部 aproxy 进程、中断在途请求），它按发布清单判断，确实没有带界面的版本时改装 headless。");
+message!(unavailable(), en: "The default variant includes the desktop interface. If this release has no desktop build for this system, use --variant headless. Alternatively, aproxy install --force [<version>] reads the manifest of the release it installs and falls back to the headless build if that release has no desktop build for this system. It stops the current user's aProxy processes in this home and interrupts requests in progress through them.", zh: "没写 --variant，要装的是带桌面界面的版本。若这一版没有为本机发布它，可加 --variant headless 改装无界面版本；或者用 aproxy install --force [<版本>]（会先结束这个主目录下当前用户的全部 aproxy 进程、中断经过它们的在途请求），它按要装的那一版的发布清单判断，没有为本机发布带界面的版本时改装 headless。");
 
 message!(loader(), en: "The desktop build cannot run on this system. See the dynamic loader error above. Check system libraries such as WebKitGTK and glibc. To install without the desktop interface, run aproxy install --variant headless.", zh: "带桌面界面的版本在本机起不来：动态加载器的报错见上，多半是缺 WebKitGTK 等系统库、这些库太旧，或者 glibc 太旧。不需要窗口，就改装无界面版本：aproxy install --variant headless");
 
@@ -41,20 +41,28 @@ message!(headless(), en: "Installing the headless variant. The proxy and CLI are
 
 message!(install_variant(target: &str, installed_variant: &str), en: "Installing aProxy {target} ({installed_variant})...", zh: "开始安装 aProxy {target}（{installed_variant}）...");
 
-message!(handoff(), en: "The target version has taken over the installation. Waiting for broadcast, binary replacement, rolling restarts and verification...", zh: "新版本进程已接手安装（广播、交换、滚动重启、终验），等待其完成...");
+message!(handoff(), en: "The target version has taken over the installation. Waiting while it prepares the instances, replaces the binary, restarts the instances one at a time and verifies them...", zh: "新版本进程已接手安装（让实例做好准备、替换二进制、逐个重启实例、最后核验），等待其完成...");
 
 message!(done(path: std::path::Display<'_>), en: "Installation complete: {path}. The binary is in place and the instances are running the target version.", zh: "安装完成：{path}（二进制已落位，实例已滚动到新版本）");
 
-message!(halted(), en: "Rolling restarts stopped and will not retry automatically. Recovery used the old binary for the failing instance, or retained its restore record if recovery failed. Other instances were not changed. Check whether the target version accepts the configuration. Correct the problem and rerun aproxy install, or reinstall the old version with aproxy install <old-version> --allow-downgrade.", zh: "滚动已中止，不会自动重试：出问题的实例已用旧二进制拉回（拉回失败时其恢复记录已保留），\
-             其余实例未动。常见原因是新版本不接受现有配置——按上方原因修正后重新执行 aproxy install 完成升级；\
+message!(halted(), en: "Rolling restarts stopped and will not retry automatically. aProxy brought the failing instance back with the old binary, or kept its desired-state record if that failed. Instances that were already restarted are not rolled back, and instances not yet reached were not touched; aproxy status shows each instance's version. Check whether the target version accepts the configuration. Correct the problem and run aproxy install <target-version> again, or reinstall the old version with aproxy install <old-version> --allow-downgrade.", zh: "滚动已中止，不会自动重试：出问题的实例已用旧二进制拉回（拉回失败时其期望状态记录已保留）；\
+             已经重启过的实例不会回退，尚未轮到的实例未动，可用 aproxy status 查看各实例的版本。常见原因是新版本不接受现有配置——按上方原因修正后重新执行 aproxy install <目标版本> 完成升级；\
              若要留在旧版本，用 `aproxy install <旧版本> --allow-downgrade` 把规范位置的二进制换回。");
 
-message!(retained(), en: "Installation state was retained. Rerun the same command to resume. The watchdog and commands that change instances or settings (such as start, stop, restart and restore) also resume in the background. Before the binary is replaced, use aproxy install --abort to roll back.", zh: "现场已保留：重新执行同一条命令即可接着装完；看护者，以及会改动实例或设置的 aproxy 命令\
-             （start、stop、restart、restore 等），也会在后台接着装。交换二进制之前可以用 \
-             `aproxy install --abort` 回滚。");
+message!(retained(), en: "Installation state was retained. Run aproxy install <target-version> to finish the installation. The watchdog, or any command that changes instances or settings (such as start, stop, restart or restore), can also resume it in the background.", zh: "现场已保留：执行 aproxy install <目标版本> 即可装完；看护者，以及会改动实例或设置的 aproxy 命令\
+             （start、stop、restart、restore 等），也会在后台接着装。");
 
 message!(install(target: &str), en: "Installing aProxy {target}...", zh: "开始安装 aProxy {target}...");
 
 message!(no_installation(), en: "No installation is in progress.", zh: "没有进行中的安装。");
 
 message!(aborted(), en: "Installation aborted. Temporary files were removed. The binary and instances were not changed.", zh: "安装已中止，现场已清理（二进制与实例未受影响）。");
+message!(path_changed(files: &str), en: "Updated PATH for new terminals: {files}. Already open terminals keep their old PATH.", zh: "已为新终端更新 PATH：{files}。已打开的终端仍使用原 PATH。");
+message!(path_present(bin: impl std::fmt::Display), en: "PATH is already configured for {bin}; nothing changed.", zh: "已为 {bin} 配置 PATH，无需更改。");
+message!(path_failed(reason: &str, bin: impl std::fmt::Display), en: "Warning: PATH setup failed: {reason}. Add {bin} to your user PATH manually, then open a new terminal.", zh: "警告：PATH 配置失败：{reason}。请手动将 {bin} 加入用户 PATH，然后打开新终端。");
+message!(path_skipped(), en: "Skipped PATH setup (--no-path).", zh: "已跳过 PATH 配置（--no-path）。");
+message!(agent_skills_changed(files: &str), en: "Pointed agents to the aProxy skills: {files}.", zh: "已让 agent 找得到 aProxy 的 skill：{files}。");
+message!(agent_skills_present(), en: "Agents can already find the aProxy skills; nothing changed.", zh: "agent 已经找得到 aProxy 的 skill，无需更改。");
+message!(agent_skills_skipped(), en: "Skipped pointing agents to the aProxy skills (--no-agent-skills or update.agent_skills = false).", zh: "已跳过让 agent 找到 aProxy 的 skill（--no-agent-skills 或 update.agent_skills = false）。");
+message!(agent_skills_failed(dir: impl std::fmt::Display, reason: &str), en: "Warning: did not write the aProxy pointer skill into {dir}: {reason}. The skills themselves are installed.", zh: "警告：没有把 aProxy 的指路 skill 写进 {dir}：{reason}。skill 本身已经装好。");
+message!(agent_skills_foreign(), en: "it already holds an aproxy skill that aProxy did not write", zh: "那里已有一个不是 aProxy 写的 aproxy skill");

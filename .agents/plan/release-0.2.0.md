@@ -320,9 +320,14 @@
   - 打包：一个脚本（输入取 `git ls-files`）打出一个带清单的可复现 zip，GitHub、npm、crate 三个渠道共用；删掉没有消费者的单
     skill 包；校验规则只在 Rust 里写一份；`.gitattributes` 给 skill 文件定 `eol=lf`。
   - 现有缺陷：`--skills-only` 与安装的 skill 支线之间没有锁，共用 `.dl`/`.staging`，并发时互删半成品。
-  - **0.1.0 的 skill 支线**：0.1.0 的 `upgrade` 一开始就并行下载目标版本的 skill，结局与二进制无关，C5 只拦得住二进制。
-    0.2.0 正式版之前，skills 资产要换名、npm 包内路径要换、crate 不再带 `.claude/skills/`，让 0.1.0 的三条渠道都找不到，
-    skill 原样不动。预发布版不受影响（0.1.0 的稳定通道不选预发布）。
+  - **0.1.0 的 skill 支线**（2026-11-27 t26 调查后改写；原先「`upgrade` 一开始就并行下载 skill」的判断是错的）：0.1.0 的在线
+    `upgrade` 先下载二进制、跑 `--version` 自证，通过之后才起 skill 支线（`v0.1.0:src/commands/install.rs:333-383`）；0.2.0 的
+    版本行过不了它的探测，所以普通升级碰不到 skill。漏口只有 0.1.0 的 `aproxy install --skills-only`：它自己查通道的 latest，
+    0.1.0 的 skill 文档也教 agent 用它单独更新；0.2.0 成为正式版之后，它会把 0.2.0 的文档装到仍是 0.1.0 的机器上。堵法是三个
+    渠道的 skill 包都换坐标（调查报告在私有的 `t26-skill-pack.md`，提议 GitHub 资产与 npm 包内路径换名、crate 只带一个 zip）。
+    代价：已发布的四个 alpha 升到换名后的版本时自动更新 skill 会失败（只告警，二进制照装），要在新版本里手动
+    `aproxy skill install` 一次。**用户 2026-11-29 定：不处理**——0.2.0 的 skill 本身也写了 0.1.0 的部分（2026-11-29 起 0.1.0
+    的文档单独放在 `references/0.1.0/`，迁移指南单独一个目录），装到 0.1.0 的机器上也查得到对应内容。
 
 ### W5 UI（Tauri 2，编进本体）
 - 接入真实数据（换掉演示数据）的架构、去留与分段另见 [w5-real-data](w5-real-data.md)（2026-11-19）。
@@ -477,7 +482,8 @@
   TRAFFIC_LIGHTS）；浅色、深色、拖动、双击缩放、⌘K、各页面都在 runner 上截图核对过。截图做法：交互工作流
   `macos-shell.yml` 的等待步骤代为 `screencapture`（经 SSH 起的进程没有屏幕录制权限），鼠标用 `cliclick`。
   同一轮修了最小宽度下三处各平台共有的问题（`cc752669`、`77224738`）。
-- 还没做：macOS 菜单栏的应用名显示为小写的 `aproxy`（裸二进制取进程名，打成 .app 才有 CFBundleName）；
+- 还没做：macOS 菜单栏的应用名显示为小写的 `aproxy`（裸二进制取进程名；之后 t17 按用户 2026-11-25 的决定生成
+  `~/Applications/aProxy.app`，从它打开时的名字待真机确认，见 TODO）；
   配置页显示的路径会被规范化成 `/private/tmp/...`，与实例页的 `/tmp/...` 不一致（家目录下的配置不受影响）；
   t15 合入后在 runner 上再截一轮，并在 Windows 上确认标题栏没有变化。
 - 2026-11-25 进展（三平台外观，规矩见记忆 desktop-window-chrome、desktop-screenshots）：
@@ -492,7 +498,13 @@
     Linux 打算 `GDK_SCALE=2`，Windows 200% 缩放待试。
   - 截图工作流定稿（还没做）：场景要覆盖每个细节页（需要演示模式能指定打开哪一页、哪个浮层）；完整图集强推到
     专门分支（单提交），README 典型图经 PR；改 main 的 `.github/` 前先告诉用户。
-  - Codex：t13（迁移）按审查 v27 修订、t15（macOS）按审查 v28 修订，2026-11-25 已续接执行。
+  - Codex：t13（迁移）按审查 v27 修订、t15（macOS）按审查 v28 修订，两份都已做完并挑进 master（2026-11-25，
+    `50268290`–`3ba6ffba`、`5b02e2d5`–`94911ac5`）。两个分支各自测过（Codex 报告 t13 两个变体各 1327 通过；t15 在
+    macOS arm64 上两个变体各 1317 通过、Windows 各 1314 通过），合在一起之后只看 CI。
+  - 截图（2026-11-25，`probe/screenshots`，run 45461577104）：三平台 × 17 场景 × 3 个变体各 51 张，尺寸统一
+    （Windows 1202×812、macOS 与 Linux 1200×780）。Windows 11 深色按钮区停在浅色的原因是窗口调用并发执行乱了序，
+    改成排队（`7d2a3bf0`）后 51 张逐张比对同色；Linux 标题栏九项实测全过；弹窗遮罩不再盖标题栏（`8a703fb7`）。
+    剩 macOS 截图时窗口不在前台（交通灯灰），`0115fe33` 已修，等下一轮确认后发布图集分支。
 
 ### W7 发布
 - 版本 0.2.0（是否先发预发布版待定）、CHANGELOG、README / docs / skill 同步、skill references 是否留存
@@ -531,7 +543,7 @@
 - 阶段 2，契约块：✓ B0 → ✓ B1 → ✓ B2 → ✓ B3 → ✓ B4 → ✓ **tag alpha.2**（2026-11-17）→ ✓ B5 → ✓ B6 → ✓ B7 → ✓ B8 → ✓ B9 → ✓ **tag alpha.3**（2026-11-19）→
   B10a → B10b、B10c → B10d → B11 与 W2c → ✓ **tag alpha.4**（2026-11-21，打在 cf8916b；Release 47 个资产，四个 crate 已在 crates.io）。B12（文档、skill、记忆）随各块。alpha.2 之后补跨版本强制安装
   的 CI 测试（TODO 的 W2b 一条）。
-- 阶段 3：W4 `aproxy skill`、W3 i18n、W5 界面接入真实数据（前端可提前对 §6 的形状做 mock 侧的工作）→ **tag beta.1**。
+- 阶段 3：W4 `aproxy skill`、W3 i18n、W5 界面接入真实数据（前端可提前对 §6 的形状做 mock 侧的工作）→ ✓ **tag beta.1**（2026-11-27，打在 b86f4afa）。
 - 阶段 4：W6 修复（含 restart 偶发、`install --from` 降级检查）、0.1.0 skill 支线的防护（W4 一节最后一条：skills 资产换名、
   npm 包内路径换、crate 不再带 `.claude/skills/`）、性能重测与优化（[perf-0.2.0](perf-0.2.0.md)）、文档与 README 截图、W7 撤回预发布措辞与重写 SECURITY.md →
   **tag rc.1** → **v0.2.0**（aproxy-envelope 同时发 0.2.0；aproxy-format 0.2.0 随后走 format-v* 线，见 TODO 的 envelope 一条）。
@@ -1311,3 +1323,29 @@
     都在拒绝警告的设置下通过（Linux 只编译，没有执行测试）。
   - **边界：** control 改动何时影响请求进程由 format 作者决定。扩展 API、实例卡片，以及相对模块与字体换代在各个真实 webview
     里的表现，归页面一侧。
+- **W7 — explicit settings/config migration after a 0.1.x reinstall.** `aproxy migrate --dry-run` previews the documented key moves; `aproxy migrate` backs up and validates each rewritten file. Current files, unrelated unknown keys and choices about formats or unbound credentials are not rewritten. Normal readers remain strict; legacy-file diagnostics point to preview rather than running it. With explicit paths, only those configurations are targeted; without paths, discovery uses aliases, the default config, declared directories and the home itself. Desired-state records and running instances are not migrated.
+  - **Verification:** The mixed-home CLI test checks byte-identical preview and originals, a real port-0 start/stop with the migrated alias, partial success and an idempotent rerun. See [the validation boundary](../memory/migration-validation-boundary.md).
+- **W8 — native macOS process support.** Supersedes the investigation baseline above. The watchdog, startup
+  waiter and installer distinguish a dead-but-unreaped process from a live one. Installation jurisdiction and
+  force-install stray reporting can read native executable paths; the frozen ledger and the rule that strays
+  are never killed are unchanged. See [Darwin exit evidence](../memory/darwin-exit-evidence.md).
+  - **Verified on arm64 macOS:** both workspace variants passed (1,317 passed, 0 failed, 12 ignored each),
+    as did both all-target Clippy gates. `--adopt` moved an outside instance into `bin/`, force-install restored
+    two instances and left an unregistered executable alive, and a mismatched marker protected a suspended process.
+  - **Other platforms:** both Windows suites passed (1,314 passed, 0 failed, 11 ignored each), as did desktop
+    and headless Clippy and the Linux cross-check. Native Linux also passed the force contract, raw-byte directory
+    containment and owned-child rollback tests.
+  - **Exit and identity:** closing IPC is not proof that an instance has released its port. A rolling stop waits
+    for positive exit evidence; an aged handoff file is kept on an unknown writer status unless a `.result`
+    marker proves PID reuse. Rollback can kill and reap its own Unix child. For a non-child on macOS, the
+    last start-time comparison and `kill(pid)` are separate calls; PID reuse between them is still possible.
+  - **Frozen force-install boundaries:** each home belongs to one OS user. Pre-confirmation cleanup treats an
+    unreadable creation time as an exited installer. In an unsupported writable home shared by users, one
+    installer could therefore delete another live user's `install/force/<pid>/` and its staged binary.
+    The final stray report also applies Linux's ` (deleted)` suffix normalization on macOS: a literal suffix
+    is omitted. Its lossy input can conflate non-Unicode directory names on filesystems that permit them;
+    this affects reporting, not which processes are killed. Ordinary install compares native path components.
+  - **Boundary:** workflow changes are proposals, not evidence of a hosted CI gate or an interactive desktop test.
+- **Instance launch provenance.** `start`, `restart` and `restore` accept `--reason` and `--note`. Status, the instance record and the log show the most recent launch; login, watchdog and rolling install carry their own reasons. The restore record and cross-version `__serve` arguments stay unchanged. This covers instance starts, not plugin execution.
+- **Desktop card launch provenance.** The window backend supplies the last start’s reason and display-scrubbed note for the sampled run. A waiting restore does not borrow the previous run’s explanation. See the [card contract](w5e-extensions.md#instance-launch-provenance).
+- **Static configuration chains.** `aproxy config show --chain` lists the available views. `overrides` shows the effective and shadowed layers, withheld credentials and per-instance keys; `formats` shows the declared stage order, decision candidates and retry segment. Both views use the file as it would start now, not a running instance or a format handshake. Text is localized; `--json` returns a single versioned document.

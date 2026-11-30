@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 
 message!(lock_open(path: &str, e: &str), en: "Cannot open installation lock {path}: {e}", zh: "安装锁 {path} 打开失败: {e}");
 
-message!(locked(path: &str, secs: u64), en: "Another process held installation lock {path} for {secs} seconds. Another installation may be changing bin.", zh: "安装锁 {path} 被别的进程持有，{secs} 秒内没有等到（另一个安装正在修改 bin/？）");
+message!(locked(path: &str, secs: u64), en: "Timed out after {secs} seconds waiting for installation lock {path}. Another installation may still be changing bin/.", zh: "安装锁 {path} 被别的进程持有，{secs} 秒内没有等到（另一个安装正在修改 bin/？）");
 
 message!(lock_failed(path: &str, e: &str), en: "Cannot acquire installation lock {path}: {e}", zh: "安装锁 {path} 加锁失败: {e}");
 
 message!(lock_task(e: &str), en: "The task waiting for the installation lock ended unexpectedly: {e}", zh: "等安装锁的任务异常结束: {e}");
 
-message!(jurisdiction(port: &str, dir: &str, image: &str), en: "The binary for the instance on port {port} is outside the installation directory ({dir}): {image}.\nUpgrade it through its original package manager, npm, or cargo, or run `aproxy install --adopt` to move it to the standard location.", zh: "实例 {port} 的二进制不在安装管辖目录（{dir}）下：{image}。\n\
-                 该实例由其他渠道安装（包管理器/npm/cargo），请用对应渠道升级，\
-                 或执行 `aproxy install --adopt` 显式收编到标准位置");
+message!(jurisdiction(port: &str, dir: &str, image: &str), en: "The binary for the instance on port {port} is outside the installation directory ({dir}): {image}.\nUpgrade it with the tool that installed it (for example npm or Cargo), or run `aproxy install --adopt` with that binary to install it in the standard location.", zh: "实例 {port} 的二进制不在安装管辖目录（{dir}）下：{image}。\n\
+                 该实例可能由其他渠道安装（包管理器/npm/cargo），请用对应渠道升级，\
+                 或用那个二进制执行 `aproxy install --adopt`，把它装到标准位置");
 
 message!(concurrent(target: &str, phase: InstallPhase, pid: u32, secs: u64), en: "Installation is already in progress (target {target}, phase {phase:?}, pid {pid}). Wait for it to finish, or, if interrupted, allow {secs} seconds for the record to expire.", zh: "已有安装进行中（target {target}，phase {phase:?}，pid {pid}）。\
              等待其完成，或确认其已中断后等待 {secs} 秒自动失效");
@@ -38,16 +38,16 @@ message!(both_missing(), en: "Both the staged binary and the --from source are m
 
 message!(takeover(e: &str), en: "The target version did not take over the installation ({e}); the instances and the binary in bin are unchanged.", zh: "目标版本没有接手安装（{e}）；实例与 bin 里的二进制都未改动");
 
-message!(prepare(e: &str), en: "PrepareSwap broadcast failed ({e}).\nStop the affected instances and retry the installation. They were not forcibly terminated to avoid a service interruption.", zh: "PrepareSwap 广播终失败（{e}）。\n\
-                 问题实例有隐患，处置指引：将其关闭后重试安装（不强杀——避免服务中断）");
+message!(prepare(e: &str), en: "Not all instances confirmed they were ready for the binary to be replaced ({e}).\nStop the affected instances and retry the installation. They were not forcibly terminated, to avoid interrupting service.", zh: "有实例没有确认已准备好替换二进制（{e}）。\n\
+                 请先停掉这些实例再重试安装（没有强制结束它们，以免中断服务）");
 
-message!(fresh(e: &str), en: "An instance started after the broadcast failed to acknowledge it: {e}", zh: "广播后新启实例 ACK 失败: {e}");
+message!(fresh(e: &str), en: "A newly started instance did not confirm it was ready for the binary to be replaced: {e}", zh: "新启动的实例没有确认已准备好替换二进制: {e}");
 
-message!(rolled_back(reason: &str, path: &str, pid: u32), en: "The new version failed to start ({reason}). The old binary {path} restored the instance with its original configuration (pid {pid}). Rolling restarts stopped; remaining instances are unchanged.", zh: "新版本启动失败（{reason}）；已用旧二进制 {path} 按原来的规格拉回实例（pid {pid}），\
-                 滚动已中止，其余实例未动");
+message!(rolled_back(reason: &str, path: &str, pid: u32), en: "The new version failed to start ({reason}). The old binary {path} brought the instance back (pid {pid}). Rolling restarts stopped; instances not yet reached are unchanged.", zh: "新版本启动失败（{reason}）；已用旧二进制 {path} 拉回实例（pid {pid}），\
+                 滚动已中止，尚未轮到的实例未动");
 
-message!(down(reason: &str, fallback_error: &str), en: "The new version failed to start ({reason}), and the old binary could not restore the instance ({fallback_error}). The instance is offline. Its desired state was retained; correct the cause and run `aproxy restore`.", zh: "新版本启动失败（{reason}），旧二进制拉回也失败（{fallback_error}）；\
-                 实例当前下线，期望状态记录已保留，排除原因后执行 `aproxy restore` 恢复");
+message!(down(reason: &str, fallback_error: &str), en: "The new version failed to start ({reason}), and the old binary could not restore the instance ({fallback_error}). The instance did not come back. Its desired-state record was kept; correct the cause and run `aproxy restore`.", zh: "新版本启动失败（{reason}），旧二进制拉回也失败（{fallback_error}）；\
+                 实例没有恢复，期望状态记录已保留，排除原因后执行 `aproxy restore` 恢复");
 
 message!(no_restore(port: &str), en: "The instance on port {port} has no desired-state record (it may be a foreground instance).", zh: "实例 {port} 没有期望状态记录（前台实例？）");
 
@@ -65,9 +65,9 @@ message!(no_fallback(), en: "No old binary is available.", zh: "没有可用的�
 
 message!(not_prepared(state: &aproxy_ipc::wire::InstanceState), en: "The instance did not enter the replacement phase (state {state:?})", zh: "实例没有进入更换阶段（状态 {state:?}）");
 
-message!(converge(port: &str, e: &str), en: "Restarting the instance on port {port} to obtain its acknowledgment failed: {e}", zh: "实例 {port} 收敛重启失败: {e}");
+message!(converge(port: &str, e: &str), en: "Could not restart the instance on port {port} to get its confirmation that the binary can be replaced: {e}", zh: "为让实例 {port} 确认可以替换二进制而重启它，重启失败: {e}");
 
-message!(unacked(unacked: &[String]), en: "Instances still have not acknowledged after retries and restarts: {unacked:?}", zh: "实例未表达（已按重试/restart 收敛）: {unacked:?}");
+message!(unacked(unacked: &[String]), en: "These instances still have not confirmed that the binary can be replaced, even after retries (and restarts where possible): {unacked:?}", zh: "重试（并在可行时重启）之后，这些实例仍未确认可以替换二进制: {unacked:?}");
 
 message!(rolling(port: &str, e: &str), en: "Rolling restart failed for the instance on port {port}: {e}", zh: "实例 {port} 滚动重启失败: {e}");
 

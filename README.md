@@ -14,7 +14,7 @@
 - **完全透传** —— 大音希声，大象无形。路径、查询、请求头原样转发；控制通道走独立命名管道，代理端口只做透传一件事。
 - **format 程序（可选）** —— 化而欲作，吾将镇之以无名之朴。请求、响应、重试的决定与心跳都可以交给外部 format 程序（一行 JSON 一问一答，任何能读写 stdin/stdout 的程序都行），多个程序按配置顺序串成一条链。本体只做编排，转换逻辑全部外置；官方的 `aproxy-format` 开箱即用：OpenAI Chat、OpenAI Responses 与 Anthropic Messages 之间的协议转换（**流式与非流式**），多 key 轮换与冷却，按模型的多渠道路由与故障切换，重试策略，按请求在真流式与无限重试之间选择。程序坏了有熔断：判断类程序被跳过，请求回到无限重试。
 - **守护进程** —— `aproxy start` 后台启动（按拉起规格分离子进程，关终端不掉；密钥只在拉起规格与期望状态记录里，不出现在实例与看护者的进程命令行上）；`status` / `stop` / `logs` / `restore` 全套实例管理。
-- **看门狗** —— 天网恢恢，疏而不失。全局看护进程自动重拉崩溃/挂死的实例（默认开启；实测 +2.4% 体积、+2.9MB 常驻、转发热路径零损耗）。身份按进程 ID + 创建时间核验，与二进制文件名无关。连续重拉失败不放弃：转入每 300 秒一次的慢速重试，直到实例起来或被 `aproxy stop` 删掉期望状态记录；重拉出的实例存活满 60 秒才清空之前的失败计数。每个扫描周期重读 settings，关掉 `watchdog.enabled` 即退出。macOS 暂不支持，见「平台支持」。
+- **看门狗** —— 天网恢恢，疏而不失。全局看护进程自动重拉崩溃/挂死的实例（默认开启；实测 +2.4% 体积、+2.9MB 常驻、转发热路径零损耗）。身份按进程 ID + 创建时间核验，与二进制文件名无关。连续重拉失败不放弃：转入每 300 秒一次的慢速重试，直到实例起来或被 `aproxy stop` 删掉期望状态记录；重拉出的实例存活满 60 秒才清空之前的失败计数。每个扫描周期重读 settings，关掉 `watchdog.enabled` 即退出。
 - **多开** —— 万物并育而不相害。每份 config.toml 一实例，端口各自独立，并存不扰。
 - **自愈** —— 复命曰常，知常曰明。崩溃/断电/系统重启后 `aproxy restore` 一键恢复，空清单静默成功——可配开机自启。实例的期望状态记录（拉起规格：配置文件、覆盖参数、钉住的端口、启动时的代理环境与 PATH、日志路径）只有 `stop` 删除；`restart` 中途失败也留着记录，修好原因后 `restore` 或看门狗可把它拉回。配置文件暂时找不到时记录同样保留。
 
@@ -49,15 +49,16 @@ curl -fsSL https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/scripts/
 - 已安装则不覆盖，升级走 `aproxy install`；sh 脚本需要 `sha256sum`、`shasum` 或 `openssl` 之一做 SHA256 校验。
 - Linux：glibc 过低或 musl 系统自动改用静态链接的 musl 产物；落位前先 `--version` 自检，gnu 产物在本机跑不起来会自动改拉 musl。
 - **两个变体**：每个平台都有带桌面界面的 desktop（`aproxy desktop` 打开窗口）与无界面的 headless 两个版本，代理与命令行完全相同；musl 只有 headless。Windows 与 macOS 装 desktop。Linux 上带界面的版本动态链接 GTK 与 WebKitGTK，缺库或库太旧时连 `--version` 都起不来，所以 sh 脚本先看本机：musl、glibc 低于 2.34、找不到 WebKitGTK 4.1（Debian/Ubuntu 的 `libwebkit2gtk-4.1-0`）的装 headless 并说明原因，带界面的版本下载后自检跑不起来（例如 WebKitGTK 低于 2.40）也改装 headless。要指定变体：sh 脚本加 `--variant desktop|headless`（或设 `APROXY_VARIANT`）；装好之后换变体用 `aproxy install --variant desktop`（或 `headless`）。
-- `irm | iex` 无法传参，PowerShell 脚本可用环境变量代替：`APROXY_PRE`、`APROXY_NO_SKILLS`、`APROXY_DL_PROXY`（下载代理，与上游请求代理无关）。
+- 首次安装最后把 `<home>/bin` 加进当前用户的 PATH，带界面的版本再建一个打开窗口的入口（Windows 开始菜单、macOS 的「应用程序」、Linux 的应用菜单）；不想改 PATH：sh 脚本加 `--no-path`，PowerShell 脚本加 `-NoPath`，或设 `APROXY_NO_PATH=1`。
+- `irm | iex` 无法传参，PowerShell 脚本可用环境变量代替：`APROXY_PRE`、`APROXY_NO_SKILLS`、`APROXY_DL_PROXY`（下载代理，与上游请求代理无关）、`APROXY_NO_PATH`。
 - Windows PowerShell 5.1 用 `-File` 本地运行 `install.ps1` 会解析失败（文件为 UTF-8 无 BOM）；请用上面的 `irm | iex`，或 `pwsh -File`。
 
-其他渠道（装好后可用 `aproxy install --adopt` 收编到标准位置）：
+其他渠道（装好后用 `aproxy install --adopt` 收编到标准位置：复制进 `<home>/bin`、加 PATH、建窗口入口，`--no-path` 与 `--no-shortcut` 分别跳过后两步）：
 
 ```sh
 npm install -g @meowo/aproxy@next            # 带桌面界面，按平台自动选二进制
 npm install -g @meowo/aproxy-headless@next   # 无界面（服务器、缺 WebKitGTK 的 Linux）；两个包都提供 aproxy 命令，只装其一
-cargo install aproxy --locked --version 0.2.0-alpha.2   # 源码编译，需 rustc 1.90+
+cargo install aproxy --locked --version 0.2.0-beta.1    # 源码编译，需 rustc 1.90+
 ```
 
 预发布发在 npm 的 `next` 标签，`latest` 标签留给正式版；cargo 不写版本号时也只取稳定版。0.2.0 现在只有预发布，所以上面的命令都带着标签或版本号（`@meowo/aproxy-headless` 的 `latest` 只是占位版本，不能用）。0.2.0 正式版发布后，去掉 `@next` 与 `--version` 即可。
@@ -70,10 +71,10 @@ cargo binstall aproxy --pkg-url '{ repo }/releases/download/v{ version }/{ name 
 
 手动下载：带界面的是 `aproxy-<target>[-v3]`，无界面的是 `aproxy-headless-<target>[-v3]`，Releases 页的 `.sha256` 与发布清单 `aproxy-manifest.json` 可供核对。npm 装的带界面版本在 Linux 上缺库起不来时，启动器会提示改装 `@meowo/aproxy-headless`。
 
-升级：`aproxy install`（在线下载链条自动滚动重启，逐实例无感；`--from <路径>` 本地安装、`--adopt` 收编既有安装）。
+升级：`aproxy install`（在线下载，替换二进制后逐个重启实例；`--from <路径>` 本地安装、`--adopt` 收编既有安装）。每个实例重启时给在途请求最多 10 秒收尾，更长的请求（长流式、还在等待重试的请求）会被中断。
 - **更新通道**：`install` 默认的 `latest` 在「通道」内取版本号最大者。当前是正式版则只取正式版（不会被带到预发布）；当前是预发布（如 alpha）则默认就在预发布通道；`--pre` 显式让预发布参与选择。只认 `vX.Y.Z` / `vX.Y.Z-(alpha|beta|rc).N`，按版本号而非创建时间比较，`format-v*` 与历史测试 tag 不参与。通道内没有更新版本时提示「已是最新」或「暂无可用版本」并保持现状，不会偷偷换通道。指定具体版本号（`aproxy install 0.2.0`）不受通道影响；低于当前版本的目标默认拒绝，需 `--allow-downgrade`；低于 0.2.0 的版本一律不装。
-- **从 0.1.x 升级**：0.1.x 与 0.2.0 起的版本互相控制不了对方的实例，0.1.x 的 `aproxy install` 装不上 0.2.0（下载后报 `--version 输出无版本号` 退出，什么都不改）。按 [CHANGELOG](CHANGELOG.md) 的「从 0.1.x 迁移」停掉实例、重新安装；0.2.0 现在只有预发布，重装时一键脚本要加 `--pre`，否则装回的还是 0.1.x。
-- **下载渠道与代理**：在线安装按 github → npm → cargo-binstall → cargo 的顺序尝试，settings.json 的 `update.download_chain` 可以调整次序、加镜像（url 模板）；下载走代理用 `--download-proxy <URL>` 或 settings.json 的 `update.download_proxy`，与上游请求代理无关。字段说明见 skill 文档 [settings-json.md](.claude/skills/aproxy-cli/references/latest/settings-json.md)。强制安装不读 settings.json，只用命令行的 `--download-proxy`（没给就走系统环境代理）。
+- **从 0.1.x 升级**：0.1.x 与 0.2.0 起的版本互相控制不了对方的实例，0.1.x 的 `aproxy install` 装不上 0.2.0（下载后报 `--version 输出无版本号` 退出，什么都不改）。按 [CHANGELOG](CHANGELOG.md) 的「从 0.1.x 迁移」停掉实例、重新安装，再用 `aproxy migrate` 把 settings.json 与配置文件转换成 0.2.0 的写法（先 `--dry-run` 预览，原文留 `.0.1.bak` 备份）；0.2.0 现在只有预发布，重装时一键脚本要加 `--pre`，否则装回的还是 0.1.x。
+- **下载渠道与代理**：在线安装按 github → npm → cargo-binstall → cargo 的顺序尝试，settings.json 的 `update.download_chain` 可以调整次序、加镜像（url 模板）；下载走代理用 `--download-proxy <URL>` 或 settings.json 的 `update.download_proxy`，与上游请求代理无关。字段说明见 skill 文档 [settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md)。强制安装不读 settings.json，只用命令行的 `--download-proxy`（没给就走系统环境代理）。
 - **变体**：升级保持已装的变体（`aproxy --version` 括号里的第一段）；`aproxy install --variant desktop|headless` 换变体，通道里没有更新的版本时重装当前版本的另一个变体。安装器不预先猜本机缺什么，只看下载下来的二进制自检（`--version`）能不能跑：没写 `--variant` 时，带界面的版本跑不起来（Linux 上多半是缺 WebKitGTK）就改装同一目标的 headless 并说明，Linux 上再不行换 musl 产物；写了 `--variant desktop` 就报错退出，什么都不改。`install --force` 也一样。
 - **失败回滚**：滚动重启时某个实例在新版本下起不来，`install` 会用旧二进制按同一份拉起规格把它拉回、中止滚动（其余实例不动）并以非零退出；排除原因后重新执行 `aproxy install` 继续。
 - **强制安装**：普通安装失败、卡住，或装着的版本坏到跑不起来时，用 `aproxy install --force [版本|latest]`（或 `--from <下载好的二进制>`）。它不走交接：按进程台账结束这个 home 下当前用户的全部 aproxy 进程，换上新二进制，再用新版本的 `restore` 按期望状态记录里的拉起规格拉回实例。这会立即中断所有经 aproxy 的在途请求，所以先确认（非交互环境加 `--yes`）。装着的版本连运行都不行时，手动下载新版本，执行 `<新版本> install --force --from <新版本>`。退出码：0 完成；10 一个进程都没结束、二进制没换；11 结束过进程、二进制没换（再执行一次即可）；12 二进制已换、有实例没回来（输出里按端口列出启动命令）。它不更新 skill 文档，之后执行 `aproxy install --skills-only`。
@@ -97,7 +98,7 @@ cargo build --release
 |---|---|
 | Windows（x64 / x86 / arm64） | 全功能 |
 | Linux（x86_64 / aarch64，glibc 与 musl） | 全功能；headless 的 gnu 产物要求 glibc ≥ 2.28，带界面的 gnu 产物要求 glibc ≥ 2.34 与 WebKitGTK ≥ 2.40（glibc 下限由发布流程构建时断言）；更低版本的 glibc 与 musl 系统使用静态链接的 musl 产物（只有 headless） |
-| macOS（Apple Silicon / Intel） | 提供预构建二进制，但未经真机验证；看门狗、`aproxy install` 与依赖进程查询的实例管理用到 Linux 专有接口（`/proc`），在 macOS 上不可用或退化（需真机补齐，欢迎贡献） |
+| macOS（Apple Silicon / Intel） | 全功能；每次提交都在 Apple Silicon 的 macOS 上跑全部测试，看门狗、安装升级与桌面窗口也在上面实测过。Intel 版交叉编译，没有在 Intel Mac 上运行过 |
 
 ## 起手
 
@@ -176,9 +177,45 @@ Codex 的 `stream_idle_timeout_ms` 默认 300000（5 分钟），按 SSE 事件�
 | Gemini CLI | 用 `GOOGLE_GEMINI_BASE_URL` 与 `GEMINI_API_KEY` 接入，结果正常（实测）。但它的流式请求不进保活通道，而它的响应头超时写死为 300 秒（新版更短），重试期加生成超过这个时长就会失败，没有配置可调 |
 | pi、OpenCode、Aider、Cline、Roo Code、Kimi CLI | 默认即可（只有按字节计时的超时）；OpenCode 1.18 起不要设 `timeout`，它限制的是含等待在内的整请求时长 |
 
-除 Claude Code、Codex、Gemini CLI 外，上表来自源码调研，未逐个实测。各客户端的调研版本、配置位置与依据见 skill 文档 [clients.md](.claude/skills/aproxy-cli/references/latest/clients.md)。
+除 Claude Code、Codex、Gemini CLI 外，上表来自源码调研，未逐个实测。各客户端的调研版本、配置位置与依据见 skill 文档 [clients.md](.agents/skills/aproxy-cli/references/latest/clients.md)。
 
 注意：请求体里 `"stream": false` 的普通请求没有保活通道（没有可注入心跳的响应流），首字节延迟等于完整生成时长，客户端需自行调大超时（Claude Code 为 `API_TIMEOUT_MS`）。
+
+## 给 agent 的 skill
+
+aProxy 随每个版本发布一组 skill（英文），给替你操作 aProxy 的 agent 读：
+
+- `aproxy-cli`：命令、配置、接入客户端、排障，以及从 0.1.x 迁到 0.2.x；
+- `aproxy-format`：配置与编写 format 程序；
+- `aproxy-audit-format`、`aproxy-audit-theme`、`aproxy-audit-extension`：判断第三方 format、主题、扩展是否安全；
+- `aproxy-contribute-security`：向本项目报告审查 skill 没覆盖到的危险信号。
+
+**随 aProxy 安装。** 安装与升级时，完整的 skill 装进 `<home>/skills/`（默认 `~/.aproxy/skills/`），与二进制同一版本。
+
+- `aproxy skill list`：列出已装的 skill 和它们的版本；
+- `aproxy skill show <名字> [文件]`：打印其中一个文件；
+- `aproxy skill install`：补装与当前二进制同版本的 skill；
+- 不想装：加 `--no-skills`，或在 settings.json 设 `update.skill_auto_update = false`。
+
+**指路 skill。** 装完完整的 skill 之后，aProxy 还会放一个很小的 skill `aproxy`，只写完整的 skill 在哪里，这样 agent 一提到 aProxy 就找得到文档。它放在两处：
+
+- `~/.agents/skills/aproxy/`：Claude Code 以外的大多数 agent 从这里读；
+- Claude Code 的 skills 目录：`~/.claude/skills/aproxy/`，设了绝对路径的 `CLAUDE_CONFIG_DIR` 时放在它下面。
+
+aProxy 只替换它自己写的那份，别人放的同名 skill 和链接都不动。home 不在默认位置时，这份副本会写明实际路径。不想要它：
+
+- `aproxy install` 或 `aproxy skill install` 加 `--no-agent-skills`；
+- 或在 settings.json 设 `update.agent_skills = false`；
+- 安装脚本加 `--no-agent-skills`（PowerShell 为 `-NoAgentSkills`），或设环境变量 `APROXY_NO_AGENT_SKILLS=1`。
+
+**用 npx 从仓库安装。** 没装 aProxy 时，也可以先用 [skills](https://www.npmjs.com/package/skills) 命令行把 skill 装给 agent：
+
+```sh
+npx skills add MoYeRanqianzhi/aProxy -g                     # 逐项询问装哪些 skill、装给哪些 agent
+npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # 只装一个
+```
+
+`-g` 装到用户级目录，不加则装进当前项目；`-y` 跳过询问。这样装的是仓库 main 分支上的版本，可能比你装的 aProxy 新或旧。装了 aProxy 之后，以 `<home>/skills/` 里与二进制同版本的那份为准，指路 skill 也会这样告诉 agent。npx 用链接把 `aproxy` 装给某个 agent 时，aProxy 安装不往链接里写，会为那个目录提示一行警告，安装照常完成。
 
 ## 命令
 
@@ -191,16 +228,20 @@ Codex 的 `stream_idle_timeout_ms` 默认 300000（5 分钟），按 SSE 事件�
 | `aproxy stop [PORT\|all\|别名]` | 停止实例；多实例必须指定端口、`all` 或别名；`--force` 立即强杀（不会被看门狗复活）；目标已崩溃时删掉它留下的期望状态记录 |
 | `aproxy restart [PORT\|all\|别名]` | 重启运行中的实例（只重启不启动；改配置生效用）；停旧实例前先预检新配置，不通过则旧实例保持运行；失败时记录保留，`restore` 或看门狗可拉回；`--force` 立即强杀重启；`--format all\|<名字>` 只重启 format 程序，实例与在途请求不受影响 |
 | `aproxy logs [PORT\|别名]` | 打印实例日志最近 200 行后退出；`-n N` 改行数，`-f` 持续跟随；不支持 `all` |
-| `aproxy restore` | 恢复崩溃/重启前在运行的实例（按期望状态记录）；配置文件暂时找不到时保留记录并说明；无实例则静默结束（开机自启友好） |
+| `aproxy restore` | 恢复崩溃/重启前在运行的实例（按期望状态记录）；配置文件暂时找不到时保留记录并说明；无实例则只打印一行提示、正常退出（开机自启友好） |
 | `aproxy alias add\|remove\|list` | 管理配置别名（存于 settings.json） |
 | `aproxy doctor` | 配置体检：settings.json 与每份配置都按 `start` 的规则检查，另查 home 与配置文件的权限、读不懂的记录；有 error 时以 3 结束 |
 | `aproxy find [关键字]` | 从配置目录发现全部配置；`--aliased/--unaliased --port PORT` 过滤 |
-| `aproxy config show\|get\|set\|unset` | 查看或修改配置：`show` 打印文件里写的值，`--effective` 连全局默认与内置默认一起打印并注明来源；`set`/`unset` 每次改一个键 |
+| `aproxy config show\|get\|set\|unset` | 查看或修改配置：`show` 打印文件里写的值，`--effective` 连全局默认与内置默认一起打印并注明来源，`--chain overrides|formats` 按链路展示每个值由哪一层设定、被盖住的值，或 format 程序在各阶段的执行顺序（只读文件、只列事实）；`set`/`unset` 每次改一个键 |
 | `aproxy settings show\|get\|set\|unset` | 查看或修改全局设置（`~/.aproxy/settings.json`）：别名、`defaults` 全局默认、看护者、日志、安装更新；settings.json 有错误时也能用，用来修复它 |
+| `aproxy migrate [路径...]` | 把 0.1.x 的 settings.json 与配置文件改写成 0.2.x 的写法；`--dry-run` 只预览，原文留 `<文件>.0.1.bak`，需要人决定的地方原样不动并列出 |
+| `aproxy skill list\|show\|install` | 查看或补装随版发布的 skill 文档（见「给 agent 的 skill」） |
 | `aproxy install [版本]` | 安装或升级（别名 `upgrade`），逐实例滚动重启，动第一个实例之前先预检；`--check` 只查询有没有新版本，`--variant` 换变体，`--force` 强制安装；见「入门」里的升级说明 |
 | `aproxy desktop` | 打开桌面界面（见下） |
 
 `start` 的参数：`<别名|路径>` 或 `--config <PATH>`（指定配置文件，多开用；两者等价）、`--listen-addr <ADDR>`、`--base-url <URL>`、`--proxy <URL>`、`--api-key <KEY|->`（只记录进这次启动的拉起规格，`restart`/`restore` 沿用，不写进 config.toml；`-` 表示从 stdin 读一行）、`--log-file <PATH>`、`--foreground`。不带命令的 `aproxy` 只打印帮助并以退出码 2 结束。
+
+`start`、`restart`、`restore` 还接受 `--note <文字>`：一行说明（至多 512 字节，不要写密钥），说清谁、为什么启动这个实例，例如 `aproxy restart 12346 --note "换上新的重试规则"`。它只属于这一次启动，记进实例日志，`aproxy status` 在 `Last start:` 一行显示（中文界面为「最近一次启动」）。不写时也会记下来由：手动的启动、重启、恢复，登录时恢复，看门狗在崩溃或卡死后重拉（附上一个进程的退出码），升级后重启（附新旧版本）。代插件启动时用 `--reason plugin` 标明。
 
 ## 桌面界面
 
@@ -210,7 +251,7 @@ Codex 的 `stream_idle_timeout_ms` 默认 300000（5 分钟），按 SSE 事件�
 - **主题与扩展**：在设置页可以装主题包（换颜色，可以带样式表、图片与字体）与扩展包（在窗口里运行的 JavaScript，可以加页面与面板、读写实例与配置）。包只从本地装：选一个 .zip 文件，或把 .zip 与解开的目录拖进窗口。扩展不在沙箱里，能做窗口能做的一切，所以安装之前窗口会把适用的风险逐条讲清（闭源、与 GitHub release 的摘要对不上、仓库星数很少、核对不了），每一条都要你确认。拿不准时，先让你的 agent 用随 aProxy 发布的审查 skill（`aproxy-audit-extension`、`aproxy-audit-theme`）审一遍。自己写主题或扩展：见 [docs/extensions.md](docs/extensions.md)（英文）。
 - Windows 需要 Microsoft Edge WebView2 运行时（Windows 11 自带，Windows 10 没有时按提示安装）。从终端运行时命令立即返回，窗口独立运行。
 - Linux 需要图形会话与 WebKitGTK 4.1（2.40 或更新）。带界面的版本动态链接 WebKitGTK，缺这些库时整个程序都起不来（连 `aproxy --version` 也不行），没有图形界面的机器请用无界面的 headless 版本——一键安装脚本与 `aproxy install` 在缺库的机器上会自动装它；musl 构建只有 headless 版本。
-- macOS 的带界面版本只保证编得过，窗口未经真机验证（和整个 macOS 支持一样，见「平台支持」）。
+- macOS 保留系统的红黄绿三个窗口按钮，页面一直延伸到标题栏里。
 - 同一个 home 只开一个窗口，再次运行会提示已经在运行。
 - headless 版本（`aproxy --version` 括号里的第一段是 `headless`）没有界面，运行 `aproxy desktop` 会说明怎样换装带界面的版本（`aproxy install --variant desktop`）。
 
@@ -235,7 +276,7 @@ aproxy alias list
 
 ## 开机自启（可选）
 
-任务计划程序创建「登录时运行」任务，操作指向 `aproxy.exe`，参数 `restore`。之前在运行的实例自动恢复；之前全关了则静默结束，无副作用。
+任务计划程序创建「登录时运行」任务，操作指向 `aproxy.exe`，参数 `restore`。之前在运行的实例自动恢复；之前全关了则只打印一行提示、正常退出，无副作用。
 
 ## 配置文件
 
@@ -244,7 +285,7 @@ aproxy alias list
 ```toml
 base_url = "https://api.anthropic.com"   # 上游地址
 listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分配；首次拿到的端口会被钉住，重启/恢复回到同一端口）
-# api_key = "sk-..."                     # 快捷鉴权（等效覆盖 Authorization: Bearer）
+# api_key = "sk-..."                     # 快捷鉴权（同时覆盖 Authorization: Bearer 与 x-api-key）
 # proxy = "http://127.0.0.1:7890"        # 上游经代理转发（支持 socks5，可配用户名密码）
 # extra_headers / override_headers       # 追加/覆盖请求头（表：extra_headers = { "x-title" = "..." }）
 # max_request_mb = 128                   # 请求体上限（MB；0 = 不设限。未设时取 settings.json 的 defaults.max_request_mb）
@@ -288,7 +329,7 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 `spool/<pid>-<短哈希>/`（磁盘缓存临时文件，每个实例进程一个目录；实例停止时删掉，崩溃留下的由下一个启动的实例或看门狗清理）、
 `settings.json`（整个 home 的程序状态：`aliases`、`default_config`、`config_dirs`，`defaults`（config.toml 键的全局默认），以及 `watchdog`、`logs`、`instances`、`update` 各段；`ui` 段保留不用，桌面界面的偏好存在 `desktop/` 下）。
 
-`settings.json` 由 `aproxy settings show|get|set|unset` 读写（键是点号路径，例如 `watchdog.enabled`、`defaults.max_request_mb`）；也可以 `aproxy alias add|remove` 与 `aproxy settings set|unset default_config` 改各自的键。手工编辑只在文件无法解析时作为兜底：它被严格解析，不认识的键、类型不对的值都是错误，此时 `status`、`stop`、`install` 会按内置默认运行并告警（别名不可用），其余命令以退出码 3 结束并打印修法。`defaults` 里的凭据（`api_key`、密钥头、代理口令）只随它的目标继承：实例的 `base_url`/`proxy` 指向别处时不会带上它，`aproxy config show --effective` 会列出被扣下的项。字段说明见 skill 文档 [settings-json.md](.claude/skills/aproxy-cli/references/latest/settings-json.md)。
+`settings.json` 由 `aproxy settings show|get|set|unset` 读写（键是点号路径，例如 `watchdog.enabled`、`defaults.max_request_mb`）；也可以 `aproxy alias add|remove` 与 `aproxy settings set|unset default_config` 改各自的键。手工编辑只在文件无法解析时作为兜底：它被严格解析，不认识的键、类型不对的值都是错误，此时 `status`、`stop`、`install` 会按内置默认运行并告警（别名不可用），其余命令以退出码 3 结束并打印修法。`defaults` 里的凭据（`api_key`、密钥头、代理口令）只随它的目标继承：实例的 `base_url`/`proxy` 指向别处时不会带上它，`aproxy config show --effective` 会列出被扣下的项。字段说明见 skill 文档 [settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md)。
 
 ### 保活（SSE 心跳）
 
@@ -404,14 +445,14 @@ aproxy-format translate --from anthropic_messages --to openai_chat < request.jso
 - **Chat 与 Responses 路径上的心跳只是传输层保活**：`heartbeat` 角色在这两种协议上原样保留 aProxy 的心跳字节（SSE 注释），不造事件，所以连接不会断，但喂不住按事件计时的客户端看门狗。Anthropic Messages 路径上发的是原生的 `ping` 事件。
 - 多个 worker 各记各的状态，所以 `keys` 与 `adaptive` 要配 `pool_max = 1`、`worker_idle_secs = 0`；实例重启后冷却与判断记录从头开始。
 
-协议的逐字段说明、各角色配置文件的写法、怎样自己写一个 format 程序，见 skill 文档 [aproxy-format](.claude/skills/aproxy-format/SKILL.md)；`[[format]]` 在 aProxy 一侧的全部行为见 [config-toml.md](.claude/skills/aproxy-cli/references/latest/config-toml.md)。
+协议的逐字段说明、各角色配置文件的写法、怎样自己写一个 format 程序，见 skill 文档 [aproxy-format](.agents/skills/aproxy-format/SKILL.md)；`[[format]]` 在 aProxy 一侧的全部行为见 [config-toml.md](.agents/skills/aproxy-cli/references/latest/config-toml.md)。
 
 ### 入站来源校验
 
 代理默认只服务本机 CLI 类客户端，并对网页类来源设防（详见 [SECURITY.md](SECURITY.md)）：
 
-- **Host**（防 DNS 重绑定）：监听回环地址时，只放行 `localhost` / `127.0.0.1` / `[::1]` 与监听地址自身的主机名；`allowed_hosts` 的条目在此基础上**追加**（忽略端口、不区分大小写）。监听非回环地址且 `allowed_hosts` 为空时不做 Host 校验。
-- **Origin**：任何携带 `Origin` 头的请求默认拒绝（只有浏览器、Electron/WebView 类客户端会发），除非精确匹配 `allowed_origins`（不区分大小写，忽略末尾 `/`）；与监听地址无关。
+- **Host**（防 DNS 重绑定）：监听回环地址时，只放行 `localhost` / `127.0.0.1` / `[::1]` 与监听地址自身的主机名；`allowed_hosts` 的条目在此基础上**追加**（忽略端口、不区分大小写）。监听非回环地址且 `allowed_hosts` 为空时不做 Host 校验；这时网页可借 DNS 重绑定访问代理，对外监听时请把客户端访问用的主机名写进 `allowed_hosts`。
+- **Origin**：任何携带 `Origin` 头的请求默认拒绝（只有浏览器、Electron/WebView 类客户端会发），除非精确匹配 `allowed_origins`（不区分大小写，忽略末尾 `/`）；浏览器从别的站点发来、不带 `Origin` 的请求（`Sec-Fetch-Site` 为 `same-site` 或 `cross-site`）同样拒绝。与监听地址无关。
 - 两项都可写 `"*"` 关闭；`[]` 等同未配置。每实例的 `config.toml` 与 settings.json 的 `defaults.allowed_hosts`/`defaults.allowed_origins` 均可配置（toml 优先）。
 - 被拒请求在本地返回 **403**，错误文案点名对应配置项；它从未转发上游、不注入 `api_key`、不进入重试，对被放行的请求无任何影响。
 - 受影响的客户端：Cherry Studio、Open WebUI 等会发 `Origin` 的应用，需把其 Origin 加入 `allowed_origins`。Claude Code 等 CLI 客户端不发 `Origin`、Host 为 `127.0.0.1:端口`，不受影响。

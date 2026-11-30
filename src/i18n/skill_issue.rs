@@ -5,7 +5,7 @@ message!(damaged(), en: "Installed skills do not match the manifest. Run aproxy 
 
 message!(absent(), en: "Skills are not installed. Run aproxy skill install.", zh: "未安装 skill，请执行 aproxy skill install");
 
-message!(legacy(), en: "Installed skills have no manifest. Run aproxy skill install to update them.", zh: "已安装的 skill 没有清单，请执行 aproxy skill install 更新");
+message!(legacy(), en: "Installed skills have no manifest. Move skills/ aside, then run aproxy skill install.", zh: "已安装的 skill 没有清单；请先移走 skills/，再执行 aproxy skill install");
 
 message!(unknown_file(), en: "The skill or file name is not in the manifest.", zh: "skill 名或文件名不在清单中");
 
@@ -15,9 +15,9 @@ message!(lock_links(), en: "The skill lock file has other hard links.", zh: "ski
 
 message!(busy(), en: "Another process is installing skills. Try again later.", zh: "另一个进程正在安装 skill，请稍后重试");
 
-message!(workspace_key(), en: "The skill workspace credentials are invalid. Move skills/ aside and run aproxy skill install.", zh: "skill 工作区凭据无效；请移走 skills/ 后执行 aproxy skill install");
+message!(workspace_key(), en: "aProxy could not confirm that the temporary skill directory belongs to its skill installer. Move skills/ aside and run aproxy skill install.", zh: "无法确认 skill 的临时目录属于 aproxy 的 skill 安装程序；请移走 skills/ 后执行 aproxy skill install");
 
-message!(workspace_contents(), en: "Unexpected files in the skill workspace.", zh: "skill 工作区内容异常");
+message!(workspace_contents(), en: "The temporary skill directory contains unexpected files. Move skills/ aside and run aproxy skill install.", zh: "skill 的临时目录里有意外的文件；请移走 skills/ 后执行 aproxy skill install");
 
 message!(manifest(), en: "Invalid skill manifest.", zh: "skill 清单无效");
 
@@ -74,7 +74,7 @@ pub enum Issue {
     Damaged,
     /// 未安装 skill，请执行 aproxy skill install。
     Absent,
-    /// 已安装的 skill 没有清单，请执行 aproxy skill install 更新。
+    /// 已安装的 skill 没有清单；请先移走 skills/，再执行 aproxy skill install。
     Legacy,
     /// skill 名或文件名不在清单中。
     UnknownFile,

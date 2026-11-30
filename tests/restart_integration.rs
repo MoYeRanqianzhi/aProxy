@@ -237,7 +237,17 @@ fn spawn_daemon_with(home: &TestHome, exe: &Path, cfg: &Path) -> ChildGuard {
 /// 启动看护者（扫描周期 1s，只看得到隔离主目录的 run/），stdout 落文件供断言它的处置
 /// 日志。先打开 settings 里的开关：看护者每个周期都读它，关着就退出
 fn spawn_watchdog(home: &TestHome, exe: &Path, log: &Path) -> ChildGuard {
-    home.enable_watchdog();
+    spawn_watchdog_with_settings(home, exe, log, r#"{"watchdog": {"enabled": true}}"#)
+}
+
+/// 拉起看护者前写好完整的 settings.json，其中必须打开看护者开关。
+fn spawn_watchdog_with_settings(
+    home: &TestHome,
+    exe: &Path,
+    log: &Path,
+    settings: &str,
+) -> ChildGuard {
+    home.settings(settings);
     let out = std::fs::File::create(log).unwrap();
     ChildGuard(
         home.watchdog_cmd_with(exe)
@@ -408,7 +418,7 @@ fn restart_all_skips_failed_instance_and_exits_nonzero() {
         "有成有败时应以 5 退出: {stderr}"
     );
     assert!(
-        stderr.contains("Restart failed for 1 of 2 instances"),
+        stderr.contains("Restart failed for 1 of the 2 instances attempted."),
         "应汇总失败实例: {stderr}"
     );
     let a = ipc_ping_in_dir(&rt, port_a, home).expect("A 应已重启并运行");
@@ -585,7 +595,7 @@ fn release_asset_named_instance_is_adopted_respawned_and_force_stoppable() {
         "重拉应沿用看护者自身镜像（资产名）: {}",
         image.display()
     );
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     assert!(
         !live.instance.start.is_empty(),
         "新实例应登记启动标记（身份锚点）"
@@ -628,6 +638,83 @@ fn release_asset_named_instance_is_adopted_respawned_and_force_stoppable() {
         "看护者应按「已被停止」摘除看护；日志:\n{}",
         read_text(&wd_log)
     );
+}
+
+/// 更换看护者后保留慢速重试，但已明确停止的实例不可被再拉起。
+#[test]
+fn replacement_watchdog_keeps_slow_retries() {
+    let ports = [free_port(), free_port()];
+    let h = TestHome::new();
+    let home = h.path();
+    let exe = built_exe();
+    let rt = runtime();
+    let log = home.join("first-watchdog.log");
+    let configs = ports.map(|p| home.join(format!("{p}.toml")));
+    let mut children = ports
+        .iter()
+        .zip(&configs)
+        .map(|(&p, cfg)| {
+            write_cfg(cfg, &format!("127.0.0.1:{p}"));
+            h.stop_on_drop(p);
+            let child = spawn_daemon_with(&h, &exe, cfg);
+            assert!(wait_daemon_ready(&rt, p, home));
+            child
+        })
+        .collect::<Vec<_>>();
+    // 看护者启动时读取 settings，首次重读前就可能处理死亡事件，重拉上限须在拉起前写好。
+    let mut first = spawn_watchdog_with_settings(
+        &h,
+        &exe,
+        &log,
+        r#"{"watchdog":{"enabled":true,"max_restarts":1}}"#,
+    );
+    assert!(
+        wait_for(Duration::from_secs(15), || ports.iter().all(|p| {
+            log_has(&log, &["Watchdog adopted instance", &p.to_string()])
+        })),
+        "{}",
+        read_text(&log)
+    );
+    for (child, cfg) in children.iter_mut().zip(&configs) {
+        std::fs::remove_file(cfg).unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+    }
+    let path = aproxy::watchdog::record_path_in(&home.join("run"));
+    let read = || serde_json::from_str::<serde_json::Value>(&read_text(&path)).unwrap_or_default();
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            read()["pending_retries"]
+                .as_array()
+                .is_some_and(|p| p.len() == 2)
+        }),
+        "{}\n{}",
+        read_text(&log),
+        read_text(&path)
+    );
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let stop = run_cli(&h, &exe, &["stop", &ports[1].to_string()]);
+    assert!(stop.status.success(), "{stop:?}");
+    for (p, cfg) in ports.iter().zip(&configs) {
+        write_cfg(cfg, &format!("127.0.0.1:{p}"));
+    }
+    // 不必真的等 300 秒；只拨快已经持久化的重试时刻，接任者走真实到期路径。
+    let mut record = read();
+    for retry in record["pending_retries"].as_array_mut().unwrap() {
+        assert!(retry["retry_at"].as_u64().unwrap() > aproxy::watchdog::now_millis() + 60_000);
+        retry["retry_at"] = aproxy::watchdog::now_millis().into();
+    }
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let log = home.join("next-watchdog.log");
+    let _second = spawn_watchdog(&h, &exe, &log);
+    assert!(
+        wait_daemon_ready(&rt, ports[0], home),
+        "{}",
+        read_text(&log)
+    );
+    assert!(!has_restore(home, ports[1]));
+    assert!(ipc_ping_in_dir(&rt, ports[1], home).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -733,8 +820,12 @@ fn watchdog_respawn_with_port_zero_returns_to_the_same_port() {
         read_text(&wd_log)
     );
 
+    // 直接 __serve 的交接文件不带启动说明，与旧拉起方相同。
+    let direct = ipc_ping_in_dir(&rt, port_1, home).unwrap().instance;
+    assert_eq!(direct.launch_reason, "unknown");
+    assert!(direct.launch_note.is_empty());
     daemon.0.kill().unwrap();
-    daemon.0.wait().report_exit().unwrap();
+    let exit = daemon.0.wait().report_exit().unwrap();
     let mut port_2 = 0u16;
     assert!(
         wait_for(Duration::from_secs(20), || {
@@ -750,6 +841,14 @@ fn watchdog_respawn_with_port_zero_returns_to_the_same_port() {
         read_text(&wd_log)
     );
     test_home.stop_on_drop(port_2);
+    let relaunched = ipc_ping_in_dir(&rt, port_2, home).unwrap().instance;
+    assert_eq!(relaunched.launch_reason, "watchdog");
+    let expected = if cfg!(windows) {
+        format!("previous process exited with code {}", exit.code().unwrap())
+    } else {
+        "previous process exited".into()
+    };
+    assert_eq!(relaunched.launch_note, expected);
     assert_eq!(port_1, port_2, "端口 0 的实例重拉后应回到钉住的端口");
     assert_eq!(
         restore_ports(home),
@@ -1697,7 +1796,11 @@ fn stop_idle_only_stops_instances_that_are_idle_long_enough() {
 
 /// 在 `endpoint` 上冒充一个只懂别的协议版本的实例：读一行请求，回一行 `reply`，循环。
 /// 在调用方的运行时里跑，随运行时结束。
-async fn answer_every_request_with(endpoint: String, reply: &'static str) {
+async fn answer_every_request_with(
+    endpoint: String,
+    reply: &'static str,
+    ready: tokio::sync::oneshot::Sender<()>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     async fn serve<S>(stream: S, reply: &str)
     where
@@ -1717,6 +1820,7 @@ async fn answer_every_request_with(endpoint: String, reply: &'static str) {
             .first_pipe_instance(true)
             .create(&endpoint)
             .expect("建冒充端点失败");
+        let _ = ready.send(());
         loop {
             server.connect().await.expect("等待连接失败");
             let connected = std::mem::replace(
@@ -1731,10 +1835,88 @@ async fn answer_every_request_with(endpoint: String, reply: &'static str) {
     #[cfg(unix)]
     {
         let listener = tokio::net::UnixListener::bind(&endpoint).expect("建冒充端点失败");
+        let _ = ready.send(());
         loop {
             let (stream, _) = listener.accept().await.expect("等待连接失败");
             serve(stream, reply).await;
         }
+    }
+}
+
+/// 启动前的 IPC 拒绝与不可信应答都不能触发强制终止、删除期望记录或读取旧日志。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incompatible_ping_refuses_targeted_commands_and_preserves_restore() {
+    for (reply, reason) in [
+        (r#"{"v":2,"ok":true}"#, "the reply could not be trusted"),
+        (
+            r#"{"v":1,"ok":false,"error":{"code":"unknown_op","message":"ping"}}"#,
+            "ping rejected: unknown_op",
+        ),
+        (
+            r#"{"v":2,"ok":false,"error":{"code":"unsupported_version","message":"v2","details":{"supported":[2]}}}"#,
+            "ping rejected: unsupported_version",
+        ),
+    ] {
+        // Windows 上中止任务后，IOCP 仍可能持有管道句柄；每种应答用独立的 home 和端点。
+        let home = TestHome::new();
+        let run = home.path().join("run");
+        let cfg = home.path().join("target.toml");
+        let log = home.path().join("old.log");
+        std::fs::write(&log, "old log").unwrap();
+        let port = free_port();
+        let p = port.to_string();
+        write_cfg(&cfg, &format!("127.0.0.1:{port}"));
+        let spec = aproxy::spec::capture(Some(&cfg), Default::default(), &log);
+        aproxy::spec::write_restore_in(&run, &p, &spec).unwrap();
+        let path = aproxy::spec::restore_path_in(&run, &p);
+        let before = std::fs::read(&path).unwrap();
+        let record = aproxy::daemon::InstanceRecord {
+            pid: u32::MAX,
+            start: String::new(),
+            instance_id: "disk".into(),
+            version: "0.2.0".into(),
+            listen_addr: format!("127.0.0.1:{port}"),
+            config_path: Some(cfg.display().to_string()),
+            base_url: String::new(),
+            started_at: 1,
+            log_path: Some(log.display().to_string()),
+            foreground: false,
+            launch_reason: String::new(),
+            launch_note: String::new(),
+        };
+        aproxy::daemon::write_instance_file_in(&run, &record).unwrap();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let endpoint = aproxy::daemon::endpoint_for_in(&run, &p);
+        let server = tokio::spawn(answer_every_request_with(endpoint.clone(), reply, ready));
+        started.await.unwrap();
+        for target in [p.as_str(), cfg.to_str().unwrap()] {
+            for mut args in [
+                vec!["stop", target],
+                vec!["stop", target, "--force"],
+                vec!["restart", target],
+                vec!["restart", target, "--format", "all"],
+            ] {
+                args.push("--json");
+                let out = run_cli(&home, &built_exe(), &args);
+                assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+                let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                let error = &doc["results"][0]["error"];
+                assert_eq!(error["code"], "instance_incompatible", "{doc}");
+                assert_eq!(
+                    error["details"],
+                    serde_json::json!({"port":port,"reason":reason})
+                );
+            }
+            let out = run_cli(&home, &built_exe(), &["logs", target]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(text(&out.stderr).contains("its reply could not be accepted"));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        #[cfg(unix)]
+        std::fs::remove_file(endpoint).unwrap();
     }
 }
 
@@ -1784,10 +1966,15 @@ fn enumeration_tells_the_four_kinds_of_instance_apart() {
         r#"{"schema":2,"shape":"new"}"#,
     )
     .unwrap();
+    let (ready, started) = tokio::sync::oneshot::channel();
     rt.spawn(answer_every_request_with(
         aproxy::daemon::endpoint_for_in(&run_dir, &alien_port.to_string()),
         r#"{"v":2,"ok":false,"error":{"code":"unsupported_version","message":"this instance speaks v2","details":{"supported":[2]}}}"#,
+        ready,
     ));
+    // 冒充端点绑定之后才发就绪信号。Unix 上端点是 run 目录里的 socket 文件，要等它建好
+    // 再记下「清点前」的文件列表，否则这个文件会被当成清点建出来的
+    rt.block_on(started).unwrap();
 
     // down：只剩一份期望状态记录，配置文件已经不在
     let down_port = free_port();
@@ -1805,19 +1992,7 @@ fn enumeration_tells_the_four_kinds_of_instance_apart() {
         names
     };
     let before = listing(&run_dir);
-    // 冒充端点在另一个任务里建：等它建好再清点
-    let mut found = rt.block_on(enumerate_in(home));
-    for _ in 0..50 {
-        if found
-            .instances
-            .iter()
-            .any(|item| item.liveness == Liveness::Incompatible)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        found = rt.block_on(enumerate_in(home));
-    }
+    let found = rt.block_on(enumerate_in(home));
     assert_eq!(listing(&run_dir), before, "清点不删、不建任何文件");
 
     let of = |port: u16| {

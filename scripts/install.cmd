@@ -1,5 +1,5 @@
 @echo off
-rem aProxy bootstrap installer (cmd fallback, English-only output).
+rem aProxy bootstrap installer (cmd fallback).
 rem
 rem WHY ASCII: cmd parses batch files with the active OEM code page; UTF-8
 rem Chinese comments/strings get mis-tokenized even after `chcp 65001`
@@ -24,6 +24,9 @@ rem Env:
 rem   APROXY_HOME       root dir (default %USERPROFILE%\.aproxy); a value of only
 rem                     spaces counts as unset, any other must be an absolute path
 rem   APROXY_NO_SKILLS  1 = skip skill docs
+rem   APROXY_NO_AGENT_SKILLS  1 = do not copy the small pointer skill
+rem                     aproxy/SKILL.md into ~/.agents/skills and Claude Code's
+rem                     skills dir (the full skill docs are still placed)
 rem   APROXY_PRE        1 = same as --pre
 rem
 rem First install only - upgrades are managed by `aproxy install`.
@@ -127,7 +130,18 @@ if not defined TAG (
 )
 echo Installing aProxy %TAG%
 
-set "ASSET=aproxy-x86_64-pc-windows-msvc.exe"
+rem A WOW or emulated shell reports its own architecture in PROCESSOR_ARCHITECTURE.
+rem Baseline names are also the names used by the single-variant 0.1.x releases.
+set "ARCH=!PROCESSOR_ARCHITEW6432!"
+if not defined ARCH set "ARCH=!PROCESSOR_ARCHITECTURE!"
+set "ASSET="
+if /i "!ARCH!"=="AMD64" set "ASSET=aproxy-x86_64-pc-windows-msvc.exe"
+if /i "!ARCH!"=="x86" set "ASSET=aproxy-i686-pc-windows-msvc.exe"
+if /i "!ARCH!"=="ARM64" set "ASSET=aproxy-aarch64-pc-windows-msvc.exe"
+if defined ASSET goto :asset_selected
+echo Cannot recognize this machine's processor architecture ^(!ARCH!^). Nothing was installed. 1>&2
+exit /b 1
+:asset_selected
 set "BASE=https://github.com/%REPO%/releases/download/%TAG%"
 
 rem ---- The home will hold plaintext keys, logs and cached request bodies, so
@@ -157,7 +171,8 @@ mkdir "%TMP_DIR%" 2>nul
 
 rem ---- Download binary + verify + place ----
 echo Downloading %ASSET% ...
-powershell -NoProfile -Command "try { Invoke-WebRequest -Uri '%BASE%/%ASSET%' -OutFile '%TMP_DIR%\aproxy.exe' -UserAgent '%UA%' } catch { exit 1 }"
+powershell -NoProfile -Command "try { Invoke-WebRequest -Uri '%BASE%/%ASSET%' -OutFile '%TMP_DIR%\aproxy.exe' -UserAgent '%UA%' } catch { if ($env:TAG -like 'v0.1.*' -and $_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { exit 2 }; exit 1 }"
+if errorlevel 2 goto :legacy_asset_unavailable
 if errorlevel 1 (
     echo Download failed 1>&2
     rd /s /q "%TMP_DIR%" 2>nul
@@ -181,6 +196,11 @@ if /i not "%ACTUAL%"=="%EXPECTED%" (
     exit /b 1
 )
 
+rem A matching checksum does not establish that this machine can run the image.
+"!TMP_DIR!\aproxy.exe" --version <nul >nul 2>nul
+if errorlevel 1 goto :cannot_run
+if not errorlevel 0 goto :cannot_run
+
 move /y "%TMP_DIR%\aproxy.exe" "%BIN_DIR%\aproxy.exe" >nul
 
 rem No fallback entry script (aproxy.bat) here: this script only does first
@@ -195,11 +215,18 @@ if errorlevel 1 (
     echo Skill docs download failed - skipped ^(does not affect the install; retry later via aproxy install --skills-only^)
     goto :done
 )
-powershell -NoProfile -Command "try { $e = (Get-Content '%TMP_DIR%\aproxy-skills.zip.sha256' -Raw).Trim().Split(' ')[0].ToLower(); $ok = $false; try { $h = certutil -hashfile '%TMP_DIR%\aproxy-skills.zip' SHA256 | Select-String -Pattern '^[0-9a-f]+$'; if ($h -and $h.Matches[0].Value.ToLower() -eq $e) { $ok = $true } } catch {}; if (-not $ok) { exit 1 }; Expand-Archive '%TMP_DIR%\aproxy-skills.zip' '%SKILLS_DIR%' -Force; Write-Host ('Skill docs placed at ' + '%SKILLS_DIR%') } catch { exit 1 }"
+powershell -NoProfile -Command "try { $e = (Get-Content '%TMP_DIR%\aproxy-skills.zip.sha256' -Raw).Trim().Split(' ')[0].ToLower(); $ok = $false; try { $h = certutil -hashfile '%TMP_DIR%\aproxy-skills.zip' SHA256 | Select-String -Pattern '^[0-9a-f]+$'; if ($h -and $h.Matches[0].Value.ToLower() -eq $e) { $ok = $true } } catch {}; if (-not $ok) { exit 1 }; Expand-Archive '%TMP_DIR%\aproxy-skills.zip' '%SKILLS_DIR%' -Force -ErrorAction Stop; Write-Host ('Skill docs placed at ' + '%SKILLS_DIR%') } catch { exit 1 }"
 if errorlevel 1 (
     echo Skill docs verify/extract failed - skipped ^(does not affect the install^)
     goto :done
 )
+
+rem Only the pointer is integrated here; keep cmd's PATH and shortcuts unchanged.
+if not exist "!SKILLS_DIR!\aproxy\SKILL.md" goto :done
+set "AGENT_SKILLS_ARG="
+if "!APROXY_NO_AGENT_SKILLS!"=="1" set "AGENT_SKILLS_ARG=--no-agent-skills"
+set "APROXY_HOME=!HOME_DIR!"
+"!BIN_DIR!\aproxy.exe" install --adopt --integrate-only --no-path --no-shortcut !AGENT_SKILLS_ARG! <nul
 
 :done
 rd /s /q "%TMP_DIR%" 2>nul
@@ -218,3 +245,13 @@ echo   aproxy start    ^(or full path "%BIN_DIR%\aproxy.exe" start^)
 echo Status: aproxy status    Upgrade: aproxy install
 endlocal
 exit /b 0
+
+:legacy_asset_unavailable
+echo v0.1.x has no release for this architecture ^(!ARCH!^). Nothing was installed. 1>&2
+goto :staging_failed
+
+:cannot_run
+echo The downloaded aproxy cannot run on this machine ^(!ASSET!^). Nothing was installed. 1>&2
+:staging_failed
+rd /s /q "!TMP_DIR!" 2>nul
+exit /b 1

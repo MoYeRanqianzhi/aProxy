@@ -32,7 +32,7 @@ const MIN_GLIBC = '2.28';
 const DESKTOP_MIN_GLIBC = '2.34';
 const HEADLESS_HINT = [
   '改装无界面的 headless 版本（代理与命令行完全相同，只是没有 aproxy desktop 窗口）：',
-  '  npm uninstall -g @meowo/aproxy && npm install -g @meowo/aproxy-headless',
+  `  npm uninstall -g @meowo/aproxy && npm install -g @meowo/aproxy-headless@${PKG.version}`,
   '想留着带界面的版本，就装上 WebKitGTK 2.40+（Debian / Ubuntu：sudo apt install libwebkit2gtk-4.1-0），',
   '它还需要 glibc ' + DESKTOP_MIN_GLIBC + ' 或更新。',
 ].join('\n');

@@ -2,7 +2,7 @@
 //! （计划定调）。关键机制：跟随 `~/.npmrc` 的 registry 配置——配了
 //! npmmirror 的用户自动走镜像，这是「npm 更大概率可用」的机制化落地。
 //!
-//! 数据流：拉包元数据（各版本 tarball URL 与 dist.integrity sha512）→
+//! 数据流：拉包元数据（各版本的 tarball URL、dist.integrity 或 dist.shasum）→
 //! 下载 tgz → tar.gz 解包提取产物（二进制在平台包 `bin/`，skill 在主包）。
 
 use super::issue::Issue;
@@ -75,12 +75,12 @@ fn registry_from_npmrc() -> String {
         .unwrap_or(default)
 }
 
-/// registry 元数据：指定版本的 tarball URL + integrity（base64 编码的
-/// sha512）。
+/// registry 元数据：tarball URL、首选的 base64 SHA-512 与旧镜像提供的十六进制 SHA-1。
 #[derive(Debug)]
 struct TarballMeta {
     url: String,
     integrity_sha512: Option<String>,
+    shasum: Option<String>,
 }
 
 /// 拉包元数据。`artifact` 决定查主包（skill）还是平台包（二进制）。
@@ -125,6 +125,7 @@ async fn fetch_meta(ctx: &DownloadCtx, artifact: Artifact) -> Result<TarballMeta
     Ok(TarballMeta {
         url: tarball,
         integrity_sha512: integrity,
+        shasum: version_meta["dist"]["shasum"].as_str().map(String::from),
     })
 }
 
@@ -241,34 +242,42 @@ pub async fn latest_version(
     ctx: &DownloadCtx,
     channel: super::Channel,
 ) -> Result<Option<String>, Issue> {
-    let registry = registry_from_npmrc();
-    let url = format!("{registry}/@meowo/aproxy");
-    let resp = ctx
-        .client
-        .get(&url)
-        .header("Accept", "application/vnd.npm.install-v1+json")
-        .send()
-        .await
-        .map_err(|e| Issue::RegistryRequest {
-            registry: registry.to_string(),
-            e: e.to_string(),
-        })?
-        .error_for_status()
-        .map_err(|e| Issue::RegistryMain {
-            registry: registry.to_string(),
-            e: e.to_string(),
-        })?;
-    let meta: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| Issue::RegistryJson { e: e.to_string() })?;
-    if !meta["dist-tags"].is_object() {
-        return Err(Issue::Tags);
+    // 选版早于 fetch_artifact，也可能向终端转交原始 registry 与请求诊断。
+    let result: Result<_, Issue> = async {
+        let registry = registry_from_npmrc();
+        let url = format!("{registry}/@meowo/aproxy");
+        let resp = ctx
+            .client
+            .get(&url)
+            .header("Accept", "application/vnd.npm.install-v1+json")
+            .send()
+            .await
+            .map_err(|e| Issue::RegistryRequest {
+                registry: registry.to_string(),
+                e: e.to_string(),
+            })?
+            .error_for_status()
+            .map_err(|e| Issue::RegistryMain {
+                registry: registry.to_string(),
+                e: e.to_string(),
+            })?;
+        let meta: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| Issue::RegistryJson { e: e.to_string() })?;
+        if !meta["dist-tags"].is_object() {
+            return Err(Issue::Tags);
+        }
+        Ok(pick_from_dist_tags(&meta["dist-tags"], channel))
     }
-    Ok(pick_from_dist_tags(&meta["dist-tags"], channel))
+    .await;
+    result.map_err(|mut issue| {
+        issue.scrub(&super::scrub_url);
+        issue
+    })
 }
 
-/// npm 通道获取：元数据 → tgz 下载 + integrity 强校验 → 解包提取产物。
+/// npm 通道获取：元数据 → 下载 tgz，按可用的摘要校验后再提取产物。
 pub async fn fetch(
     ctx: &DownloadCtx,
     artifact: Artifact,
@@ -278,26 +287,40 @@ pub async fn fetch(
     let tgz_dest = dest.with_extension("tgz");
     let result = async {
         download_to(&ctx.client, &meta.url, &tgz_dest, artifact).await?;
-        // integrity（sha512）强校验
+        // 有 integrity 就必须验它；字段坏了也不能悄悄降级到 SHA-1。
         if let Some(integrity) = &meta.integrity_sha512 {
             let Some(encoded) = integrity.strip_prefix("sha512-") else {
                 return Err(Issue::Integrity {
-                    integrity: integrity.to_string(),
+                    integrity: integrity.clone(),
                 }
                 .into());
             };
             let expected = b64_decode(encoded)?;
             let data = std::fs::read(&tgz_dest).map_err(|e| Issue::TgzRead { e: e.to_string() })?;
-            use sha2::Digest;
-            let mut h = sha2::Sha512::new();
-            h.update(&data);
-            let actual: Vec<u8> = h.finalize().iter().copied().collect();
-            if expected != actual {
+            let actual = ring::digest::digest(&ring::digest::SHA512, &data);
+            if expected != actual.as_ref() {
                 return Err(crate::install::InstallFailure::because(
                     "install_checksum_mismatch",
                     Issue::Sha512.into(),
                 ));
             }
+        } else if let Some(expected) = &meta.shasum {
+            let data = std::fs::read(&tgz_dest).map_err(|e| Issue::TgzRead { e: e.to_string() })?;
+            // SHA-1 仅为旧 registry 的文件完整性证据，不是另一份信任锚。
+            let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &data);
+            let actual: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            if !expected.eq_ignore_ascii_case(&actual) {
+                return Err(crate::install::InstallFailure::because(
+                    "install_checksum_mismatch",
+                    Issue::Checksum {
+                        expected: expected.clone(),
+                        actual,
+                    }
+                    .into(),
+                ));
+            }
+        } else {
+            super::warn_unverified(ctx, artifact, "npm");
         }
         // 平台包只提供二进制；skill 从主包提取整个 zip，留给清单解包器核对。
         match artifact {

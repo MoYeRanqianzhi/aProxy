@@ -69,6 +69,12 @@ crate::message!(forward_default_unguarded(), en: "The default delivery is forwar
 crate::message!(forward_response_buffered(), en: "The default delivery is forward and the chain has a response program; that layer gathers each response, so those responses are not streamed. Declare stream instead where the program supports it.", zh: "默认投递方式为 forward，且处理链含有 response 程序；该层会收集完整响应，因此这些响应不会流式传送。如果程序支持，请改为声明 stream。");
 
 reasons! {
+    LegacyConfig,
+        en: "Preview the 0.1.x changes with `aproxy migrate --dry-run`, then run `aproxy migrate`.",
+        zh: "运行 `aproxy migrate --dry-run` 预览 0.1.x 文件的改动，确认后运行 `aproxy migrate`。";
+    LegacyConfigPath { path: String },
+        en: "Preview the 0.1.x changes with `aproxy migrate --dry-run {path}`, then run `aproxy migrate {path}`.",
+        zh: "运行 `aproxy migrate --dry-run {path}` 预览 0.1.x 文件的改动，确认后运行 `aproxy migrate {path}`。";
     AlwaysTrigger,
         en: "keepalive.trigger = \"always\" cannot be set in the config file: it would break non-streaming clients. Only a format can ask for it, per request",
         zh: "配置文件不能设置 keepalive.trigger = \"always\"，否则非流式客户端无法工作。只有 format 才能按请求指定此值";
@@ -235,16 +241,16 @@ reasons! {
         en: "a number is read as a port",
         zh: "别名不能是纯数字（会与端口号解析冲突）";
     AliasAll,
-        en: "it is a reserved target of stop and status",
-        zh: "\"all\" 是 stop 的保留目标（停止全部实例）";
+        en: "`all` is reserved: `aproxy stop all` and `aproxy restart all` select every instance",
+        zh: "\"all\" 是 stop 与 restart 的保留目标（选中全部实例）";
     AliasIdle,
-        en: "it is a reserved target of stop and status",
-        zh: "\"idle\" 是 stop/status 的保留目标（空闲实例筛选）";
+        en: "`idle` is reserved: `aproxy stop idle` and `aproxy restart idle` select idle instances, and `aproxy status --idle` lists them",
+        zh: "\"idle\" 是 stop 与 restart 的保留目标（选中空闲实例，可用 `aproxy status --idle` 列出）";
     AliasDefault,
-        en: "it is reserved for the default config",
+        en: "`default` is reserved: it refers to the default configuration file",
         zh: "\"default\" 指代默认配置文件（settings 的 default_config），是保留字";
     AliasTypo,
-        en: "it is reserved for the default config",
+        en: "`defult` is reserved because it is a common misspelling of `default`",
         zh: "\"defult\" 是 \"default\" 的常见笔误，两者都保留以免混淆";
     AliasReserved { why: Nested },
         en: "{why}",
@@ -331,7 +337,7 @@ reasons! {
         en: "config file cannot be read: {error}",
         zh: "无法读取配置文件：{error}";
     FilePermissions { who: String },
-        en: "the group or others can access this file ({who})",
+        en: "other users can access this file ({who})",
         zh: "同组或其他用户可以访问此文件（{who}）";
     SharedPort { port: u16, files: String },
         en: "port {port} is also used by {files}; these configs cannot run at the same time",
@@ -340,10 +346,10 @@ reasons! {
         en: "{message} (alias {aliases})",
         zh: "{message}（别名 {aliases}）";
     OwnedHome { who: String },
-        en: "the group or others can access the home ({who}); aproxy tightens it on its next write",
-        zh: "同组或其他用户可以访问主目录（{who}）；aproxy 将在下次写入时收紧权限";
+        en: "other users can access the aProxy home directory ({who}); aProxy will try to restrict its permissions the next time it writes there",
+        zh: "同组或其他用户可以访问主目录（{who}）；aproxy 会在下次写入时尝试收紧权限";
     OtherHome { who: String },
-        en: "the group or others can access the home ({who}); it belongs to another user, so aproxy leaves it alone",
+        en: "other users can access the aProxy home directory ({who}); it belongs to another user, so aProxy leaves it alone",
         zh: "同组或其他用户可以访问主目录（{who}）；目录属于其他用户，aproxy 不会修改其权限";
     ExposedKey { addr: String },
         en: "listen_addr {addr} is not a loopback address: any host that can reach this port can use the proxy, and the API key it injects",

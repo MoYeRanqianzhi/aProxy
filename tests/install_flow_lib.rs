@@ -16,6 +16,73 @@ use std::time::{Duration, Instant};
 /// 所有 live 测试。
 static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// 同时看到残留现场的两个安装者至多有一个接管；旧副本也不能再覆盖归属。
+#[test]
+fn stale_install_state_has_exactly_one_successor() {
+    use aproxy::install::state::{self, InstallSource, InstallState};
+    let home = TestHome::new();
+    let path = home.path();
+    let mut old = InstallState::new_marking("0.2.0-beta.1", InstallSource::From);
+    old.installer_pid = 0;
+    let mut old = state::create_new_in(path, old).unwrap();
+    let start = std::sync::Barrier::new(3);
+    let (left, right) = std::thread::scope(|scope| {
+        let claim = |target| {
+            start.wait();
+            state::create_new_in(path, InstallState::new_marking(target, InstallSource::From))
+        };
+        let left = scope.spawn(move || claim("0.2.0-rc.1"));
+        let right = scope.spawn(move || claim("0.2.0-rc.2"));
+        start.wait();
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let actual = state::load_in(path).unwrap();
+    assert_ne!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
+    let claimed = match (left, right) {
+        (Ok(claimed), Err(other)) | (Err(other), Ok(claimed)) => {
+            assert_eq!(other.code, "install_in_progress");
+            claimed
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(actual, claimed);
+    assert_eq!(
+        state::write_in(path, &mut old).unwrap_err().code,
+        "install_in_progress"
+    );
+    assert_eq!(
+        state::remove_in(path, &old).unwrap_err().code,
+        "install_in_progress"
+    );
+    assert_eq!(state::load_in(path).unwrap(), claimed);
+}
+
+/// 同版本的旧 staging 文件仍被占用时，只等短暂的共享冲突。
+#[cfg(windows)]
+#[test]
+fn staged_copy_retries_a_windows_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = TestHome::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let staging = aproxy::install::staging::staging_dir_in(h.path(), version);
+    std::fs::create_dir_all(&staging).unwrap();
+    let target = staging.join(aproxy::install::staging::binary_name());
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&target)
+        .unwrap();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        aproxy::install::staging::stage_from_in(h.path(), Path::new(common::APROXY), version)
+    });
+    assert_eq!(result.unwrap().path, target);
+}
+
 /// Windows 接力交棒：continue_install 返回 `HandedOver` 时状态文件**留给
 /// 接棒者**继续完成，命令返回 ≠ 完成——轮询等待其收敛（接棒者要做完整
 /// 交换 + 滚动重启，窗口给足 90s）。此前测试在交棒返回后立即断言状态
@@ -23,7 +90,7 @@ static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// alpha.12 / alpha.15 两次发版被它卡住 Release 的 test 门禁（留档预警
 /// 应验后才定位到真正根因：不是超时竞态，是 HandedOver 语义未被测试跟上）。
 async fn wait_handed_over_done(home: &std::path::Path, exit: &aproxy::install::flow::FlowExit) {
-    if matches!(exit, aproxy::install::flow::FlowExit::HandedOver) {
+    if matches!(exit, aproxy::install::flow::FlowExit::HandedOver { .. }) {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         while aproxy::install::state::state_path_in(home).exists() {
             if std::time::Instant::now() > deadline {
@@ -119,12 +186,12 @@ async fn continue_from_restarting_reclaims_instance() {
     state.installer_pid = u32::MAX - 7; // 不存在的 pid（原安装者已死）
     state.updated_at =
         aproxy::watchdog::now_secs().saturating_sub(aproxy::install::state::STALE_AFTER_SECS + 60);
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let t0 = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(60),
-        aproxy::install::flow::continue_install(home, &run_dir, None),
+        aproxy::install::flow::continue_install(home, &run_dir, None, true),
     )
     .await;
     match result {
@@ -263,11 +330,11 @@ async fn continue_from_swapping_with_live_instance_redoes_swap() {
     state.installer_pid = u32::MAX - 7;
     state.updated_at =
         aproxy::watchdog::now_secs().saturating_sub(aproxy::install::state::STALE_AFTER_SECS + 60);
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let result = tokio::time::timeout(
         Duration::from_secs(90),
-        aproxy::install::flow::continue_install(home, &run_dir, None),
+        aproxy::install::flow::continue_install(home, &run_dir, None, true),
     )
     .await;
     if result.is_err() {
@@ -354,9 +421,9 @@ async fn crash_during_downloading_redownloads() {
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::fs::write(&staged, b"truncated").unwrap();
     let state = crash_state(InstallPhase::Downloading, &from, Some(&staged));
-    aproxy::install::state::write_in(home, &mut state.clone()).unwrap();
+    aproxy::install::state::create_new_in(home, state.clone()).unwrap();
 
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("downloading 中断续作应完成");
     assert!(
@@ -402,9 +469,9 @@ async fn crash_during_swapping_recovers_from_staging() {
     }
     let mut state = crash_state(InstallPhase::Swapping, &from, Some(&staged));
     state.old_path = Some(old.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("swapping 空窗续作应完成");
     // 终态：bin 恢复可用、半截的临时名被清掉、旧二进制在 cleaning 删除（无实例无镜像锁）
@@ -438,9 +505,9 @@ async fn crash_after_swap_finishes_tail() {
     std::fs::write(&old, b"old-binary").unwrap();
     let mut state = crash_state(InstallPhase::Swapped, &from, None);
     state.old_path = Some(old.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("swapped 残留续作应完成");
     assert!(bin_works(home));
@@ -459,7 +526,7 @@ async fn corrupted_state_file_is_handled_cleanly() {
     std::fs::create_dir_all(state.parent().unwrap()).unwrap();
     std::fs::write(&state, "{corrupted").unwrap();
     // 静默退出：无残留、无 panic（库层返回 Ok——无有效状态即无事发生）
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("损坏状态文件应被静默处置");
 }
@@ -474,7 +541,7 @@ async fn without_state_only_an_expired_announcement_is_removed() {
     let run_dir = home.join("run");
     let active =
         aproxy::install::announce::Announcer::create(home, &run_dir).expect("宣告创建失败");
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("没有状态文件时续作应静默完成");
     assert!(
@@ -488,7 +555,7 @@ async fn without_state_only_an_expired_announcement_is_removed() {
         // 16 个零字节：安装者 pid 0、心跳停在 1970 年——崩溃留下的过期宣告
         std::fs::write(&file, [0u8; 16]).unwrap();
         assert!(aproxy::install::announce::read(home, &run_dir).is_some());
-        aproxy::install::flow::continue_install(home, &run_dir, None)
+        aproxy::install::flow::continue_install(home, &run_dir, None, true)
             .await
             .expect("没有状态文件时续作应静默完成");
         assert!(!file.exists(), "过期的宣告应已删掉");
@@ -519,9 +586,9 @@ async fn crash_during_cleaning_resumes_without_backward_move() {
     std::fs::write(&old, b"old-binary-residual").unwrap();
     let mut state = crash_state(InstallPhase::Cleaning, &from, None);
     state.old_path = Some(old.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("cleaning 残留续作应完成");
     assert!(bin_works(home));
@@ -537,8 +604,8 @@ async fn done_residue_is_cleared() {
     let run_dir = home.join("run");
     std::fs::create_dir_all(&run_dir).unwrap();
     let state = crash_state(InstallPhase::Done, &usable_from(home), None);
-    aproxy::install::state::write_in(home, &mut state.clone()).unwrap();
-    aproxy::install::flow::continue_install(home, &run_dir, None)
+    aproxy::install::state::create_new_in(home, state.clone()).unwrap();
+    aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("done 残留应被清理");
     assert!(!aproxy::install::state::state_path_in(home).exists());
@@ -565,10 +632,10 @@ async fn only_the_named_successor_takes_over_a_live_install() {
     state.phase = InstallPhase::Downloaded;
     state.from_path = Some(from.display().to_string());
     state.staged_path = Some(staged.display().to_string());
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     for handover_from in [None, Some(u32::MAX - 3)] {
-        let err = aproxy::install::flow::continue_install(home, &run_dir, handover_from)
+        let err = aproxy::install::flow::continue_install(home, &run_dir, handover_from, true)
             .await
             .expect_err("未被指名的续作不得接手");
         assert!(
@@ -583,10 +650,14 @@ async fn only_the_named_successor_takes_over_a_live_install() {
         "拒绝时不得改动现场"
     );
 
-    let exit = aproxy::install::flow::continue_install(home, &run_dir, Some(std::process::id()))
-        .await
-        .expect("指名的接手者应接手并完成");
-    assert!(matches!(exit, aproxy::install::flow::FlowExit::Completed));
+    let exit =
+        aproxy::install::flow::continue_install(home, &run_dir, Some(std::process::id()), true)
+            .await
+            .expect("指名的接手者应接手并完成");
+    assert!(matches!(
+        exit,
+        aproxy::install::flow::FlowExit::Completed(_)
+    ));
     assert!(!aproxy::install::state::state_path_in(home).exists());
     assert!(bin_works(home));
 }
@@ -663,6 +734,63 @@ fn start_instance(
     (port, cfg, child)
 }
 
+/// 广播期间新启动的实例也要滚动，不能停在 swap 阶段。
+#[tokio::test(flavor = "current_thread")]
+async fn install_restarts_instances_discovered_during_broadcast() {
+    use aproxy::install::state::{self, OBSERVER, Observer};
+    use std::{cell::RefCell, rc::Rc};
+    thread_local! {
+        static HOME: RefCell<Option<Rc<TestHome>>> = const { RefCell::new(None) };
+        static LATE: RefCell<Option<(u16, u32)>> = const { RefCell::new(None) };
+    }
+    let _serial = LIVE_TEST_LOCK.lock().await;
+    let h = Rc::new(live_home());
+    let home = h.path();
+    let run_dir = home.join("run");
+    let bin = aproxy::install::swap::bin_path_in(home);
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::copy(common::APROXY, &bin).unwrap();
+    make_exec(&bin);
+    let (_first, _, _child) = start_instance(&h, &bin, "first");
+    let staged =
+        aproxy::install::staging::stage_from_in(home, &bin, env!("CARGO_PKG_VERSION")).unwrap();
+    let mut install = crash_state(InstallPhase::Downloaded, &bin, Some(&staged.path));
+    install.target_version = env!("CARGO_PKG_VERSION").into();
+    let install = state::create_new_in(home, install).unwrap();
+    HOME.replace(Some(h.clone()));
+    let result = OBSERVER
+        .scope(
+            Observer {
+                id: (std::process::id(), aproxy::watchdog::now_millis()),
+                state: |state| {
+                    if state.phase == InstallPhase::Broadcasting
+                        && let Some(h) = HOME.take()
+                    {
+                        let bin = aproxy::install::swap::bin_path_in(h.path());
+                        let (port, _, child) = start_instance(&h, &bin, "late");
+                        LATE.replace(Some((port, child.id())));
+                    }
+                },
+                progress: |_, _| {},
+            },
+            aproxy::install::flow::continue_install(
+                home,
+                &run_dir,
+                Some(install.installer_pid),
+                true,
+            ),
+        )
+        .await;
+    HOME.take();
+    result.unwrap();
+    let (port, original_pid) = LATE.take().unwrap();
+    let info = aproxy::daemon::ipc_ping_in(&run_dir, &port.to_string())
+        .await
+        .unwrap();
+    assert_eq!(info.state, aproxy::daemon::InstanceState::Serving);
+    assert_ne!(info.instance.pid, original_pid);
+}
+
 /// 模拟 swap 之后的现场：运行中的规范 bin 改名为一个唯一的旧二进制名（Windows
 /// 允许 rename 运行中镜像；unix 同理），bin 换成 `new_bin` 的内容。返回旧路径。
 fn simulate_swap(home: &Path, new_bin: impl FnOnce(&Path)) -> std::path::PathBuf {
@@ -702,7 +830,7 @@ fn swapped_state(home: &Path, port: u16, old: &Path, bin: &Path) {
     state.installer_pid = u32::MAX - 7;
     state.updated_at =
         aproxy::watchdog::now_secs().saturating_sub(aproxy::install::state::STALE_AFTER_SECS + 60);
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 }
 
 /// `port` 的期望状态记录里的拉起规格；没有记录时为 None
@@ -713,8 +841,7 @@ fn restore_spec_of(run_dir: &Path, port: u16) -> Option<aproxy::spec::InstanceSp
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
-    norm(a) == norm(b)
+    a.canonicalize().unwrap() == b.canonicalize().unwrap()
 }
 
 /// 「新二进制拉不起实例」的两种形态：
@@ -760,7 +887,7 @@ async fn rollback_case(kind: BrokenNew) {
 
     let err = tokio::time::timeout(
         Duration::from_secs(90),
-        aproxy::install::flow::continue_install(home, &run_dir, None),
+        aproxy::install::flow::continue_install(home, &run_dir, None, true),
     )
     .await
     .expect("续作不应挂死")
@@ -817,7 +944,7 @@ async fn rollback_case(kind: BrokenNew) {
     );
 
     // 自动续作不再重试：原地拒绝且不碰实例
-    let err2 = aproxy::install::flow::continue_install(home, &run_dir, None)
+    let err2 = aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect_err("halted 后续作应拒绝");
     assert!(matches!(
@@ -889,7 +1016,7 @@ async fn rolling_restart_skips_a_port_stopped_during_the_install() {
         }
         drop(lock);
     };
-    let install = aproxy::install::flow::continue_install(home, &run_dir, None);
+    let install = aproxy::install::flow::continue_install(home, &run_dir, None, true);
     tokio::time::timeout(Duration::from_secs(90), async {
         tokio::try_join!(install, async {
             observe.await;
@@ -903,6 +1030,9 @@ async fn rolling_restart_skips_a_port_stopped_during_the_install() {
         .await
         .unwrap();
     assert_ne!(info.instance.pid, child.id());
+    assert_eq!(info.instance.launch_reason, "upgrade");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(info.instance.launch_note, format!("{version} -> {version}"));
     assert!(same_path(
         &aproxy::process::process_image_path(info.instance.pid).unwrap(),
         &bin
@@ -939,12 +1069,15 @@ async fn halted_failure_is_cleaned_up_when_the_fleet_already_runs_the_target() {
     state.last_error = Some("核验时找不到实例".into());
     state.instance_snapshot = vec![port.to_string()];
     state.installer_pid = u32::MAX - 7;
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
-    let exit = aproxy::install::flow::continue_install(home, &run_dir, None)
+    let exit = aproxy::install::flow::continue_install(home, &run_dir, None, true)
         .await
         .expect("实例已在目标上，续作应收尾而不是拒绝");
-    assert!(matches!(exit, aproxy::install::flow::FlowExit::Completed));
+    assert!(matches!(
+        exit,
+        aproxy::install::flow::FlowExit::Completed(_)
+    ));
     assert!(
         aproxy::install::state::load_in(home).is_none(),
         "失败现场应已清除"
@@ -1008,7 +1141,7 @@ async fn rolling_restart_keeps_restore_when_rollback_also_fails() {
 
     let err = tokio::time::timeout(
         Duration::from_secs(90),
-        aproxy::install::flow::continue_install(home, &run_dir, None),
+        aproxy::install::flow::continue_install(home, &run_dir, None, true),
     )
     .await
     .expect("续作不应挂死")
@@ -1082,11 +1215,11 @@ async fn continue_restores_instance_stopped_mid_restart() {
     make_exec(&staged);
     let mut state = crash_state(InstallPhase::Swapping, &bin, Some(&staged));
     state.instance_snapshot = vec![port.to_string()];
-    aproxy::install::state::write_in(home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(home, state).unwrap();
 
     let exit = tokio::time::timeout(
         Duration::from_secs(120),
-        aproxy::install::flow::continue_install(home, &run_dir, None),
+        aproxy::install::flow::continue_install(home, &run_dir, None, true),
     )
     .await
     .expect("续作不应挂死")

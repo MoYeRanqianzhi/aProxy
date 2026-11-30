@@ -3,7 +3,7 @@ use crate::install::{InstallFailure, reason::Cause};
 use aproxy_ipc::{i18n::Lang, message};
 use serde::{Deserialize, Serialize};
 
-// 渠道标识、版本、路径和外部诊断均以文字存储。渲染只借用；skill 故障落盘前逐参数去除 URL。
+// 渠道标识、版本、路径和外部诊断均以文字存储。渲染只借用；下载故障落盘前逐参数去除 URL。
 macro_rules! phrase {
     ($l:ident,(),$en:literal,$zh:literal)=>{{message!(sentence(),en:$en,zh:$zh);sentence($l).to_owned()}};
     ($l:ident,($($v:ident:$t:ident),+),$en:literal,$zh:literal)=>{{message!(sentence($($v:&str),+),en:$en,zh:$zh);sentence($l,$($v),+)}};
@@ -39,7 +39,7 @@ Client { e: String }, en: "Could not build the HTTP client: {e}", zh: "HTTP 客�
 Request { e: String }, en: "Request failed: {e}", zh: "请求失败: {e}";
 Http { status: String }, en: "HTTP {status}", zh: "HTTP {status}";
 Create { path: String, e: String }, en: "Could not create {path}: {e}", zh: "{path} 创建失败: {e}";
-Limit, en: "Document download exceeds the size limit.", zh: "文档下载大小超限";
+Limit, en: "The documentation download exceeds the size limit.", zh: "文档下载大小超限";
 Interrupted { e: String }, en: "Download interrupted: {e}", zh: "下载中断: {e}";
 Write { e: String }, en: "Write failed: {e}", zh: "写入失败: {e}";
 Flush { e: String }, en: "Flush failed: {e}", zh: "flush 失败: {e}";

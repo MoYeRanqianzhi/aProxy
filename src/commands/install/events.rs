@@ -1,5 +1,8 @@
 //! 普通安装的逐行事件。从任务里的状态通知和交棒后的同一份落盘状态取数，不从日志猜测进度。
-use aproxy::install::state::{InstallPhase, InstallState, OBSERVER, Observer};
+use aproxy::install::{
+    skills::AgentSkills,
+    state::{InstallPhase, InstallState, OBSERVER, Observer},
+};
 use serde_json::json;
 use std::{cell::RefCell, collections::BTreeSet, future::Future, path::Path};
 
@@ -80,13 +83,23 @@ pub(super) fn take_outcome(home: &Path) -> Result<bool, aproxy::install::Install
     let state: InstallState = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     observe(&state);
     std::fs::remove_file(path).map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(state.phase == InstallPhase::Done && state.report_to == Some(id))
+}
+
+/// 收编只在镜像落位并完成交接后报告用户环境，其他安装结果的形状不变。
+pub(super) fn adopted(steps: &super::integration::Steps, agents: &AgentSkills) {
+    let _ = STREAM.try_with(|s| super::super::print_doc(json!({"event":"result","outcome":"installed","version":s.borrow().version,"integration":steps,"agent_skills":super::agent_skills_json(agents)})));
 }
 
 /// 最后一行只在失败时带 error，message 与同一路径给人读的首行一致。
-pub(super) fn result(outcome: &str, error: Option<(&aproxy::install::InstallFailure, &str)>) {
+pub(super) fn result(
+    outcome: &str,
+    error: Option<(&aproxy::install::InstallFailure, &str)>,
+    agents: Option<&AgentSkills>,
+) {
     let _ = STREAM.try_with(|s| {
-        let mut doc = json!({"event":"result","outcome":outcome,"version":s.borrow().version});
+        let mut doc = json!({"event":"result","outcome":outcome,"version":s.borrow().version,
+            "agent_skills":super::agent_skills_json(agents.unwrap_or(&AgentSkills::default()))});
         if let Some((e, msg)) = error {
             doc["error"] = json!({"code":e.code,"message":msg,"details":e.details});
         }

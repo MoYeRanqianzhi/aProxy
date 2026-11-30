@@ -264,6 +264,7 @@ pub fn builtin_value() -> Value {
             "download_chain": null,
             "download_proxy": null,
             "skill_auto_update": d.skill_auto_update,
+            "agent_skills": d.agent_skills,
         },
         "ui": {},
     })

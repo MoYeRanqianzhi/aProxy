@@ -291,16 +291,17 @@ config: --config -h --help
 config get: --config --json -h --help
 config help:
 config set: --config --json -h --help
-config show: --config --effective --json -h --help
+config show: --config --effective --chain --json -h --help
 config unset: --config --json -h --help
 desktop: -h --help
 doctor: --json -h --help
 find: --aliased --unaliased --port --json -h --help
 help:
-install: --from --adopt --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --check --json -h --help
+install: --from --adopt --no-path --no-shortcut --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --no-agent-skills --check --json -h --help
 logs: -n --lines -f --follow -h --help
-restart: --idle-threshold-secs --format --force --json -h --help
-restore: --json -h --help
+migrate: --dry-run --json -h --help
+restart: --idle-threshold-secs --format --force --json --reason --note -h --help
+restore: --json --reason --note -h --help
 restore-at-login: --home -h --help
 settings: -h --help
 settings get: --json -h --help
@@ -311,10 +312,10 @@ settings unset: --json -h --help
 skill: -h --help
 skill __verify-package: --packaged-crate -h --help
 skill help:
-skill install: --download-proxy --json -h --help
+skill install: --download-proxy --no-agent-skills --json -h --help
 skill list: --json -h --help
 skill show: --files -h --help
-start: --config --base-url --listen-addr --proxy --api-key --log-file --foreground --json -h --help
+start: --config --base-url --listen-addr --proxy --api-key --log-file --foreground --json --reason --note -h --help
 status: --idle --busy --json -h --help
 stop: --idle-threshold-secs --force --json -h --help"#;
     // 每个语言在独立进程里构建真正用于解析的树，含隐藏路径；clap 的 help 镜像不重复遍历。
@@ -459,6 +460,7 @@ fn cli_logs_stay_off_stdout() {
         &["find", "--json"],
         &["settings", "show", "--json"],
         &["doctor", "--json"],
+        &["migrate", "--dry-run", "--json", cfg, cfg],
         &["stop", &port_arg, "--json"],
     ] {
         let out = with_logs(args);
@@ -561,6 +563,7 @@ fn json_commands_finish_with_one_document_even_without_stderr() {
         (&["restart"], "config_invalid"),
         (&["restore"], "config_invalid"),
         (&["doctor"], "files"),
+        (&["migrate", "--dry-run"], "migration"),
         (&["find"], "config_invalid"),
         (&["alias", "list"], "config_invalid"),
         (&["config", "show"], "config_invalid"),
@@ -630,7 +633,9 @@ fn json_commands_finish_with_one_document_even_without_stderr() {
                     // 断开的诊断管道只影响 stderr；doctor 自己在 stdout 的报告里列出全部诊断。
                     assert_eq!(
                         out.stderr.is_empty(),
-                        broken || (!relative && args == ["doctor"]),
+                        broken
+                            || (!relative
+                                && (args == ["doctor"] || args.starts_with(&["migrate"]))),
                         "{args:?}: {}",
                         text(&out.stderr)
                     );
@@ -655,9 +660,12 @@ fn expected_machine_output(
 ) -> (i32, serde_json::Value) {
     use serde_json::json;
     let error = |code: &str, message: String, details| json!({"code":code,"message":message,"details":details});
+    let skipped = json!({"status":"skipped","touched":[],"failed":[]});
     let failed = |err| {
         if args.starts_with(&["install", "--from"]) {
-            json!({"schema":1,"event":"result","outcome":"failed","version":null,"error":err})
+            json!({"schema":1,"event":"result","outcome":"failed","version":null,"error":err,"agent_skills":skipped})
+        } else if args.starts_with(&["skill", "install"]) {
+            json!({"schema":1,"error":err,"agent_skills":skipped})
         } else {
             json!({"schema":1,"error":err})
         }
@@ -669,12 +677,13 @@ fn expected_machine_output(
     let syntax = "JSON syntax error: EOF while parsing an object at line 1 column 1";
     let diag = json!({"code":"config_syntax","severity":"error","file":settings,"line":1,"column":1,"message":syntax,"details":{}});
     match code {
+        "migration"=>(3,json!({"schema":1,"files":[{"path":std::fs::canonicalize(&settings).unwrap(),"outcome":"needs-review","changes":[],"issues":[{"key":null,"line":1,"message":"This value or file is not valid in the target format.","section":"0.1.x-to-0.2.x/renamed-keys.md#settingsjson-keys-renamed-in-020"}]}],"summary":{"dry_run":true,"current":0,"migrated":0,"needs_review":1,"failed":0,"running_instances":"Running instances keep the configuration they loaded; restart them to use the migrated files."}})),
         "instances"=>(0,json!({"schema":1,"instances":[],"unreadable":[],"watchdog":null,"processes":[]})),
         "files"=>(3,json!({"schema":1,"files":[{"file":settings,"kind":"settings","diagnostics":[diag]},{"file":home.path(),"kind":"home","diagnostics":[]}],"summary":{"errors":1,"warnings":0}})),
         "absent"=>(4,json!({"schema":1,"state":"not_installed","skills":[],"next":"aproxy skill install"})),
         "config_invalid"=>{let message=match args { ["settings","show"|"get",..]=>"settings.json is not a valid JSON object. Repair it manually or delete it to return to built-in defaults:".into(),["settings",..]=>format!("Cannot read settings.json. Nothing was changed. Repair or remove {p} first:\n  {p}:1:1: {syntax} [config_syntax]",p=settings.display()), _=>"settings.json has errors:".into()};(3,failed(error(code,message,json!({"diagnostics":[diag]}))))},
         "target_not_found"=>(4,failed(error(code,"Unknown alias or port: missing-alias\nRun aproxy alias list to see the aliases, or aproxy alias add missing-alias <path> to add one.".into(),json!({"target":"missing-alias"})))),
-        "install_download_failed"=>{let e=error(code,"Invalid download proxy URL (credentials withheld).".into(),json!({}));(1,if args[0]=="skill" {json!({"schema":1,"result":"failed","version":env!("CARGO_PKG_VERSION"),"location":home.path().join("skills"),"file_count":0,"error":e})}else{failed(e)})},
+        "install_download_failed"=>{let e=error(code,"Invalid download proxy URL (credentials withheld).".into(),json!({}));(1,if args[0]=="skill" {json!({"schema":1,"result":"failed","version":env!("CARGO_PKG_VERSION"),"location":home.path().join("skills"),"file_count":0,"error":e,"agent_skills":skipped})}else{failed(e)})},
         "install_probe_failed"=>{
             // Unix 的 getcwd 返回物理目录，Windows 的当前目录保留设置时的拼写。
             #[cfg(unix)] let cwd=std::fs::canonicalize(home.path()).unwrap();
@@ -749,7 +758,7 @@ fn english_force_guidance_discloses_downgrade_and_process_scope() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        help.contains("latest, cannot be older than the running version")
+        help.contains("latest is installed, and it must not be older than the running version")
             && help.contains("never below 0.2.0"),
         "{help}"
     );
@@ -762,4 +771,117 @@ fn english_force_guidance_discloses_downgrade_and_process_scope() {
         warning.contains("(pid 17)")
             && warning.contains("stops all other aProxy processes in this home")
     );
+}
+
+/// 位置参数和是否读取 home 的区别在两种终端语言里都必须可发现。
+#[test]
+fn migrate_path_help_in_both_languages() {
+    let h = TestHome::new();
+    for (lang, help) in [
+        (
+            "en",
+            "Config files to migrate (default: settings.json and every config the home knows)",
+        ),
+        (
+            "zh-CN",
+            "要迁移的配置文件（默认：settings.json 与 home 知道的全部配置）",
+        ),
+    ] {
+        let out = h
+            .cmd()
+            .env("APROXY_LANG", lang)
+            .args(["migrate", "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let help_text = text(&out.stdout);
+        assert!(
+            help_text.contains("[PATH]...")
+                && help_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains(help),
+            "{help_text}"
+        );
+    }
+}
+
+/// 参数错误在动实例之前报告；包括内部保留来由、空备注、控制字符及多字节越界。
+#[test]
+fn invalid_launch_options_are_usage_errors_before_any_start() {
+    let home = TestHome::new();
+    let over = "é".repeat(257);
+    for command in ["start", "restart", "restore"] {
+        for (flag, values) in [
+            (
+                "--reason",
+                &[
+                    "login", "watchdog", "upgrade", "unknown", "START", "future", "", "-x",
+                ][..],
+            ),
+            (
+                "--note",
+                &[
+                    "",
+                    "a\nb",
+                    "a\rb",
+                    "a\tb",
+                    "a\u{7f}",
+                    "a\u{85}",
+                    over.as_str(),
+                ][..],
+            ),
+        ] {
+            for &value in values {
+                let mut args = vec![command];
+                if command == "start" {
+                    args.extend([
+                        "--listen-addr",
+                        "127.0.0.1:0",
+                        "--base-url",
+                        "http://127.0.0.1:9",
+                    ]);
+                }
+                args.extend([flag, value]);
+                let out = run(&home, &args);
+                assert_eq!(out.status.code(), Some(2), "{args:?}");
+                if flag == "--reason" {
+                    let err = text(&out.stderr);
+                    for allowed in aproxy::spec::CALLER_REASONS {
+                        assert!(err.contains(allowed), "{err}");
+                    }
+                }
+            }
+        }
+    }
+    // 两个平台都能传给子进程、但不能表示为 UTF-8 的原生参数。
+    #[cfg(unix)]
+    let bad = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let bad = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let bad: std::ffi::OsString = bad;
+    for flag in ["--reason", "--note"] {
+        let out = home
+            .cmd()
+            .args([
+                "start",
+                "--listen-addr",
+                "127.0.0.1:0",
+                "--base-url",
+                "http://127.0.0.1:9",
+                flag,
+            ])
+            .arg(&bad)
+            .output()
+            .report_exit()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        if flag == "--reason" {
+            assert!(text(&out.stderr).contains("start, restart, restore, plugin"));
+        }
+    }
+    let run_dir = home.path().join("run");
+    assert!(aproxy::daemon::registry_instances_in(&run_dir).is_empty());
+    assert!(aproxy::spec::list_restore_in(&run_dir).entries.is_empty());
 }

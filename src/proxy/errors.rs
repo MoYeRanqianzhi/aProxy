@@ -258,6 +258,15 @@ impl Terminal {
         )
     }
 
+    /// 浏览器标记为跨站，但没有可与白名单比对的 Origin。
+    pub(super) fn inbound_cross_site(site: &str) -> Self {
+        Self::new(
+            "inbound_origin_rejected",
+            super::failure_text::cross_site(aproxy_ipc::i18n::Lang::En, site),
+            json!({ "origin": "" }),
+        )
+    }
+
     /// Upgrade（WebSocket）请求
     pub(super) fn upgrade_unsupported(upgrade: &str) -> Self {
         Self::new(
@@ -274,6 +283,13 @@ impl Terminal {
             format!("local disk cache failed ({}): {error}", op.as_str()),
             json!({ "op": op.as_str() }),
         )
+    }
+
+    /// 读响应缓存失败时，已提交的 HTTP 消息必须中断，不能把终态事件当成完整回放。
+    pub(super) fn is_replay_read_failure(&self) -> bool {
+        self.code == "local_storage_failed"
+            && self.details.get("op").and_then(Value::as_str)
+                == Some(StorageOp::ReadResponse.as_str())
     }
 
     /// 上游响应超过缓冲上限
@@ -410,6 +426,8 @@ pub(super) enum StorageOp {
     ReadRequest,
     /// 把上游的响应体写进磁盘缓存
     WriteResponse,
+    /// 从磁盘缓存读回上游的响应体
+    ReadResponse,
 }
 
 impl StorageOp {
@@ -418,6 +436,7 @@ impl StorageOp {
             StorageOp::WriteRequest => "write_request",
             StorageOp::ReadRequest => "read_request",
             StorageOp::WriteResponse => "write_response",
+            StorageOp::ReadResponse => "read_response",
         }
     }
 }

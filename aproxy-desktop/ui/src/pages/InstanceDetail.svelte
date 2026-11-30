@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { t, ago, durLong, uptime, fmtNum } from '../lib/i18n';
+  import { t, ago, durLong, uptime, fmtNum, hasMessage } from '../lib/i18n';
   import { ui } from '../lib/state.svelte';
   import { refKey, runKey, store } from '../lib/store.svelte';
   import { overlays } from '../lib/overlays.svelte';
@@ -26,6 +26,34 @@
   const inst = $derived(store.card(ui.instancePort));
   const status = $derived(inst ? statusOf(inst) : null);
   const busy = $derived(status === 'starting' || status === 'restarting' || status === 'stopping');
+
+  // ---------------------------------------------------------------------------
+  // 最近一次启动：实例自己记下的来由与备注。来由是固定拼写，这里认得的才翻译，更新版本的实例
+  // 可能带来界面不认识的拼写，原样显示。看门狗与升级的备注是实例用固定英文写的，认得的句式翻译成
+  // 界面语言；其余备注是启动它的人或 agent 写的，原样显示
+  // ---------------------------------------------------------------------------
+
+  const launch = $derived.by(() => {
+    const reason = inst?.launchReason;
+    if (!inst?.run || !reason) return null;
+    const key = `launch.${reason}`;
+    return { label: hasMessage(key) ? t(key) : reason, note: launchNote(reason, inst.launchNote) };
+  });
+
+  function launchNote(reason: string, note: string | null): string | null {
+    if (!note) return null;
+    if (reason === 'watchdog') {
+      const code = /^previous process exited with code (-?\d+)$/.exec(note);
+      if (code) return t('launch.exitedCode', { code: code[1] });
+      if (note === 'previous process exited') return t('launch.exited');
+      if (note === 'previous process stopped responding') return t('launch.hung');
+    }
+    if (reason === 'upgrade') {
+      const v = /^(\S+) -> (\S+)$/.exec(note);
+      if (v) return t('launch.versions', { from: v[1], to: v[2] });
+    }
+    return note;
+  }
 
   // ---------------------------------------------------------------------------
   // 这次运行的请求：在途的那几条从这里来。快照里的最近 50 条是整个 home 的，不能当成这次运行的列表，
@@ -244,6 +272,12 @@
       {#if inst.version}<span class="chip">v{inst.version}</span>{/if}
       {#if inst.startedAt !== null && inst.run}<span class="chip">{t('card.uptime', { d: uptime(store.now - inst.startedAt) })}</span>{/if}
     </div>
+    {#if launch}
+      <p class="launch">
+        <Icon name="clock" size={14} stroke={2.2} /><span class="launch-label">{t('launch.title')}</span><span
+          class="launch-reason">{launch.label}</span>{#if launch.note}<span class="launch-note">{launch.note}</span>{/if}
+      </p>
+    {/if}
     <div class="actions">
       <button class="btn sm" onclick={openLogs}><Icon name="list" size={14} />{t('inst.openLogs')}</button>
       <button class="btn sm" disabled={!inst.run} onclick={() => ui.go('config', inst.port)}><Icon name="sliders" size={14} />{t('inst.editConfig')}</button>
@@ -494,6 +528,36 @@
     color: var(--text-2);
     margin-right: 4px;
   }
+  /* 最近一次启动：备注可能是一整句话，按文字自然折行、不截断；悬挂缩进让折下来的行与文字对齐 */
+  .launch {
+    margin: 0;
+    padding-left: 22px;
+    text-indent: -22px;
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+    line-height: 1.5;
+  }
+  .launch :global(svg) {
+    display: inline-block;
+    vertical-align: -2px;
+    margin-right: 8px;
+  }
+  .launch-label {
+    color: var(--text-3);
+    margin-right: 8px;
+  }
+  .launch-reason {
+    color: var(--text);
+    font-weight: 560;
+  }
+  .launch-note {
+    overflow-wrap: anywhere;
+  }
+  .launch-note::before {
+    content: '·';
+    margin: 0 8px;
+    color: var(--text-3);
+  }
   .actions {
     display: flex;
     align-items: center;
@@ -599,6 +663,14 @@
     flex-direction: column;
     gap: 12px;
   }
+  /* 窗口窄（接近最小宽度 900px，或屏幕小、窗口被缩进屏幕）时，右栏有 280px 的下限，左边的在途请求卡片
+     只剩三百多像素：英文的心跳数与等待时长被拆成两行，路径截得只剩几个字；再窄些，文字会挤出卡片、
+     压到配置摘要上。这时两栏改成上下排，在途请求拿到整行宽度，配置摘要与 format 程序排在下面 */
+  @media (max-width: 1000px) {
+    .grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
   .req {
     position: relative;
     display: grid;
@@ -685,9 +757,15 @@
     color: var(--sky-deep);
     font-variant-numeric: tabular-nums;
   }
+  /* 第四行放不下时按条目整体换行，不在「6 heartbeats」「waiting 1 min 40 s」这样的短语中间断开 */
   .r4 {
+    flex-wrap: wrap;
+    row-gap: 4px;
     font-size: var(--fs-xs);
     color: var(--text-3);
+  }
+  .r4 > span {
+    white-space: nowrap;
   }
   .beat {
     display: inline-flex;
@@ -703,8 +781,12 @@
   .heart :global(svg) {
     fill: var(--pink);
   }
+  /* 客户端名取自 User-Agent，长度不受控：单独占一行时也最多一行宽，超出用省略号 */
   .client {
     margin-left: auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .stale-note {
     display: flex;

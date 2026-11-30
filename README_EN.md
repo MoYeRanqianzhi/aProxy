@@ -55,12 +55,12 @@ by keepalive ends with a terminal SSE error event; see Configuration.)
   every 300 s until the instance starts or `aproxy stop` deletes its record,
   and a respawned instance must stay up 60 s before earlier failures are
   forgotten. It re-reads settings every scan, so disabling it stops a running
-  watchdog. Not supported on macOS yet; see Platform support.
+  watchdog.
 - **Multi-instance** — Every config.toml is its own instance, each on its own
   port, coexisting without interference.
 - **Self-healing** — After a crash, power loss, or reboot, `aproxy restore`
-  brings everything back in one command. Nothing to restore? It exits
-  silently — safe for login autostart. An instance's desired-state record (its
+  brings everything back in one command. Nothing to restore? It prints one
+  line and exits successfully — safe for login autostart. An instance's desired-state record (its
   launch spec: config file, override flags, pinned port, launch-time proxy
   environment and PATH, log path) is deleted only by `stop`; a failed restart
   leaves it in place, so `restore` or the watchdog can still bring the instance
@@ -137,7 +137,7 @@ standard location):
 ```sh
 npm install -g @meowo/aproxy@next            # with the desktop interface; picks the right binary
 npm install -g @meowo/aproxy-headless@next   # without it (servers, Linux without WebKitGTK); both provide the aproxy command, install one
-cargo install aproxy --locked --version 0.2.0-alpha.2   # builds from source; needs rustc 1.90+
+cargo install aproxy --locked --version 0.2.0-beta.1    # builds from source; needs rustc 1.90+
 ```
 
 Pre-releases go to npm's `next` tag and the `latest` tag is kept for stable releases; cargo
@@ -164,9 +164,13 @@ the headless one; check them against their `.sha256` or the release manifest
 `aproxy-manifest.json`. When the npm desktop build cannot start on Linux for missing libraries,
 its launcher suggests `@meowo/aproxy-headless` instead.
 
-Upgrades: `aproxy install` replaces the binary and rolling-restarts running
-instances one by one without client-visible downtime (`--from <path>` installs
-a local binary, `--adopt` takes over an existing install).
+Upgrades: `aproxy install` replaces the binary and restarts running instances
+one at a time (`--from <path>` installs
+a local binary, `--adopt` takes over a copy installed elsewhere: it moves it into
+`<home>/bin`, adds that to your `PATH` and, for the desktop build, adds an app menu
+entry that opens the window; `--no-path` and `--no-shortcut` skip those two steps).
+Each restart gives requests in progress up to 10 seconds to finish and cuts off
+longer ones, such as long streams or requests waiting to retry.
 - **Update channel**: the default `latest` picks the highest version inside a
   channel. If the current version is a stable release only stable releases are
   considered (you are never carried onto a pre-release); if it is a
@@ -183,8 +187,11 @@ a local binary, `--adopt` takes over an existing install).
   other's instances, so a 0.1.x `aproxy install` cannot install 0.2.0 (it exits
   with `--version 输出无版本号` after the download and changes nothing). Stop the
   instances and reinstall, following
-  [Moving from 0.1.x to 0.2.0](.claude/skills/aproxy-cli/references/latest/compatibility.md#moving-from-01x-to-020)
-  (the Chinese version is "从 0.1.x 迁移" in the [CHANGELOG](CHANGELOG.md)). While
+  [Moving from 0.1.x to 0.2.0](.agents/skills/aproxy-cli/references/0.1.x-to-0.2.x/moving.md#moving-from-01x-to-020)
+  (the Chinese version is "从 0.1.x 迁移" in the [CHANGELOG](CHANGELOG.md)), then
+  convert settings.json and the config files to the 0.2.0 keys with
+  `aproxy migrate` (preview with `--dry-run`; each original is kept as
+  `<file>.0.1.bak`). While
   0.2.0 is a pre-release, add `--pre` to the install script when reinstalling,
   or it installs 0.1.x again.
 - **Download channels and proxy**: online installs try github → npm →
@@ -193,7 +200,7 @@ a local binary, `--adopt` takes over an existing install).
   or `update.download_proxy` in settings.json to download through a proxy; it is
   unrelated to the upstream request proxy. The fields are described in the skill
   document
-  [settings-json.md](.claude/skills/aproxy-cli/references/latest/settings-json.md).
+  [settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md).
   Force install reads no settings.json and uses only the command line's
   `--download-proxy` (the system's proxy environment otherwise).
 - **Variants**: upgrades keep the installed variant (the first word in the
@@ -249,7 +256,7 @@ development package (see above).
 |---|---|
 | Windows (x64 / x86 / arm64) | Full support |
 | Linux (x86_64 / aarch64, glibc and musl) | Full support; the headless gnu build requires glibc ≥ 2.28, the desktop gnu build glibc ≥ 2.34 and WebKitGTK ≥ 2.40 (glibc floors asserted at build time in the release pipeline); older glibc and musl systems use the statically linked musl build (headless only) |
-| macOS (Apple Silicon / Intel) | Pre-built binaries are published but untested on real hardware; the watchdog, `aproxy install` and process-query-based instance management rely on a Linux-only interface (`/proc`) and are unavailable or degraded on macOS (needs real hardware; contributions welcome) |
+| macOS (Apple Silicon / Intel) | Full support; every commit runs the whole test suite on Apple Silicon macOS, where the watchdog, installs and upgrades, and the desktop window have also been tried by hand. The Intel build is cross-compiled and has not been run on an Intel Mac |
 
 ## Quick start
 
@@ -348,12 +355,63 @@ completes normally. (codex-cli 0.160.0 source and black-box test.)
 Apart from Claude Code, Codex and Gemini CLI, the table comes from reading
 source code and was not tested client by client. Versions, config locations and
 evidence are in the skill document
-[clients.md](.claude/skills/aproxy-cli/references/latest/clients.md).
+[clients.md](.agents/skills/aproxy-cli/references/latest/clients.md).
 
 Note: plain requests with `"stream": false` in the body have no keepalive
 channel (there is no response stream to inject heartbeats into), so the first
 byte arrives only after the whole generation; the client must raise its own
 timeout (for Claude Code, `API_TIMEOUT_MS`).
+
+## Skills for agents
+
+Every release ships a set of skills for the agents that operate aProxy for you:
+
+- `aproxy-cli`: commands, configuration, connecting clients, troubleshooting, and moving from
+  0.1.x to 0.2.x;
+- `aproxy-format`: configuring and writing format programs;
+- `aproxy-audit-format`, `aproxy-audit-theme`, `aproxy-audit-extension`: judging whether a
+  third-party format program, theme or extension is safe;
+- `aproxy-contribute-security`: reporting a danger signal the audit skills miss to this project.
+
+**Installed with aProxy.** Installs and upgrades put the full skills in `<home>/skills/`
+(`~/.aproxy/skills/` by default), at the same version as the binary.
+
+- `aproxy skill list` lists them with their versions;
+- `aproxy skill show <name> [file]` prints one file;
+- `aproxy skill install` installs the ones that match the current binary;
+- `--no-skills`, or `update.skill_auto_update = false` in settings.json, skips them.
+
+**The pointer skill.** After the full skills, aProxy also writes a very small skill named
+`aproxy` that only says where the full skills are, so an agent finds them as soon as aProxy comes
+up. It goes in two places:
+
+- `~/.agents/skills/aproxy/`, read by most agents other than Claude Code;
+- Claude Code's skills directory: `~/.claude/skills/aproxy/`, or under `CLAUDE_CONFIG_DIR` when
+  that is set to an absolute path.
+
+aProxy replaces only the copy it wrote itself and leaves a skill of the same name from anyone else,
+or a link, alone. When the home is not in the default place, the copy names the real path. To turn
+it off:
+
+- add `--no-agent-skills` to `aproxy install` or `aproxy skill install`;
+- or set `update.agent_skills = false` in settings.json;
+- for the install scripts, use `--no-agent-skills` (`-NoAgentSkills` in PowerShell) or the
+  environment variable `APROXY_NO_AGENT_SKILLS=1`.
+
+**From the repository with npx.** Without aProxy installed, the
+[skills](https://www.npmjs.com/package/skills) command line can install the skills for your agents:
+
+```sh
+npx skills add MoYeRanqianzhi/aProxy -g                     # asks which skills, for which agents
+npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # just one
+```
+
+`-g` installs at user level; without it the skills go into the current project. `-y` skips the
+questions. These copies follow the repository's main branch, which can be newer or older than the
+aProxy you run. Once aProxy is installed, prefer the copies in `<home>/skills/`, which match the
+binary; the pointer skill tells agents the same. When npx installs `aproxy` for an agent as a link,
+aProxy's install does not write through the link: it prints a warning for that directory and
+finishes as usual.
 
 ## Commands
 
@@ -366,12 +424,14 @@ timeout (for Claude Code, `API_TIMEOUT_MS`).
 | `aproxy stop [PORT\|all\|alias]` | Stop instances; multi-instance requires a port, `all`, or an alias; `--force` kills instantly (the watchdog will not revive it); a target that already crashed has its desired-state record deleted |
 | `aproxy restart [PORT\|all\|alias]` | Restart running instances (restart-only, never starts); the new config is pre-checked before the old instance is stopped, and a failed check leaves it running; a failed start keeps the record, so `restore` or the watchdog can bring it back; `--force` kills instantly; `--format all\|<name>` restarts only format programs, leaving the instance and its in-flight requests alone |
 | `aproxy logs [PORT\|ALIAS]` | Print the instance's most recent 200 log lines and exit; `-n N` sets the count, `-f` keeps following; `all` not supported |
-| `aproxy restore` | Revive instances from their desired-state records; a temporarily missing config file keeps the record and is reported; exits silently if none |
+| `aproxy restore` | Revive instances from their desired-state records; a temporarily missing config file keeps the record and is reported; prints one line and exits successfully if none |
 | `aproxy alias add\|remove\|list` | Manage config aliases (stored in settings.json) |
 | `aproxy doctor` | Check settings.json and every config by the rules `start` applies, plus home and config permissions and unreadable records; exits 3 when it finds an error |
 | `aproxy find [keyword]` | Discover all configs in configured directories; `--aliased/--unaliased --port PORT` filters |
-| `aproxy config show\|get\|set\|unset` | View or modify the config: `show` prints the values written in the file, `--effective` adds the global and built-in defaults with each value's source; `set`/`unset` change one key per command |
+| `aproxy config show\|get\|set\|unset` | View or modify the config: `show` prints the values written in the file, `--effective` adds the global and built-in defaults with each value's source, `--chain overrides\|formats` shows which layer sets each value and what it shadows, or the order the format programs run in at each stage (reads the file only, lists facts); `set`/`unset` change one key per command |
 | `aproxy settings show\|get\|set\|unset` | View or modify the global settings (`~/.aproxy/settings.json`): aliases, `defaults` global defaults, watchdog, logs, install updates; works even when settings.json has errors, to repair it |
+| `aproxy migrate [PATH...]` | Rewrite 0.1.x settings.json and config files into the 0.2.x form; `--dry-run` only previews, the original stays as `<file>.0.1.bak`, and whatever needs a decision is left untouched and listed |
+| `aproxy skill list\|show\|install` | Read or install the skill documents that ship with each release (see Skills for agents) |
 | `aproxy install [VERSION]` | Install or upgrade (alias `upgrade`), rolling-restarting instances after a precheck of each; `--check` only looks for a newer version, `--variant` switches the build, `--force` forces an install; see the upgrade notes under Getting started |
 | `aproxy desktop` | Open the desktop window (see below) |
 
@@ -381,6 +441,15 @@ multi-instance), `--listen-addr <ADDR>`, `--base-url <URL>`,
 `restart`/`restore`; never written to config.toml; `-` reads one line from stdin),
 `--log-file <PATH>`, `--foreground`. A bare `aproxy` with no command only prints the
 help and exits 2.
+
+`start`, `restart` and `restore` also take `--note <TEXT>`: one line (at most 512 bytes, no
+secrets) saying who started the instance and why, for example
+`aproxy restart 12346 --note "new retry rules"`. It belongs to that one start, goes into the
+instance log, and `aproxy status` shows it on the instance's `Last start:` line. Without a note the
+reason is still recorded: a manual start, restart or restore, a restore at login, a watchdog
+relaunch after a crash or hang (with the previous process's exit code), or a restart for an
+upgrade (with the old and new versions). Use `--reason plugin` when starting on behalf of a
+plugin.
 
 ## Desktop window
 
@@ -415,8 +484,8 @@ may restart instances one at a time.
   even `aproxy --version`); use the headless build on machines without a graphical interface. The
   install script and `aproxy install` pick it on their own when the libraries are missing. musl
   builds come only as headless.
-- On macOS the build with the interface is only guaranteed to compile; the window has not been tried on real
-  hardware (like macOS support as a whole, see Platform support).
+- On macOS the window keeps the system's red, yellow and green buttons, and the page extends into the
+  title bar.
 - One window per home; running it again says it is already open.
 - Headless builds (`headless` as the first word in the parentheses of `aproxy --version`) have no
   window; `aproxy desktop` there explains how to switch to the build with the interface
@@ -446,8 +515,8 @@ stays human-readable and may exist in many parallel copies.
 ## Login autostart (optional)
 
 Point a "run at logon" scheduled task at `aproxy.exe` with the argument
-`restore`. Instances that were running come back; if none were, it exits
-silently.
+`restore`. Instances that were running come back; if none were, it prints one
+line and exits successfully.
 
 ## Configuration
 
@@ -456,7 +525,7 @@ silently.
 ```toml
 base_url = "https://api.anthropic.com"   # upstream address
 listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned; the first port is pinned, so restart/restore return to it)
-# api_key = "sk-..."                     # quick auth (overrides Authorization: Bearer)
+# api_key = "sk-..."                     # quick auth (overrides Authorization: Bearer and x-api-key)
 # proxy = "http://127.0.0.1:7890"        # forward via proxy (socks5 supported)
 # extra_headers / override_headers       # append/override request headers (tables, e.g. extra_headers = { "x-title" = "..." })
 # max_request_mb = 128                   # request body cap (MB; 0 = unlimited; defaults to settings.json defaults.max_request_mb)
@@ -519,7 +588,7 @@ exits 3 with the repair steps. Credentials in `defaults` (`api_key`, secret
 headers, proxy passwords) are inherited only by instances whose `base_url` /
 `proxy` names the same target; `aproxy config show --effective` lists what was withheld.
 The fields are documented in the skill file
-[settings-json.md](.claude/skills/aproxy-cli/references/latest/settings-json.md).
+[settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md).
 
 ### Keepalive (SSE heartbeats)
 
@@ -708,9 +777,9 @@ Known limits:
 
 The protocol field by field, each role's configuration file, and how to write
 a format program of your own are in the
-[aproxy-format skill](.claude/skills/aproxy-format/SKILL.md); everything
+[aproxy-format skill](.agents/skills/aproxy-format/SKILL.md); everything
 `[[format]]` does on the aProxy side is in
-[config-toml.md](.claude/skills/aproxy-cli/references/latest/config-toml.md).
+[config-toml.md](.agents/skills/aproxy-cli/references/latest/config-toml.md).
 
 ### Inbound origin checks
 
@@ -721,11 +790,15 @@ web-page origins (see [SECURITY.md](SECURITY.md)):
   `localhost` / `127.0.0.1` / `[::1]` and the listen address's own host name
   are accepted; `allowed_hosts` entries are **added** to that set (port
   ignored, case-insensitive). When listening on a non-loopback address with an
-  empty `allowed_hosts`, no Host check is done.
+  empty `allowed_hosts`, no Host check is done, which leaves the proxy open to
+  DNS rebinding from web pages; when listening beyond this machine, list the
+  host names your clients use in `allowed_hosts`.
 - **Origin**: any request carrying an `Origin` header is rejected by default
   (only browsers and Electron/WebView-style clients send it) unless it exactly
-  matches an `allowed_origins` entry (case-insensitive, trailing `/` ignored);
-  independent of the listen address.
+  matches an `allowed_origins` entry (case-insensitive, trailing `/` ignored).
+  A browser request from another site that carries no `Origin`
+  (`Sec-Fetch-Site` is `same-site` or `cross-site`) is rejected too. Independent
+  of the listen address.
 - Either list may contain `"*"` to disable that check; `[]` is the same as
   unset. Both can be set per instance in `config.toml` and as global defaults
   under `defaults` in `settings.json` (toml wins).

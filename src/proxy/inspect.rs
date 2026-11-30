@@ -1,6 +1,7 @@
 //! 响应检查：是否需要重试的判定（状态码、错误体、流内错误事件）与日志预览。
 
 use super::*;
+use aproxy_ipc::redact::Secrets;
 
 pub(super) use aproxy_ipc::inspection::StreamErrorScanner;
 
@@ -12,14 +13,23 @@ pub(super) fn needs_retry_response(
     raw_headers: &reqwest::header::HeaderMap,
     body: &SpooledBody,
     disk_scan: &Option<(bool, Vec<u8>)>,
+    secrets: &Secrets,
 ) -> bool {
     match (body, disk_scan) {
-        (SpooledBody::Memory(b), _) => should_retry_response(attempt, status, raw_headers, b),
+        (SpooledBody::Memory(b), _) => {
+            should_retry_response(attempt, status, raw_headers, b, secrets)
+        }
         // 真实响应大小取自 spool 长度（`head` 只是 1 KiB 头部快照，其长度不能
         // 当响应大小用——预览日志的「共 N 字节」正因此改成显式传入）
-        (SpooledBody::Disk { len, .. }, Some((error, head))) => {
-            should_retry_response_disk(attempt, status, raw_headers, *error, head, *len as usize)
-        }
+        (SpooledBody::Disk { len, .. }, Some((error, head))) => should_retry_response_disk(
+            attempt,
+            status,
+            raw_headers,
+            *error,
+            head,
+            *len as usize,
+            secrets,
+        ),
         // 不可能：磁盘模式必有增量扫描结果。防御性回退到「不重试」并留痕，
         // 而非 panic——代理服务不能因内部不变量被破坏而失能
         (SpooledBody::Disk { .. }, None) => {
@@ -40,6 +50,7 @@ pub(super) fn should_retry_response(
     status: &StatusCode,
     raw_headers: &reqwest::header::HeaderMap,
     body: &[u8],
+    secrets: &Secrets,
 ) -> bool {
     // 压缩响应体（上游按客户端 accept-encoding 压缩，而 reqwest 为保真透传刻意
     // 不解压）在**原始字节**上做任何内容判定都是无效的：JSON 解析与 SSE 行扫描
@@ -57,7 +68,7 @@ pub(super) fn should_retry_response(
     // 1. HTTP 状态码可重试：无论是否流式，都重试
     if retry::is_retryable_status(status.as_u16()) {
         tracing::warn!(attempt, status = %status, is_streaming, "Upstream returned a retryable status; retrying");
-        warn_preview(raw_headers, body, 500, body.len());
+        warn_preview(raw_headers, body, 500, body.len(), secrets);
         return true;
     }
 
@@ -74,7 +85,7 @@ pub(super) fn should_retry_response(
             is_streaming,
             "Upstream returned an error in the body; retrying"
         );
-        warn_preview(raw_headers, body, 1000, body.len());
+        warn_preview(raw_headers, body, 1000, body.len(), secrets);
         return true;
     }
 
@@ -94,6 +105,7 @@ pub(super) fn should_retry_response_disk(
     scan_error: bool,
     head_snapshot: &[u8],
     total_bytes: usize,
+    secrets: &Secrets,
 ) -> bool {
     let is_streaming = retry::is_streaming_content_type(raw_headers);
 
@@ -110,7 +122,7 @@ pub(super) fn should_retry_response_disk(
     // 1. HTTP 状态码可重试：无论是否流式，都重试
     if retry::is_retryable_status(status.as_u16()) {
         tracing::warn!(attempt, status = %status, is_streaming, "Upstream returned a retryable status; retrying");
-        warn_preview(raw_headers, head, 500, total_bytes);
+        warn_preview(raw_headers, head, 500, total_bytes, secrets);
         return true;
     }
 
@@ -121,7 +133,7 @@ pub(super) fn should_retry_response_disk(
             is_streaming,
             "Upstream returned an error in the body; retrying"
         );
-        warn_preview(raw_headers, head, 1000, total_bytes);
+        warn_preview(raw_headers, head, 1000, total_bytes, secrets);
         return true;
     }
 
@@ -147,16 +159,17 @@ pub(super) fn header_opt(
 /// `total_bytes` 是「共 N 字节」的口径，由调用方按自己掌握的信息给出：
 /// 内存模式传整份 body 的长度（body 就在手上，长度即响应大小）；磁盘模式只能
 /// 传真值——传 `SpooledBody::Disk::len`（spool 里的实际字节数）。见 `preview_body`。
-pub(super) fn warn_preview(
+fn warn_preview(
     raw_headers: &reqwest::header::HeaderMap,
     body: &[u8],
     limit: usize,
     total_bytes: usize,
+    secrets: &Secrets,
 ) {
     tracing::warn!(
         content_type = %header_opt(raw_headers, http::header::CONTENT_TYPE).unwrap_or("-"),
         content_encoding = %header_opt(raw_headers, http::header::CONTENT_ENCODING).unwrap_or("-"),
-        preview = %preview_body(body, limit, total_bytes),
+        preview = %preview_body(body, limit, total_bytes, secrets),
         "Error response preview"
     );
 }
@@ -171,10 +184,21 @@ pub(super) fn warn_preview(
 /// （且可能已被 `content-encoding` 解码成更短的副本），其长度只反映快照本身，
 /// 与响应大小无关——照快照长度打印会让读日志的人以为上游只回了这么点数据，
 /// 把排障方向带偏（磁盘模式 > 1 MiB 的响应恰恰最需要看真实量级）。
-pub(super) fn preview_body(body: &[u8], limit: usize, total_bytes: usize) -> String {
-    let head = &body[..body.len().min(limit)];
+pub(super) fn preview_body(
+    body: &[u8],
+    limit: usize,
+    total_bytes: usize,
+    secrets: &Secrets,
+) -> String {
+    let prefix = &body[..body.len().min(limit)];
+    // 先在实际截点遮住可能只剩前缀的密钥，再转文字或 hex；截断提示不属于上游字节。
+    let head = if secrets.is_empty() {
+        std::borrow::Cow::Borrowed(prefix)
+    } else {
+        std::borrow::Cow::Owned(secrets.replace_cut_prefix(prefix))
+    };
     // lossy 渲染后统计非文本占比：U+FFFD 与 C0 控制字符
-    let text = String::from_utf8_lossy(head);
+    let text = String::from_utf8_lossy(&head);
     let total = text.chars().count().max(1);
     let weird = text
         .chars()

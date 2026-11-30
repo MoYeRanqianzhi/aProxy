@@ -89,6 +89,129 @@ fn crash(pid: u64, port: u16) {
     panic!("pid {pid} 被结束之后，端口 {port} 仍在接受连接");
 }
 
+/// 用户提供的说明只属于一次启动。两个实例共享同一条批量命令，各自用自己的配置脱敏。
+#[test]
+fn launch_metadata_follows_each_launch_not_the_desired_state() {
+    let home = TestHome::new();
+    let run_dir = home.path().join("run");
+    let key = "test-launch-private-key";
+    let note = format!("handoff by {key}");
+    let mut ports = Vec::new();
+    for name in ["one", "two"] {
+        let cfg = home.path().join(format!("{name}.toml"));
+        fs::write(
+            &cfg,
+            format!("listen_addr='127.0.0.1:0'\nbase_url='http://127.0.0.1:9'\napi_key='{key}'\n"),
+        )
+        .unwrap();
+        let started = document(&run(
+            &home,
+            &[
+                "start",
+                cfg.to_str().unwrap(),
+                "--reason",
+                "plugin",
+                "--note",
+                &note,
+                "--json",
+            ],
+        ));
+        let port = home.track_started_port(&started);
+        ports.push(port);
+        let record: Value = serde_json::from_slice(
+            &fs::read(run_dir.join(format!("{port}.instance.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["launch_reason"], "plugin");
+        assert_eq!(record["launch_note"], "handoff by <secret>");
+        let log = fs::read_to_string(record["log_path"].as_str().unwrap()).unwrap();
+        assert!(
+            log.contains("launch_reason=plugin")
+                && log.contains("handoff by <secret>")
+                && !log.contains(key),
+            "{log}"
+        );
+        let restore = fs::read_to_string(run_dir.join(format!("{port}.restore.json"))).unwrap();
+        for forbidden in [
+            "plugin",
+            "handoff by",
+            "launch_reason",
+            "launch_note",
+            "\"launch\"",
+        ] {
+            assert!(!restore.contains(forbidden));
+        }
+    }
+    let check = |reason: &str, note: &str| {
+        let doc = document(&run(&home, &["status", "--json"]));
+        let rows = doc["instances"].as_array().unwrap();
+        assert_eq!(rows.len(), ports.len());
+        for row in rows {
+            assert_eq!(row["instance"]["launch_reason"], reason);
+            assert_eq!(row["instance"]["launch_note"], note);
+        }
+    };
+    let crash_all = || {
+        for port in &ports {
+            let record: Value = serde_json::from_slice(
+                &fs::read(run_dir.join(format!("{port}.instance.json"))).unwrap(),
+            )
+            .unwrap();
+            crash(record["pid"].as_u64().unwrap(), *port);
+        }
+    };
+    check("plugin", "handoff by <secret>");
+    for (lang, line) in [
+        (
+            "en",
+            "Last start: started by a plugin (handoff by <secret>)",
+        ),
+        ("zh-CN", "最近一次启动：插件启动（handoff by <secret>）"),
+    ] {
+        let out = home
+            .cmd()
+            .env("APROXY_LANG", lang)
+            .arg("status")
+            .output()
+            .report_exit()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().matches(line).count(),
+            2
+        );
+    }
+    run(&home, &["restart", "all"]);
+    check("restart", "");
+    let max_note = "é".repeat(256);
+    run(
+        &home,
+        &["restart", "all", "--reason", "plugin", "--note", &max_note],
+    );
+    check("plugin", &max_note);
+    crash_all();
+    run(
+        &home,
+        &[
+            "restore",
+            "--reason",
+            "restart",
+            "--note",
+            "after maintenance",
+        ],
+    );
+    check("restart", "after maintenance");
+    crash_all();
+    run(&home, &["restore"]);
+    check("restore", "");
+    crash_all();
+    run(
+        &home,
+        &["restore-at-login", "--home", home.path().to_str().unwrap()],
+    );
+    check("login", "");
+}
+
 /// 空 home 也输出完整文档；活动筛选只影响运行中的实例，等待恢复的实例仍可供人和程序查看。
 #[test]
 fn status_json_document() {
@@ -122,6 +245,8 @@ fn status_json_document() {
     assert_eq!(live["port"], port);
     assert_eq!(live["liveness"], "live");
     assert_eq!(live["instance"]["pid"], pid);
+    assert_eq!(live["instance"]["launch_reason"], "start");
+    assert_eq!(live["instance"]["launch_note"], "");
     assert_eq!(live["status"]["state"], "serving");
     assert_eq!(live["restore_pending"], false);
     assert!(live.get("reason").is_none(), "{live}");
@@ -161,7 +286,7 @@ fn status_json_document() {
     let plain = run(&home, &["status"]);
     let stdout = String::from_utf8_lossy(&plain.stdout);
     assert!(
-        stdout.contains("Instances awaiting restore (1)"),
+        stdout.contains("Instances waiting to be restored (1)"),
         "{stdout}"
     );
     assert!(
@@ -533,7 +658,7 @@ fn doctor_json_document() {
     for fragment in [
         "[ERROR] ",
         "Remove this key: aproxy config --config '",
-        "Results: 1 error,",
+        "Results: errors 1,",
         "Instances cannot start with configuration errors",
     ] {
         assert!(stdout.contains(fragment), "{stdout}");
@@ -729,7 +854,7 @@ fn log_replay_is_independent_of_notice_language() {
     };
     aproxy::spec::write_restore_in(&run, &port, &spec).unwrap();
     for (lang, notice, pending) in [
-        ("en", "Log file:", "Instances awaiting restore (1)"),
+        ("en", "Log file:", "Instances waiting to be restored (1)"),
         ("zh-CN", "日志文件:", "等待恢复的实例 (1)"),
     ] {
         let out = home
@@ -879,5 +1004,908 @@ fn restart_formats_json_document() {
         assert_eq!(doc["schema"], 1);
         assert_eq!(doc["error"]["code"], "usage");
         assert_eq!(doc["error"]["details"]["reason"], "format_selection");
+    }
+}
+
+/// 别名、显式默认与目录扫描可以撞上同一目标；备份、报告和重跑都以实际文件为单位。
+#[test]
+fn migrate_preview_apply_and_repeat_in_a_mixed_home() {
+    let h = TestHome::new();
+    let home = h.path();
+    let unscanned = home.join("aliases-only");
+    let configs = home.join("extra-dir");
+    fs::create_dir(&unscanned).unwrap();
+    fs::create_dir(&configs).unwrap();
+    let alias = unscanned.join("legacy.cfg");
+    let extra = configs.join("other.toml");
+    let current = home.join("current.toml");
+    let manual = home.join("manual.toml");
+    let sp = home.join("settings.json");
+    let settings=json!({"aliases":{"demo":alias},"default_config":alias,"config_dirs":[configs],"forward_only":false,"watchdog":false,"download_proxy":"http://username:private-value@proxy.example","download_chain":[{"url":"https://mirror.example","ignored":[{"extra_headers":{"Authorization":"nested-secret"}}]}]}).to_string();
+    h.settings(&settings);
+    let orig = "base_url = 'http://127.0.0.1'\nlisten_addr = '127.0.0.1:0'\n# keep the cap\nmax_body_mb = 17 # important\nread_timeout_secs = 44\n";
+    let other = "base_url='http://127.0.0.1'\nbounded_retry_paths=['/count']\n";
+    let unchanged = "base_url = 'http://127.0.0.1' # leave alone\n";
+    let transform = "max_body_mb=3\n[request_transform]\ncommand='tool'\n";
+    for (p, s) in [
+        (&alias, orig),
+        (&extra, other),
+        (&current, unchanged),
+        (&manual, transform),
+    ] {
+        fs::write(p, s).unwrap();
+    }
+    let all = [
+        (&sp, settings.as_str()),
+        (&alias, orig),
+        (&extra, other),
+        (&current, unchanged),
+        (&manual, transform),
+    ];
+    let backup = |p: &std::path::Path| {
+        let mut n = p.as_os_str().to_owned();
+        n.push(".0.1.bak");
+        std::path::PathBuf::from(n)
+    };
+    let check = |dry| {
+        let args = if dry {
+            vec!["migrate", "--json", "--dry-run"]
+        } else {
+            vec!["migrate", "--json"]
+        };
+        let (doc, stderr) = failed_document(&h, &args, 5);
+        assert!(stderr.is_empty(), "{stderr}");
+        assert!(!doc.to_string().contains("private-value"));
+        assert!(!doc.to_string().contains("nested-secret"));
+        assert_keys(&doc, &["schema", "files", "summary"]);
+        assert_eq!(doc["summary"]["dry_run"], dry);
+        assert_eq!(doc["summary"]["migrated"], 3);
+        assert_eq!(doc["summary"]["current"], 1);
+        assert_eq!(doc["summary"]["needs_review"], 1);
+        let files = doc["files"].as_array().unwrap();
+        assert_eq!(files.len(), all.len());
+        for (p, _) in all {
+            let actual = fs::canonicalize(p).unwrap();
+            let row = files
+                .iter()
+                .find(|r| fs::canonicalize(r["path"].as_str().unwrap()).unwrap() == actual)
+                .unwrap();
+            assert_keys(row, &["path", "outcome", "changes", "issues"]);
+            if *p == manual {
+                assert_eq!(row["outcome"], "needs-review");
+                assert_eq!(row["issues"][0]["key"], "request_transform");
+                assert_eq!(row["issues"][0]["line"], 2);
+            } else if *p == current {
+                assert_eq!(row["outcome"], "current");
+            } else {
+                assert_eq!(row["outcome"], "migrated");
+                assert!(!row["changes"].as_array().unwrap().is_empty());
+            }
+        }
+        doc["files"].clone()
+    };
+    let text = h.cmd().args(["migrate", "--dry-run"]).output().unwrap();
+    assert_eq!(text.status.code(), Some(5));
+    for stream in [&text.stdout, &text.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("nested-secret"));
+    }
+    let preview = check(true);
+    assert!(!home.join("run").exists());
+    for (p, s) in all {
+        assert_eq!(fs::read(p).unwrap(), s.as_bytes());
+        assert!(!backup(p).exists());
+    }
+    assert_eq!(check(false), preview);
+    for (p, s) in all {
+        if *p == current || *p == manual {
+            assert_eq!(fs::read(p).unwrap(), s.as_bytes());
+            assert!(!backup(p).exists());
+        } else {
+            assert_eq!(fs::read(backup(p)).unwrap(), s.as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    fs::metadata(backup(p)).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            #[cfg(windows)]
+            {
+                assert!(
+                    aproxy::fsx::dacl_sddl(&backup(p))
+                        .unwrap()
+                        .starts_with("D:P")
+                );
+            }
+        }
+    }
+    let toml = fs::read_to_string(&alias).unwrap();
+    assert!(toml.contains("# keep the cap") && toml.contains("# important"));
+    assert!(!toml.contains("read_timeout_secs"));
+    assert!(
+        fs::read_to_string(&extra)
+            .unwrap()
+            .contains("[[retry.rules]]")
+    );
+    let files = all.map(|(p, _)| fs::read(p).unwrap());
+    let started = document(&run(&h, &["start", "demo", "--json"]));
+    let port = h.track_started_port(&started);
+    run(&h, &["stop", &port.to_string()]);
+    let (second, _) = failed_document(&h, &["migrate", "--json"], 3);
+    assert_eq!(second["summary"]["current"], 4);
+    assert_eq!(second["summary"]["migrated"], 0);
+    for ((p, s), bytes) in all.into_iter().zip(files) {
+        assert_eq!(fs::read(p).unwrap(), bytes);
+        if *p != current && *p != manual {
+            assert_eq!(fs::read(backup(p)).unwrap(), s.as_bytes());
+        }
+    }
+}
+
+/// 已有不同备份时预演和实际运行都应拒绝；相同备份可用来恢复中断的写入。
+#[test]
+fn migrate_never_overwrites_a_different_backup() {
+    let h = TestHome::new();
+    let backup = h.path().join("settings.json.0.1.bak");
+    let old = r#"{"watchdog":false}"#;
+    h.settings(old);
+    fs::write(&backup, "original").unwrap();
+    for args in [
+        &["migrate", "--dry-run", "--json"][..],
+        &["migrate", "--json"],
+    ] {
+        let (doc, _) = failed_document(&h, args, 3);
+        assert!(
+            doc["files"][0]["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(".0.1.bak")
+        );
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        assert_eq!(
+            fs::read(h.path().join("settings.json")).unwrap(),
+            old.as_bytes()
+        );
+    }
+    fs::write(&backup, old).unwrap();
+    #[cfg(windows)]
+    {
+        // 本机临时目录可能本来就私有；显式开放给 Everyone，避免测试在旧代码上也通过。
+        assert!(
+            h.cmd_with(
+                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join("System32")
+                    .join("icacls.exe")
+            )
+            .arg(&backup)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .status()
+            .unwrap()
+            .success()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert_ne!(
+        aproxy::fsx::access_of(&backup).unwrap(),
+        aproxy::fsx::Access::Private
+    );
+    run(&h, &["migrate", "--dry-run", "--json"]);
+    assert_ne!(
+        aproxy::fsx::access_of(&backup).unwrap(),
+        aproxy::fsx::Access::Private
+    );
+    assert_eq!(
+        document(&run(&h, &["migrate", "--json"]))["summary"]["migrated"],
+        1
+    );
+    assert_eq!(
+        aproxy::fsx::access_of(&backup).unwrap(),
+        aproxy::fsx::Access::Private
+    );
+    let missing = TestHome::unborn();
+    let doc = document(&run(&missing, &["migrate", "--dry-run", "--json"]));
+    assert_eq!(doc["files"], json!([]));
+    assert!(!missing.path().exists());
+    // 命令行点名了一个不存在的文件，不是 settings 里需要人工清理的登记项。
+    let missing = h.path().join("gone.cfg");
+    let (doc, _) = failed_document(&h, &["migrate", "--json", missing.to_str().unwrap()], 1);
+    assert_eq!(doc["summary"]["failed"], 1);
+}
+
+/// 不登记目录或别名，体检能发现的默认 configs/ 里的旧文件也应被无参数迁移处理。
+#[test]
+fn migrate_inventory_includes_the_builtin_configs_directory() {
+    let h = TestHome::new();
+    let dir = h.path().join("configs");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("client.toml");
+    let backup = dir.join("client.toml.0.1.bak");
+    let old = "base_url='http://localhost'\nmax_body_mb=7\n";
+    fs::write(&path, old).unwrap();
+    for args in [
+        &["migrate", "--dry-run", "--json"][..],
+        &["migrate", "--json"],
+    ] {
+        let doc = document(&run(&h, args));
+        assert_eq!(doc["summary"]["migrated"], 1);
+        if args.contains(&"--dry-run") {
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            assert!(!backup.exists());
+        } else {
+            assert_eq!(fs::read_to_string(&backup).unwrap(), old);
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("max_request_mb")
+            );
+        }
+    }
+}
+
+/// 丢失的登记项需要使用者取舍，但不应妨碍本次迁移其他文件。仅真正的读取错误优先退出 1。
+#[test]
+fn migrate_inventory_reports_stale_references_without_blocking_other_files() {
+    let h = TestHome::new();
+    let home = h.path();
+    let alias = home.join("missing-alias.cfg");
+    let default = home.join("missing-default.cfg");
+    let dir = home.join("missing-dir");
+    let settings =
+        json!({"aliases":{"old":alias},"default_config":default,"config_dirs":[dir]}).to_string();
+    h.settings(&settings);
+    let good = home.join("good.toml");
+    let old = "base_url='http://localhost'\nmax_body_mb=9\n";
+    fs::write(&good, old).unwrap();
+    let target_msg = "This alias or default_config points to a file that does not exist; remove the alias or restore the file.";
+    let dir_msg =
+        "This config_dirs entry does not exist; remove it from settings.json or create it.";
+    let section = "0.1.x-to-0.2.x/migrate.md#converting-the-files-with-aproxy-migrate";
+    let preview = h
+        .cmd()
+        .args(["migrate", "--dry-run"])
+        .stdin(Stdio::null())
+        .output()
+        .report_exit()
+        .unwrap();
+    assert_eq!(preview.status.code(), Some(5));
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    assert!(stdout.contains(&format!("({section})")), "{stdout}");
+    for (args, code, migrated) in [
+        (&["migrate", "--dry-run", "--json"][..], 5, 1),
+        (&["migrate", "--json"], 5, 1),
+        (&["migrate", "--json"], 3, 0),
+    ] {
+        let (doc, _) = failed_document(&h, args, code);
+        assert_eq!(doc["summary"]["migrated"], migrated);
+        assert_eq!(doc["summary"]["needs_review"], 3);
+        assert_eq!(doc["summary"]["failed"], 0);
+        for (missing, msg) in [
+            (&alias, target_msg),
+            (&default, target_msg),
+            (&dir, dir_msg),
+        ] {
+            let row = doc["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| {
+                    std::path::Path::new(f["path"].as_str().unwrap()).file_name()
+                        == missing.file_name()
+                })
+                .unwrap();
+            assert_eq!(row["outcome"], "needs-review");
+            assert_eq!(row["issues"][0]["message"], msg);
+            assert_eq!(row["issues"][0]["section"], section);
+            assert!(!missing.exists());
+        }
+        assert_eq!(
+            fs::read_to_string(home.join("settings.json")).unwrap(),
+            settings
+        );
+        if args.contains(&"--dry-run") {
+            assert_eq!(fs::read_to_string(&good).unwrap(), old);
+        } else {
+            assert!(
+                fs::read_to_string(&good)
+                    .unwrap()
+                    .contains("max_request_mb")
+            );
+            assert_eq!(
+                fs::read_to_string(home.join("good.toml.0.1.bak")).unwrap(),
+                old
+            );
+        }
+    }
+    fs::write(&alias, [0xff]).unwrap();
+    let (doc, _) = failed_document(&h, &["migrate", "--json"], 1);
+    assert_eq!(doc["summary"]["failed"], 1);
+    assert_eq!(doc["summary"]["needs_review"], 2);
+}
+
+/// 同一份严格解析既给体检定专用码，也决定何时能建议迁移而不是手工修复。
+#[test]
+fn migrate_suggestions_are_specific_to_legacy_files() {
+    let h = TestHome::new();
+    let c = h.path().join("sample.toml");
+    for (settings, toml, legacy) in [
+        (r#"{"watchdog":false}"#, "base_url='http://localhost'", true),
+        (
+            r#"{"watchdog":"wrong"}"#,
+            "base_url='http://localhost'",
+            false,
+        ),
+        ("{}", "max_body_mb=1", true),
+        ("{}", "max_body_mb=1\nunrelated=2", false),
+        ("{}", "'format[0].mode'='spawn'", false),
+    ] {
+        h.settings(settings);
+        fs::write(&c, toml).unwrap();
+        let (_, stderr) = failed_document(&h, &["start", c.to_str().unwrap(), "--json"], 3);
+        assert_eq!(
+            stderr
+                .trim_end()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("aproxy migrate --dry-run"),
+            legacy,
+            "{stderr}"
+        );
+        let (doc, _) = failed_document(&h, &["doctor", "--json"], 3);
+        assert_eq!(doc.to_string().contains("config_legacy_shape"), legacy);
+        assert_eq!(doc.to_string().contains("aproxy migrate --dry-run"), legacy);
+        assert_eq!(fs::read(&c).unwrap(), toml.as_bytes());
+        assert_eq!(
+            fs::read(h.path().join("settings.json")).unwrap(),
+            settings.as_bytes()
+        );
+    }
+}
+
+/// 有路径时只处理指定配置；没有路径时，损坏的设置仍能提供部分清单，但不能用于启动。
+#[test]
+fn migrate_limits_explicit_targets_and_discovers_readable_directory_entries() {
+    let h = TestHome::new();
+    let outside = TestHome::new();
+    let config = outside.path().join("one file.toml");
+    let other = h.path().join("ignored.toml");
+    let old = "base_url='http://127.0.0.1'\nmax_body_mb=3\n";
+    fs::write(&config, old).unwrap();
+    fs::write(&other, old).unwrap();
+    let sp = h.path().join("settings.json");
+    h.settings("{}");
+    let path = config.to_str().unwrap();
+    for args in [
+        vec!["start", path, "--json"],
+        vec!["config", "--config", path, "show", "--json"],
+    ] {
+        let (doc, stderr) = failed_document(&h, &args, 3);
+        let hint = aproxy::migrate::path_hint(&config).render(aproxy_ipc::i18n::Lang::En);
+        assert!(hint.contains(path));
+        assert!(stderr.trim_end().ends_with(&hint), "{stderr}");
+        let ds = doc
+            .pointer("/error/details/diagnostics")
+            .or_else(|| doc.get("diagnostics"))
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(
+            ds.iter()
+                .any(|d| d["code"] == "config_legacy_shape" && d["message"] == hint)
+        );
+    }
+    let second = outside.path().join(".").join("one file.toml");
+    let args = [path, second.to_str().unwrap(), path];
+    for dry in [true, false] {
+        let mut cmd = vec!["migrate", "--json"];
+        if dry {
+            cmd.push("--dry-run");
+        }
+        cmd.extend(args);
+        let doc = document(&run(&h, &cmd));
+        assert_eq!(doc["files"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["files"][0]["outcome"], "migrated");
+        assert_eq!(fs::read(&sp).unwrap(), b"{}");
+        assert_eq!(fs::read_to_string(&other).unwrap(), old);
+        assert_eq!(fs::read_to_string(&config).unwrap() == old, dry);
+    }
+    h.settings(&json!({"config_dirs":[outside.path(),7]}).to_string());
+    let (doc, _) = failed_document(&h, &["migrate", "--dry-run", "--json"], 3);
+    assert!(
+        doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["outcome"] == "current"
+                && fs::canonicalize(f["path"].as_str().unwrap()).unwrap()
+                    == fs::canonicalize(&config).unwrap())
+    );
+    let reserved = outside.path().join("other.0.1.BaK");
+    fs::write(&reserved, old).unwrap();
+    let (doc, _) = failed_document(&h, &["migrate", "--json", reserved.to_str().unwrap()], 3);
+    assert!(
+        doc["files"][0]["issues"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("migration backup")
+    );
+    assert_eq!(fs::read_to_string(reserved).unwrap(), old);
+}
+
+#[cfg(unix)]
+#[test]
+fn migrate_keeps_linked_files_together() {
+    use std::os::unix::fs::MetadataExt;
+    let h = TestHome::new();
+    let path = h.path().join("a.toml");
+    let link = h.path().join("alias");
+    let old = "base_url='http://localhost'\nforward_only=true";
+    fs::write(&path, old).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    let actual = fs::canonicalize(&path).unwrap();
+    for flags in [
+        vec!["migrate", "--dry-run", "--json"],
+        vec!["migrate", "--json"],
+    ] {
+        let (doc, _) = failed_document(&h, &flags, 3);
+        let row = doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| fs::canonicalize(f["path"].as_str().unwrap()).unwrap() == actual)
+            .expect("missing a.toml in migration report");
+        assert_eq!(row["outcome"], "needs-review");
+        assert_eq!(
+            row["issues"][0]["message"],
+            "This file has other hard links; migrating it would separate them."
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            fs::metadata(&link).unwrap().ino()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        assert!(!h.path().join("a.toml.0.1.bak").exists());
+    }
+}
+
+/// 目录与 clap 的用法诊断不依赖文件；真正选择一条链才按 show 的规则加载配置。
+#[test]
+fn config_chain_catalog_usage_and_loading() {
+    let h = TestHome::unborn();
+    for flags in [
+        vec!["--chain", "elsewhere"],
+        vec!["--effective", "--chain"],
+        vec!["--chain", "formats", "--effective"],
+    ] {
+        let out = h
+            .cmd()
+            .args(["config", "show"])
+            .args(&flags)
+            .output()
+            .report_exit()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        if flags.contains(&"elsewhere") {
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                err.contains("overrides") && err.contains("formats"),
+                "{err}"
+            );
+        }
+        assert!(!h.path().exists());
+    }
+    let h = TestHome::new();
+    h.settings(r#"{"default_config":"missing-default.toml"}"#);
+    let output = run(&h, &["config", "show", "--chain"]);
+    let names: Vec<_> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l.split_once(": ").unwrap().0)
+        .collect();
+    assert_eq!(names, ["overrides", "formats"]);
+    let catalog = document(&run(&h, &["config", "show", "--chain", "--json"]));
+    assert_keys(&catalog, &["schema", "chains"]);
+    assert_eq!(catalog["chains"].as_array().unwrap().len(), 2);
+    // clap 默认拿枚举的 Rust 文档作长帮助；与目录逐行对照，不能串到另一种语言。
+    for lang in ["en", "zh-CN"] {
+        let output = |flag| {
+            let out = h
+                .cmd()
+                .env("APROXY_LANG", lang)
+                .args(["config", "show", flag])
+                .output()
+                .report_exit()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let help = output("--help");
+        for line in output("--chain").lines() {
+            let (_, description) = line.split_once(": ").unwrap();
+            assert!(help.contains(description), "{help}");
+        }
+    }
+    for (row, name) in catalog["chains"].as_array().unwrap().iter().zip(names) {
+        assert_keys(row, &["name", "description"]);
+        assert_eq!(row["name"], name);
+        assert!(!row["description"].as_str().unwrap().is_empty());
+    }
+    for flags in [vec![], vec!["--config", "missing-explicit.toml"]] {
+        let mut args = vec!["config", "show", "--json"];
+        args.extend(flags);
+        let plain = failed_document(&h, &args, 4);
+        for chain in ["overrides", "formats"] {
+            let mut args = args.clone();
+            args.extend(["--chain", chain]);
+            assert_eq!(failed_document(&h, &args, 4), plain);
+        }
+    }
+    let path = h.path().join("config.toml");
+    h.settings("{}");
+    fs::write(
+        &path,
+        "base_url='http://localhost'\nlisten_addr='127.0.0.1:0'\nunknown_field=true",
+    )
+    .unwrap();
+    let plain = failed_document(&h, &["config", "show", "--json"], 3);
+    for chain in ["formats", "overrides"] {
+        let (doc, err) = failed_document(&h, &["config", "show", "--chain", chain, "--json"], 3);
+        assert_eq!(doc["diagnostics"], plain.0["diagnostics"]);
+        assert_eq!(err, plain.1);
+    }
+}
+
+/// 实际命令的每个键都与 --effective 的独立出口对照；头的大小写、目标绑定与环境是三种不同的合并规则。
+#[test]
+fn config_chain_overrides_matches_effective_and_masks_every_layer() {
+    let h = TestHome::new();
+    let path = h.path().join("chosen.toml");
+    fs::write(
+        &path,
+        r#"base_url='http://localhost/own'
+listen_addr='127.0.0.1:0'
+api_key='FAKE-file-key-1234'
+max_response_mb=11
+proxy='http://localhost:81'
+proxy_password='FAKE-file-password'
+[extra_headers]
+'X.TEAM'='same-file'
+'X.Team'='file'
+[override_headers]
+Authorization='FAKE-header-file'
+"#,
+    )
+    .unwrap();
+    h.settings(&json!({"default_config": path, "aliases": {"chosen":path}, "watchdog":{"enabled":false}, "defaults":{
+        "base_url":"http://localhost/default", "api_key":"FAKE-withheld-key", "max_response_mb":22, "disk_cache":true, "proxy":"http://localhost:81", "proxy_password":"FAKE-settings-password", "extra_headers":{"x.team":"settings", "x-token":"FAKE-withheld-header"}, "override_headers":{"authorization":"FAKE-withheld-auth"}
+    }}).to_string());
+    let cmd = |args: &[&str]| {
+        let out = h
+            .cmd()
+            .env("HTTPS_PROXY", "http://user:FAKE-env-password@localhost:82")
+            .args(["config", "show"])
+            .args(args)
+            .output()
+            .report_exit()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for bytes in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for secret in [
+                "FAKE-file-key-1234",
+                "FAKE-file-password",
+                "FAKE-header-file",
+                "FAKE-withheld-key",
+                "FAKE-settings-password",
+                "FAKE-withheld-header",
+                "FAKE-withheld-auth",
+                "FAKE-env-password",
+            ] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+        out
+    };
+    let effective = document(&cmd(&["--effective", "--json"]));
+    let doc = document(&cmd(&[
+        "--chain",
+        "overrides",
+        "--config",
+        "chosen",
+        "--json",
+    ]));
+    assert_keys(
+        &doc,
+        &[
+            "schema",
+            "chain",
+            "file",
+            "start_options_included",
+            "keys",
+            "diagnostics",
+        ],
+    );
+    assert_eq!(doc["chain"], "overrides");
+    assert_eq!(doc["start_options_included"], false);
+    assert_eq!(
+        fs::canonicalize(doc["file"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(path).unwrap()
+    );
+    assert_eq!(doc["diagnostics"], effective["diagnostics"]);
+    let rows = doc["keys"].as_array().unwrap();
+    let row = |key: &str| rows.iter().find(|r| r["key"] == key).unwrap();
+    for key in effective["sources"].as_object().unwrap().keys() {
+        assert_eq!(row(key)["source"], effective["sources"][key]);
+    }
+    for r in rows {
+        assert_keys(
+            r,
+            &[
+                "key",
+                "source",
+                "value",
+                "shadowed",
+                "withheld",
+                "instance_only",
+            ],
+        );
+        let key = r["key"].as_str().unwrap();
+        assert_eq!(r["source"], effective["sources"][key]);
+        assert_eq!(
+            &r["value"],
+            aproxy::config::view::get(&effective["values"], key)
+                .unwrap()
+                .unwrap_or(&Value::Null)
+        );
+    }
+    assert_eq!(
+        row("max_response_mb")["shadowed"],
+        json!([{"source":"settings","value":22},{"source":"default","value":256}])
+    );
+    assert_eq!(
+        row("extra_headers.\"X.Team\"")["shadowed"],
+        json!([{"source":"settings","value":"settings"}])
+    );
+    assert_eq!(
+        row("proxy_password")["shadowed"][0]["value"]["secret"],
+        true
+    );
+    assert_eq!(
+        row("proxy")["shadowed"][1],
+        json!({"source":"env", "value":{"HTTPS_PROXY":"http://***@localhost:82"}})
+    );
+    for key in [
+        "api_key",
+        "extra_headers.x-token",
+        "override_headers.Authorization",
+    ] {
+        assert_eq!(row(key)["withheld"][0]["reason"], "base_url_differs");
+    }
+    for key in ["listen_addr", "log_file", "format"] {
+        assert_eq!(row(key)["instance_only"], true);
+        assert_eq!(row(key)["shadowed"], json!([]));
+    }
+    let text = String::from_utf8(cmd(&["--chain", "overrides"]).stdout).unwrap();
+    assert!(
+        text.contains("settings.json global default set 22 (shadowed)")
+            && text.contains("start options")
+    );
+    let key_block = text
+        .split_once("api_key ")
+        .unwrap()
+        .1
+        .split_once("delivery ")
+        .unwrap()
+        .0;
+    assert!(key_block.contains("not inherited") && key_block.contains("api_key  default target:"));
+
+    h.settings(r#"{"defaults":{"base_url":"http://localhost"}}"#);
+    let doc = document(&cmd(&["--chain", "overrides", "--json"]));
+    let proxy = doc["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "proxy")
+        .unwrap();
+    assert_eq!(proxy["source"], "env");
+    assert_eq!(proxy["value"], Value::Null);
+    assert_eq!(
+        proxy["environment"],
+        json!({"HTTPS_PROXY":"http://***@localhost:82"})
+    );
+}
+
+/// 没有这些可执行文件也能展示完整协议事实；若去握手，必定无法成功。
+const CHAIN_FORMATS: &str = r#"base_url='http://localhost'
+listen_addr='127.0.0.1:0'
+[[format]]
+name='keys'
+command='no-such-keys'
+stages=['request','response','decide']
+args=['--api-key','fakeArgKey','--url','http://u:fakeURL@localhost']
+env={CHAIN_KEY='fakeEnvValue'}
+[[format]]
+name='route'
+command='no-such-route'
+process='persistent'
+stages=['request','retry','stream','notify']
+required=false
+breaker_failures=2
+breaker_cooldown_secs=7
+worker_idle_secs=1
+[[format]]
+name='convert'
+command='no-such-convert'
+stages=['request','retry','response','decide']
+timeout_secs=12
+decide_timeout_secs=4
+[[format]]
+name='inspect'
+command='no-such-inspect'
+process='persistent'
+stages=['stream']
+"#;
+
+#[test]
+fn config_chain_formats_document_and_english_text() {
+    let h = TestHome::new();
+    fs::write(h.path().join("config.toml"), CHAIN_FORMATS).unwrap();
+    let doc = document(&run(
+        &h,
+        &["config", "show", "--chain", "formats", "--json"],
+    ));
+    assert_keys(
+        &doc,
+        &[
+            "schema",
+            "file",
+            "chain",
+            "diagnostics",
+            "entries",
+            "stages",
+            "facts",
+            "not_known",
+            "observe_at",
+        ],
+    );
+    assert_eq!(doc["chain"], "formats");
+    assert_eq!(doc["diagnostics"], json!([]));
+    assert_eq!(
+        doc["entries"],
+        json!([
+            {"name":"keys","command":"no-such-keys","args":["--api-key","<secret>","--url","http://***@localhost"],"env_names":["CHAIN_KEY"],"process":"spawn","required":true,"stages":["request","response","decide"]},
+            {"name":"route","command":"no-such-route","args":[],"env_names":[],"process":"persistent","required":false,"stages":["request","retry","stream","notify"],"worker_idle_secs":1,"breaker_failures":2,"breaker_cooldown_secs":7},
+            {"name":"convert","command":"no-such-convert","args":[],"env_names":[],"process":"spawn","required":true,"stages":["request","retry","response","decide"],"timeout_secs":12,"decide_timeout_secs":4},
+            {"name":"inspect","command":"no-such-inspect","args":[],"env_names":[],"process":"persistent","required":true,"stages":["stream"]}
+        ])
+    );
+    assert_eq!(
+        doc["stages"],
+        json!({"request":["keys","route","convert"],"retry":["route","convert"],"decide":["keys","convert"],"response":["convert","keys"],"stream":["inspect","route"],"heartbeat":[],"notify":["route"]})
+    );
+    assert_eq!(
+        doc["facts"],
+        json!({"first_answer":{"delivery":["keys","route","convert"],"decision":["keys","convert"],"reroute":["keys","convert"]},"last_content":{"request":"convert","response":"keys","stream":"route"},"request_on_retry":["route","convert"],"first_attempt_only":["keys"],"skip_on_failure_or_open_breaker":["route"],"notify_observes_only":true})
+    );
+    assert_eq!(
+        doc["not_known"],
+        json!(["content_effects", "final_protocol"])
+    );
+    assert_eq!(
+        doc["observe_at"],
+        json!(["desktop_request_detail.protocol_path", "aproxy logs"])
+    );
+    let text =
+        String::from_utf8(run(&h, &["config", "show", "--chain", "formats"]).stdout).unwrap();
+    for line in [
+        "request: keys → route → convert",
+        "response: convert → keys",
+        "stream: inspect → route",
+        "heartbeat: no program",
+        "notify: route (observe only)",
+        "first program to give a value",
+        "CHAIN_KEY",
+        "<secret>",
+        "Protocol path",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    for chain in ["overrides", "formats"] {
+        for mode in [vec![], vec!["--json"]] {
+            let mut args = vec!["config", "show", "--chain", chain];
+            args.extend(mode);
+            let output = String::from_utf8(run(&h, &args).stdout).unwrap();
+            for secret in ["fakeArgKey", "fakeURL", "fakeEnvValue"] {
+                assert!(!output.contains(secret));
+            }
+        }
+    }
+}
+
+#[test]
+fn config_chain_formats_chinese_text_and_empty_chain() {
+    let h = TestHome::new();
+    let cfg = h.path().join("config.toml");
+    fs::write(&cfg, CHAIN_FORMATS).unwrap();
+    let show = || {
+        let out = h
+            .cmd()
+            .env("APROXY_LANG", "zh-CN")
+            .args(["config", "show", "--chain", "formats"])
+            .output()
+            .report_exit()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = show();
+    for line in [
+        "各阶段的程序",
+        "stream: inspect → route",
+        "heartbeat: 没有程序",
+        "只观察",
+        "只在首次尝试调用的 request 程序：keys",
+        "协议路径",
+        "aproxy logs",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    fs::write(
+        cfg,
+        "base_url='http://localhost'\nlisten_addr='127.0.0.1:0'",
+    )
+    .unwrap();
+    assert_eq!(show().trim(), "这份配置没有 format 程序。");
+    let empty = document(&run(
+        &h,
+        &["config", "show", "--chain", "formats", "--json"],
+    ));
+    assert_eq!(empty["entries"], json!([]));
+    assert!(
+        empty["stages"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v == &json!([]))
+    );
+}
+
+/// 回程方向也包括心跳；有诊断的 format 数组不能把被丢弃的程序或它的环境带进生效链。
+#[test]
+fn config_chain_heartbeat_order_and_rejected_entry() {
+    let h = TestHome::new();
+    let cfg = h.path().join("config.toml");
+    let text = CHAIN_FORMATS.replace("'response','decide'", "'response','decide','heartbeat'");
+    fs::write(&cfg, &text).unwrap();
+    let formats = document(&run(
+        &h,
+        &["config", "show", "--chain", "formats", "--json"],
+    ));
+    assert_eq!(formats["stages"]["heartbeat"], json!(["convert", "keys"]));
+    fs::write(&cfg, text + "\n[[format]]\ncommand='discarded'\nstages=['absent']\nenv={K=['FAKE-rejected-value']}\n").unwrap();
+    for chain in ["overrides", "formats"] {
+        let (doc, _) = failed_document(&h, &["config", "show", "--chain", chain, "--json"], 3);
+        assert!(!doc.to_string().contains("FAKE-rejected-value"));
+        let entries = if chain == "formats" {
+            &doc["entries"]
+        } else {
+            &doc["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == "format")
+                .unwrap()["value"]
+        };
+        assert_eq!(entries.as_array().unwrap().len(), 4);
     }
 }

@@ -16,6 +16,9 @@
 # 链接 GTK 与 WebKitGTK，缺库或库太旧时连 --version 都起不来）：musl、glibc 低于
 # DESKTOP_MIN_GLIBC、找不到 libwebkit2gtk-4.1 的装 headless 并说明原因；下载后带界面的版本
 # 自检跑不起来（例如 WebKitGTK 低于 2.40）也改装 headless。指定了 desktop 而本机跑不了就报错退出。
+# 指路 skill：skill 文档落位后，由装好的 aproxy 把其中极简的 aproxy/SKILL.md 复制到
+# ~/.agents/skills/ 与 Claude Code 的 skills 目录，告诉 agent 完整 skill 在 $APROXY_HOME/skills/；
+# --no-agent-skills 或 APROXY_NO_AGENT_SKILLS=1 跳过这一步，完整 skill 照常落位。
 # 选版规则（无显式 tag 时）：
 #   1. 只认符合项目版本号文法的 tag：vX.Y.Z 或 vX.Y.Z-(alpha|beta|rc).N（同仓库的
 #      format-v* 是另一条发版线；v0.1.0-alpha.12t3 这类历史测试 tag 按 semver 会排在
@@ -27,7 +30,9 @@
 #      --pre` 同一规则：按版本号而非创建时间，补丁版晚于预发布发布时也不会装到更低版本）。
 # 环境变量：
 #   APROXY_HOME     目录根（默认 ~/.aproxy；空或只含空白视为未设，否则必须是绝对路径）
+#   APROXY_NO_PATH=1     跳过 PATH 配置（等效 --no-path）
 #   APROXY_NO_SKILLS=1   跳过 skill 文档
+#   APROXY_NO_AGENT_SKILLS=1  不往 agent 目录写指路 skill（等效 --no-agent-skills）
 #   APROXY_PRE=1    等效 --pre
 #   APROXY_VARIANT  等效 --variant（desktop 或 headless）
 #   APROXY_DL_PROXY 下载代理（仅本次；与上游请求代理完全无关）
@@ -289,7 +294,11 @@ desktop_blocker() {
 # asset_for <desktop|headless> <目标三元组去掉架构的部分，如 unknown-linux-gnu>：发布资产名
 asset_for() {
     prefix="aproxy-"
-    [ "$1" = headless ] && prefix="aproxy-headless-"
+    # 0.1.x 只有一个变体；0.2.0 的预发布已经使用两套资产名。
+    case "$TAG:$1" in
+        v0.[01].*:*) ;;
+        *:headless) prefix="aproxy-headless-" ;;
+    esac
     echo "${prefix}${rust_arch}-$2${EXE_SUFFIX}"
 }
 
@@ -309,11 +318,15 @@ download_binary() {
 }
 
 main() {
+    no_path="${APROXY_NO_PATH:-0}"
+    no_agent_skills="${APROXY_NO_AGENT_SKILLS:-0}"
     want_pre="${APROXY_PRE:-0}"
     VARIANT="${APROXY_VARIANT:-}"
     TAG=""
     while [ $# -gt 0 ]; do
         case "$1" in
+            --no-path) no_path=1 ;;
+            --no-agent-skills) no_agent_skills=1 ;;
             --pre) want_pre=1 ;;
             --variant)
                 # 放在最后又没给值：先报错，不然下面的 shift 在 dash 里报「can't shift」、
@@ -321,7 +334,7 @@ main() {
                 [ $# -ge 2 ] || { echo "--variant 需要一个值（desktop 或 headless）" >&2; exit 1; }
                 shift; VARIANT="$1" ;;
             --variant=*) VARIANT="${1#--variant=}" ;;
-            -*) echo "未知参数: $1（可用: --pre、--variant desktop|headless、tag）" >&2; exit 1 ;;
+            -*) echo "未知参数: $1（可用: --no-path、--no-agent-skills、--pre、--variant desktop|headless、tag）" >&2; exit 1 ;;
             *) TAG="$1" ;;
         esac
         shift
@@ -417,7 +430,8 @@ main() {
     # ---- 下载二进制 + 校验 + 自证 + 落位 ----
     ASSET=$(asset_for "$VARIANT" "$platform")
     download_binary "$ASSET"
-    if ! self_test "$STAGED" && [ "$variant_auto" = 1 ]; then
+    if ! self_test "$STAGED" && [ "$variant_auto" = 1 ] \
+        && [ "$ASSET" != "$(asset_for headless "$platform")" ]; then
         # 没指定变体时，带界面的版本跑不起来（WebKitGTK 低于 2.40、缺别的界面库）就改装无界面的
         why=$("$STAGED" --version </dev/null 2>&1 | head -n 1 || true)
         echo "带桌面界面的版本在本机起不来（${why:-原因未知}），改装无界面的 headless 版本 ..." >&2
@@ -454,6 +468,7 @@ main() {
     mv "$STAGED" "$BIN_DIR/$BIN_NAME"
 
     # ---- skill 文档（非强制：失败不影响安装）----
+    skills_published=0
     if [ "${APROXY_NO_SKILLS:-}" != "1" ]; then
         if fetch "$BASE/aproxy-skills.zip" "$TMP_DIR/aproxy-skills.zip" 2>/dev/null \
             && fetch "$BASE/aproxy-skills.zip.sha256" "$TMP_DIR/aproxy-skills.zip.sha256" 2>/dev/null; then
@@ -470,7 +485,7 @@ main() {
                 else
                     false
                 fi \
-                    && echo "skill 文档已就位 $SKILLS_DIR（按所用 agent 的方式链接/复制到其 skills 目录）" \
+                    && { skills_published=1; echo "skill 文档已就位 $SKILLS_DIR"; } \
                     || echo "skill 文档解压失败（需要 unzip 或 python3），跳过（不影响安装）"
             else
                 echo "skill 文档 SHA256 校验失败，跳过（不影响安装）"
@@ -485,15 +500,26 @@ main() {
     echo "aProxy 已安装: $BIN_DIR/$BIN_NAME（$VARIANT）"
     if [ -n "$headless_reason" ]; then
         echo "装的是无界面的 headless 版本（$headless_reason）：代理与命令行完全相同，只是没有 aproxy desktop 窗口。"
-        echo "  装好所需的系统库之后，可用 aproxy install --variant desktop 换成带界面的版本。"
     fi
-    case ":$PATH:" in
-        *":$BIN_DIR:"*) ;;
+    # 自检过的资产可能已从 gnu 回退到 musl，即使最初没有检测到 musl。
+    case "$ASSET" in
+        *-unknown-linux-musl)
+            echo "  musl 构建只发布 headless 版本；在 glibc 的 Linux 发行版上，可以改装 gnu 构建的带界面版本。" ;;
         *)
-            echo "注意: $BIN_DIR 不在 PATH 中——加入后即可直接使用 aproxy 命令："
-            echo "  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.profile && source ~/.profile"
-            ;;
+            if [ -n "$headless_reason" ]; then
+                echo "  装好所需的系统库之后，可用 aproxy install --variant desktop 换成带界面的版本。"
+            fi ;;
     esac
+    # 文件已落位，复用二进制的环境集成；显式选了旧版、不认识该入口时仍是成功首装。
+    set -- install --adopt --integrate-only
+    if [ "$no_path" = 1 ]; then set -- "$@" --no-path; fi
+    if [ "$no_agent_skills" = 1 ]; then set -- "$@" --no-agent-skills; fi
+    # 没有发布文档时，即使 home 里有旧文件，也不能用它们注册指路 skill。
+    if [ "$skills_published" != 1 ]; then set -- "$@" --no-skills; fi
+    if ! APROXY_HOME="$APROXY_HOME" "$BIN_DIR/$BIN_NAME" "$@"; then
+        echo "未能配置用户环境；二进制已安装。" >&2
+        if [ "$no_path" != 1 ]; then echo "请手动将 $BIN_DIR 加入当前用户的 PATH，然后打开新终端。" >&2; fi
+    fi
     echo "下一步: 先配置上游（新装机没有 base_url，直接启动会失败），再启动："
     echo "  aproxy config set base_url <上游地址>"
     echo "  aproxy config set api_key <密钥>"

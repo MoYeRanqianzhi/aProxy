@@ -6,7 +6,7 @@
 #
 # 用法：
 #   irm https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/scripts/install.ps1 | iex
-#   或本地执行：pwsh -File scripts/install.ps1 [-Version <tag>] [-Pre] [-NoSkills]
+#   或本地执行：pwsh -File scripts/install.ps1 [-Version <tag>] [-Pre] [-NoSkills] [-NoAgentSkills]
 #   irm | iex 无法传参，用环境变量代替：
 #     $env:APROXY_PRE = "1"; irm https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/scripts/install.ps1 | iex
 #
@@ -23,7 +23,9 @@
 # 环境变量：
 #   APROXY_HOME       根目录（默认 ~\.aproxy）——bin/skills/run 全目录的根；空或只含空白
 #                     视为未设，否则必须是绝对路径
+#   APROXY_NO_PATH=1    跳过 PATH 配置（等效 -NoPath）
 #   APROXY_NO_SKILLS=1  跳过 skill 文档（等效 -NoSkills）
+#   APROXY_NO_AGENT_SKILLS=1  不往 agent 目录写指路 skill（等效 -NoAgentSkills）
 #   APROXY_PRE=1      等效 -Pre
 #   APROXY_DL_PROXY   下载代理（等效 -DownloadProxy；仅本次，与上游请求代理完全无关）
 #
@@ -34,16 +36,18 @@
 
 param(
     [string]$Version = "",      # 指定 tag（Releases 页上的版本号，形如 vX.Y.Z 或 vX.Y.Z-alpha.N）；空 = 按上面的选版规则
+    [switch]$NoPath,            # 不配置当前用户的 PATH
     [switch]$NoSkills,          # 跳过 skill 文档下载
     [string]$DownloadProxy = "", # 下载代理（仅本次；与上游请求代理完全无关）
-    [switch]$Pre                # 允许安装预发布（取版本号最大的 v* release）
+    [switch]$Pre,               # 允许安装预发布（取版本号最大的 v* release）
+    [switch]$NoAgentSkills      # 不把极简的指路 skill aproxy/SKILL.md 复制到 ~/.agents/skills/ 与 Claude Code 的 skills 目录；完整 skill 照常落位
 )
 
 # 主体全部放进函数：`irm | iex` 在用户自己的会话里执行，顶层 exit 会直接关掉
 # 用户的 PowerShell 窗口，顶层设置的 $ErrorActionPreference 也会泄漏到会话里。
 # 函数内用 return/throw 收场，$ErrorActionPreference 随函数作用域结束自动还原。
 function Install-AProxy {
-    param([string]$Version, [bool]$NoSkills, [string]$DownloadProxy, [bool]$Pre)
+    param([string]$Version, [bool]$NoPath, [bool]$NoSkills, [string]$DownloadProxy, [bool]$Pre, [bool]$NoAgentSkills)
 
     $ErrorActionPreference = "Stop"
     # Windows PowerShell 5.1 在较老的系统上默认只启用 TLS 1.0/1.1，访问 GitHub 会
@@ -153,7 +157,14 @@ function Install-AProxy {
     Write-Host "安装 aProxy $tag"
 
     # 本脚本不探测 AVX2（保守拉 baseline）；指令集变体选择由 `aproxy install` 做
-    $asset = "aproxy-x86_64-pc-windows-msvc.exe"
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    # 0.1.x 也使用未加前缀的 baseline 名称；早期 tag 可能没有为这个架构发布文件。
+    $asset = switch ($arch) {
+        'AMD64' { 'aproxy-x86_64-pc-windows-msvc.exe' }
+        'x86'   { 'aproxy-i686-pc-windows-msvc.exe' }
+        'ARM64' { 'aproxy-aarch64-pc-windows-msvc.exe' }
+        default { throw "无法识别这台机器的处理器架构（$arch），没有安装任何东西。" }
+    }
     $base = "https://github.com/$Repo/releases/download/$tag"
 
     # home 里会有明文密钥、日志与落盘的请求内容，只让属主访问：新建它时换上不继承上级的
@@ -174,15 +185,31 @@ function Install-AProxy {
         Write-Host "下载二进制 $asset ..."
         $binTmp = Join-Path $TmpDir "aproxy.exe"
         $shaTmp = Join-Path $TmpDir "aproxy.exe.sha256"
-        Get-File "$base/$asset" $binTmp
+        try {
+            Get-File "$base/$asset" $binTmp
+        } catch {
+            if ($tag -like 'v0.1.*' -and $_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+                throw "v0.1.x 没有发布这种架构（$arch）的版本，没有安装任何东西。"
+            }
+            throw
+        }
         Get-File "$base/$asset.sha256" $shaTmp
         Test-Sha256 $binTmp $shaTmp
+        # 校验摘要不代表本机能加载这个镜像；自检成功才允许进入 bin。
+        try {
+            & $binTmp --version 2>$null | Out-Null
+            $runnable = $LASTEXITCODE -eq 0
+        } catch {
+            $runnable = $false
+        }
+        if (-not $runnable) { throw "下载的 aproxy 在这台机器上运行不了（$asset），没有安装任何东西。" }
         Move-Item $binTmp $exePath -Force
 
         # 入口兜底脚本（aproxy.bat）不在这里写：本脚本只做首装，`aproxy install` 每次
         # 交换二进制之前都会自己写好它——只有交换期间 aproxy.exe 才可能短暂缺席
 
         # ---- skill 文档（非强制：失败不影响安装）----
+        $skillsPublished = $false
         if (-not $NoSkills) {
             try {
                 Write-Host "下载 skill 文档 aproxy-skills.zip ..."
@@ -192,7 +219,8 @@ function Install-AProxy {
                 Get-File "$base/aproxy-skills.zip.sha256" $zipSha
                 Test-Sha256 $zipTmp $zipSha
                 Expand-Archive $zipTmp $SkillsDir -Force
-                Write-Host "skill 文档已就位 $SkillsDir（按所用 agent 的方式链接/复制到其 skills 目录）"
+                $skillsPublished = $true
+                Write-Host "skill 文档已就位 $SkillsDir"
             } catch {
                 Write-Host "skill 文档下载失败（不影响安装，可稍后用 aproxy install --skills-only 重试）: $_"
             }
@@ -204,9 +232,17 @@ function Install-AProxy {
 
     Write-Host ""
     Write-Host "aProxy 已安装: $exePath"
-    if ($env:PATH -notlike "*$BinDir*") {
-        Write-Host "注意: $BinDir 不在 PATH 中——将其加入 PATH 后即可直接使用 aproxy 命令："
-        Write-Host ('  [Environment]::SetEnvironmentVariable(''Path'', $env:Path + '';' + $BinDir + ''', ''User'')')
+    $integrationArgs = @('install', '--adopt', '--integrate-only')
+    if ($NoPath) { $integrationArgs += '--no-path' }
+    if ($NoAgentSkills) { $integrationArgs += '--no-agent-skills' }
+    # 没有发布文档时，即使 home 里有旧文件，也不能用它们注册指路 skill。
+    if (-not $skillsPublished) { $integrationArgs += '--no-skills' }
+    try {
+        & $exePath @integrationArgs
+        if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" }
+    } catch {
+        Write-Warning "未能配置用户环境：$_。二进制已安装。"
+        if (-not $NoPath) { Write-Host "请手动将 $BinDir 加入当前用户的 PATH，然后打开新终端。" }
     }
     Write-Host "下一步: 先配置上游（新装机没有 base_url，直接启动会失败），再启动："
     Write-Host "  aproxy config set base_url <上游地址>"
@@ -218,6 +254,8 @@ function Install-AProxy {
 # 环境变量对应 irm | iex 场景（无法传 param）；显式 param 优先
 Install-AProxy `
     -Version $Version `
+    -NoPath ([bool]($NoPath -or $env:APROXY_NO_PATH -eq "1")) `
     -NoSkills ([bool]($NoSkills -or $env:APROXY_NO_SKILLS -eq "1")) `
     -DownloadProxy $(if ($DownloadProxy) { $DownloadProxy } else { $env:APROXY_DL_PROXY }) `
-    -Pre ([bool]($Pre -or $env:APROXY_PRE -eq "1"))
+    -Pre ([bool]($Pre -or $env:APROXY_PRE -eq "1")) `
+    -NoAgentSkills ([bool]($NoAgentSkills -or $env:APROXY_NO_AGENT_SKILLS -eq "1"))

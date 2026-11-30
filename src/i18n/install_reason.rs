@@ -15,21 +15,21 @@ message!(precheck(port: u16), en: "Precheck failed for the instance on port {por
 
 message!(no_reason(), en: "reason not recorded", zh: "原因未记录");
 
-message!(successor_missing(), en: "The successor reported a failure without a reason.", zh: "接手进程报告失败（原因未记录）");
+message!(successor_missing(), en: "The installer that took over reported a failure, but no reason was recorded.", zh: "接手进程报告失败（原因未记录）");
 
 message!(aborted(), en: "Installation was aborted (--abort).", zh: "安装已被中止（--abort）");
 
-message!(halted(cause: &str), en: "The last installation stopped after an instance failed and will not retry automatically ({cause}). Correct the problem and run aproxy install again.", zh: "上次安装因实例级失败已中止，不自动重试（{cause}）。排除原因后重新执行 aproxy install");
+message!(halted(cause: &str), en: "The last installation stopped after an instance failed and will not retry automatically ({cause}). Correct the problem and run aproxy install <target-version> again.", zh: "上次安装因实例级失败已中止，不自动重试（{cause}）。排除原因后重新执行 aproxy install <目标版本>");
 
-message!(owner(pid: u32, phase: InstallPhase, reason: &str), en: "The successor (pid {pid}) exited during {phase:?}: {reason}. Run aproxy install again to resume.", zh: "接手进程（pid {pid}）已退出但安装停在 {phase:?}：{reason}；重新执行 aproxy install 即可接着装完");
+message!(owner(pid: u32, phase: InstallPhase, reason: &str), en: "The installer that took over (pid {pid}) exited with the installation still in phase {phase:?}: {reason}. Run aproxy install <target-version> to finish the installation.", zh: "接手进程（pid {pid}）已退出但安装停在 {phase:?}：{reason}；执行 aproxy install <目标版本> 即可装完");
 
-message!(timeout(secs: u64), en: "Installation did not finish within {secs} seconds. It may still be running. Use aproxy status to check instance versions.", zh: "{secs} 秒内未确认安装完成（可能仍在后台进行）；可用 aproxy status 查看实例版本");
+message!(timeout(secs: u64), en: "Could not confirm that the installation finished within {secs} seconds. It may still be running. Use aproxy status to check instance versions.", zh: "{secs} 秒内未确认安装完成（可能仍在后台进行）；可用 aproxy status 查看实例版本");
 
 message!(panic_at(location: &str), en: "installer panic at {location}", zh: "安装进程在 {location} 意外终止");
 
-message!(no_terminal(status: &str), en: "no terminal state; {status}", zh: "未记录终态；{status}");
+message!(no_terminal(status: &str), en: "no final installation result was recorded; {status}", zh: "未记录终态；{status}");
 
-message!(saving(code: &str, cause: &str, error: &str), en: "{code}: {cause}; saving install/state.json: {error}", zh: "{code}：{cause}；保存 install/state.json 失败：{error}");
+message!(saving(code: &str, cause: &str, error: &str), en: "{code}: {cause}; could not save install/state.json: {error}", zh: "{code}：{cause}；保存 install/state.json 失败：{error}");
 
 message!(exit_status(code: u32), en: "exit status {code} (0x{code:08x})", zh: "退出状态 {code} (0x{code:08x})");
 
@@ -39,6 +39,7 @@ message!(local_variant(path:&str, got:&str, want:&str), en: "{path} is a {got} b
 
 message!(unknown_variant(), en: "unknown variant", zh: "未知变体");
 
+message!(not_installed_image(), en: "Run this command from the installed binary in this home's bin directory.", zh: "请从这个 home 的 bin 目录运行已安装的二进制。");
 message!(self_exe(e:&str), en: "Cannot locate the current executable: {e}", zh: "无法定位自身可执行文件: {e}");
 
 message!(cannot_run(e:&str), en: "The downloaded file cannot run: {e}", zh: "下载产物不可运行: {e}");
@@ -49,11 +50,13 @@ message!(wrong_version(got:&str,target:&str), en: "The downloaded binary reports
 
 message!(download_variant(asset:&str,got:&str,want:&str), en: "Downloaded {asset} reports variant {got}; expected {want}.", zh: "下载的 {asset} 自报变体 {got}，不是要装的 {want}");
 
+message!(musl_desktop(), en: "There is no desktop build for musl; only headless builds are published for it. On a glibc Linux distribution, install the GNU desktop build instead. Nothing was changed.", zh: "musl 没有带界面的版本，只发布 headless 版本；在 glibc 的 Linux 发行版上，可以改装 gnu 构建的带界面版本。什么都没有改动。");
+
 message!(unknown(), en: "unknown", zh: "未知");
 
 message!(asset_failed(asset:&str,e:&str), en: "{asset} cannot run on this system ({e})", zh: "{asset} 在本机不可运行（{e}）");
 
-message!(cannot_abort(phase:InstallPhase), en: "The installation has reached binary replacement (phase {phase:?}) and cannot roll back. Some instances may already run the target version. Interrupted installations resume automatically. For manual recovery, follow the skill’s manual update instructions.", zh: "安装已进入交换阶段（phase {phase:?}），无法回滚——实例可能已开始滚动到新版本。\n中断的安装会自动续作完成；如需手动干预，按 skill 的手动更新兜底路径操作。");
+message!(cannot_abort(phase:InstallPhase), en: "The installation is in phase {phase:?} and can no longer be rolled back. Some instances may already run the target version. Interrupted installations resume automatically. For manual recovery, follow the manual update instructions in the aproxy-cli skill.", zh: "安装处于 {phase:?} 阶段，已不能回滚——实例可能已开始滚动到新版本。\n中断的安装会自动续作完成；如需手动干预，按 skill 的手动更新兜底路径操作。");
 
 /// 安装接手者留下的私有排版参数，不是事件码，也不进入公开的 details。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,6 +89,10 @@ pub enum Cause {
     },
     /// 收编时无法取得本进程的镜像路径。
     SelfExe(String),
+    /// 只有已经在规范位置的镜像才可跳过安装流水线。
+    NotInstalledImage,
+    /// musl 发布只有 headless 产物，在线改装不能跨目标三元组。
+    MuslDesktop,
     /// 下载文件执行探测失败。
     CannotRun(Box<Cause>),
     /// 下载的文件不是可验证的 aProxy 发布产物。
@@ -149,13 +156,13 @@ fn control_evidence<S: serde::Serializer>(
 }
 message!(sources(asset:&str,errors:&str),en:"All download sources failed (asset {asset}):\n  {errors}",zh:"下载链条全失败（asset {asset}）:\n  {errors}");
 impl Cause {
-    /// 只保留可安全记录的文档下载参数；未知的嵌套类型回退到已打码的英文证据。
-    pub(crate) fn scrub_skill_urls(&mut self, clean: &impl Fn(&mut String)) {
+    /// 只保留可安全记录的下载参数；未知的嵌套类型回退到已打码的英文证据。
+    pub(crate) fn scrub_download_urls(&mut self, clean: &impl Fn(&mut String)) {
         match self {
             Self::Sources { asset, failures } => {
                 clean(asset);
                 for (_, e) in failures {
-                    e.scrub_skill_urls(clean);
+                    e.scrub_download_urls(clean);
                 }
             }
             Self::Download(e) => e.scrub(clean),
@@ -195,6 +202,8 @@ impl Cause {
                 got.as_deref().unwrap_or_else(|| unknown_variant(lang)),
                 want,
             ),
+            Self::NotInstalledImage => not_installed_image(lang).into(),
+            Self::MuslDesktop => musl_desktop(lang).into(),
             Self::SelfExe(e) => self_exe(lang, e),
             Self::CannotRun(e) => cannot_run(lang, &e.render(lang)),
             Self::BadDownload(e) => bad_download(lang, &e.render(lang)),

@@ -4,13 +4,18 @@
 //! 中断、中断点不留烂摊子。计划全文见 `.agents/plan/install-v1.md`。
 
 mod events;
+mod integration;
 #[path = "../i18n/install.rs"]
 mod text;
 use aproxy::install::reason::Cause;
 use aproxy_ipc::i18n::{Lang, current as terminal_lang};
 
 use aproxy::cli::InstallArgs;
-use aproxy::install::InstallFailure;
+use aproxy::install::{
+    InstallFailure,
+    flow::{FlowExit, SkillOptions, SkillUpdate},
+    skills::{self, AgentSkillFailure, AgentSkills},
+};
 
 /// 安装者把原因写给用户，按安装码退出；提前失败时也不伪造安装状态。
 fn fail(error: InstallFailure) -> ! {
@@ -46,6 +51,7 @@ fn fail(error: InstallFailure) -> ! {
             &error,
             error.message.lines().next().unwrap_or(&error.message),
         )),
+        None,
     );
     crate::util::exit(error.exit_code())
 }
@@ -100,17 +106,82 @@ pub(crate) async fn handle_install_cmd(args: InstallArgs) {
     if args.json && !args.check {
         return events::stream(install(args)).await;
     }
+    if !args.check && !args.abort && !args.skills_only && args.handover_from.is_none() {
+        // 非 JSON 的发起者也需要本轮的终态；接手的进程沿用它的标识，不另建观察者。
+        use aproxy::install::state::{OBSERVER, Observer};
+        return OBSERVER
+            .scope(
+                Observer {
+                    id: (std::process::id(), aproxy::watchdog::now_millis()),
+                    state: |_| {},
+                    progress: |_, _| {},
+                },
+                install(args),
+            )
+            .await;
+    }
     install(args).await;
+}
+
+fn validate_online_variant(target: &str, variant: Option<&str>) -> Result<(), InstallFailure> {
+    if target.ends_with("-linux-musl") && variant == Some(aproxy::install::force::VARIANT_DESKTOP) {
+        return Err(InstallFailure::because(
+            "install_download_failed",
+            Cause::MuslDesktop,
+        ));
+    }
+    Ok(())
 }
 
 /// 参数已分流：只查询的命令不登记台账，普通安装从登记开始。
 async fn install(args: InstallArgs) {
+    // 变体切换不改变目标三元组；在认领安装或查询渠道前拒绝没有发布的组合。
+    // --from 只核对给定文件，不参与在线选版。
+    if args.from.is_none()
+        && let Err(e) = validate_online_variant(
+            aproxy::install::download::runtime_target(),
+            args.variant.as_deref(),
+        )
+    {
+        if args.check && args.json {
+            super::print_doc(
+                serde_json::json!({"error":{"code":e.code,"message":e.message,"details":e.details}}),
+            );
+        }
+        fail(e);
+    }
     if args.check {
         return run_check(&args).await;
     }
     let home = aproxy_ipc::home::home();
     let run_dir = aproxy::daemon::run_dir();
 
+    if args.integrate_only {
+        let installed = aproxy::install::swap::bin_path_in(&home);
+        if !std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .is_ok_and(|p| installed.canonicalize().is_ok_and(|bin| bin == p))
+        {
+            fail(InstallFailure::because(
+                "install_failed",
+                Cause::NotInstalledImage,
+            ));
+        }
+        events::target(env!("CARGO_PKG_VERSION"));
+        let steps = integration::apply(&home, args.no_path, args.no_shortcut);
+        let agents = if args.no_skills && !args.no_agent_skills {
+            AgentSkills::default()
+        } else {
+            skills::integrate_agent_skills(
+                &home,
+                env!("CARGO_PKG_VERSION"),
+                args.no_agent_skills || !aproxy::settings::load().agent_skills,
+            )
+        };
+        report_agent_skills(&agents, events::say);
+        events::adopted(&steps, &agents);
+        return;
+    }
     if args.abort {
         return handle_abort(&home);
     }
@@ -152,17 +223,26 @@ async fn install(args: InstallArgs) {
         // 续作模式：静默执行（由看护者/CLI 入口/交棒自动拉起）。失败落
         // failed 现场等下次续作，不打扰用户——但首轮失败输出到日志可查。
         // 硬退理由同 report_outcome：续作也可能再次交棒，后台任务不保证已结束
-        let result =
-            aproxy::install::flow::continue_install(&home, &run_dir, args.handover_from).await;
+        let result = aproxy::install::flow::continue_install(
+            &home,
+            &run_dir,
+            args.handover_from,
+            args.no_agent_skills,
+        )
+        .await;
         // 无指名的续作也有自己的调用者：转交后等最终退出码。指名接手者应尽早释放 staging 镜像。
         let result = match result {
-            Ok(aproxy::install::flow::FlowExit::HandedOver) if args.handover_from.is_none() => {
-                await_handover(&home).await
+            Ok(FlowExit::HandedOver { skill }) if args.handover_from.is_none() => {
+                let settings = aproxy::settings::load();
+                finish_handover(&home, skill.as_ref(), settings.download_proxy.as_deref()).await
             }
-            other => other.map(|_| ()),
+            Ok(FlowExit::HandedOver { .. }) => Ok(AgentSkills::default()),
+            Ok(FlowExit::Completed(agents)) => Ok(agents),
+            Err(e) => Err(e),
         };
         match result {
-            Ok(_) => {
+            Ok(agents) => {
+                report_agent_skills(&agents, |_| {});
                 tracing::info!("installation resumed and completed");
                 crate::util::exit(0);
             }
@@ -195,14 +275,16 @@ async fn install(args: InstallArgs) {
             );
             crate::util::exit(i32::from(aproxy_ipc::code::EXIT_USAGE));
         }
-        let code = super::skill::install(args.download_proxy.as_deref(), false).await;
+        let code =
+            super::skill::install(args.download_proxy.as_deref(), args.no_agent_skills, false)
+                .await;
         if code != 0 {
             crate::util::exit(i32::from(code));
         }
         return;
     }
 
-    // --from <路径>：目标版本 = 源二进制自报版本；版本下限与在线安装同一道
+    // --from <路径>：目标版本 = 源二进制自报版本；版本下限与降级确认和在线安装同一道
     // （见 aproxy::install::INSTALL_FLOOR）。同时给了 --variant 时是核对：文件必须正是
     // 这个变体（与 install --force --from 同一语义）
     if let Some(from) = &args.from {
@@ -232,24 +314,19 @@ async fn install(args: InstallArgs) {
                 ));
             }
         }
-        let version = semver::Version::parse(&target).expect("validated version must be semver");
-        if let Err(e) = aproxy::install::install_floor(&version) {
-            fail(InstallFailure::because("install_below_floor", e.into()));
+        let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("build version must be semver");
+        if let Err(e) =
+            aproxy::install::download::check_downgrade(&target, &current, args.allow_downgrade)
+        {
+            fail(e);
         }
         let plan = aproxy::install::flow::InstallPlan {
             target_version: target,
             source: aproxy::install::state::InstallSource::From,
             from: from_path,
         };
-        run_plan(
-            &home,
-            &run_dir,
-            plan,
-            false,
-            !args.no_skills,
-            effective_proxy(&args).as_deref(),
-        )
-        .await;
+        run_plan(&home, &run_dir, plan, &args).await;
         return;
     }
 
@@ -274,15 +351,7 @@ async fn install(args: InstallArgs) {
             source: aproxy::install::state::InstallSource::From,
             from: self_exe,
         };
-        run_plan(
-            &home,
-            &run_dir,
-            plan,
-            true,
-            !args.no_skills,
-            effective_proxy(&args).as_deref(),
-        )
-        .await;
+        run_plan(&home, &run_dir, plan, &args).await;
         return;
     }
 
@@ -459,7 +528,7 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
                     eprintln!("[ERROR] {}", gh_err.render(terminal_lang()));
                     eprintln!("{}", text::explicit_hint(terminal_lang()));
                     let e = InstallFailure::because("install_download_failed", gh_err.into_cause());
-                    events::result("failed", Some((&e, &e.message)));
+                    events::result("failed", Some((&e, &e.message)), None);
                     crate::util::exit(e.exit_code());
                 }
             };
@@ -483,7 +552,7 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
                     }
                     events::target(env!("CARGO_PKG_VERSION"));
                     events::plan(&[]);
-                    events::result("up_to_date", None);
+                    events::result("up_to_date", None, None);
                     return;
                 }
                 LatestDecision::NoneInChannel => {
@@ -498,7 +567,7 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
                     }
                     events::target(env!("CARGO_PKG_VERSION"));
                     events::plan(&[]);
-                    events::result("up_to_date", None);
+                    events::result("up_to_date", None, None);
                     return;
                 }
             }
@@ -669,6 +738,7 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
         events::result(
             "failed",
             Some((e, e.message.lines().next().unwrap_or(&e.message))),
+            None,
         );
         crate::util::exit(e.exit_code());
     };
@@ -693,11 +763,14 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
         &target,
         &fetched.path,
         source,
-        !args.no_skills,
+        SkillOptions {
+            enabled: !args.no_skills,
+            no_agent_skills: args.no_agent_skills,
+        },
         proxy,
     )
     .await;
-    report_outcome(home, result).await;
+    report_outcome(home, result, None, proxy).await;
 }
 
 /// 安装结局的用户可见输出与退出码（三个安装入口共用）。**一律硬退**：
@@ -709,42 +782,111 @@ async fn run_online(home: &std::path::Path, run_dir: &std::path::Path, args: &In
 /// 是退出码 0，agent 会以为升级成功。
 async fn report_outcome(
     home: &std::path::Path,
-    result: Result<aproxy::install::flow::FlowExit, InstallFailure>,
+    result: Result<FlowExit, InstallFailure>,
+    adopt: Option<&InstallArgs>,
+    download_proxy: Option<&str>,
 ) -> ! {
     let result = match result {
-        Ok(aproxy::install::flow::FlowExit::HandedOver) => {
+        Ok(FlowExit::HandedOver { skill }) => {
             events::say(text::handoff(terminal_lang()));
-            await_handover(home).await
+            finish_handover(home, skill.as_ref(), download_proxy).await
         }
-        other => other.map(|_| ()),
+        Ok(FlowExit::Completed(agents)) => Ok(agents),
+        Err(e) => Err(e),
     };
-    if let Err(e) = result {
-        if matches!(
-            e.code.as_str(),
-            "install_unmanaged_instances"
-                | "install_foreground_instances"
-                | "install_precheck_failed"
-        ) {
-            fail(e);
+    let agents = match result {
+        Ok(agents) => agents,
+        Err(e) => {
+            if matches!(
+                e.code.as_str(),
+                "install_unmanaged_instances"
+                    | "install_foreground_instances"
+                    | "install_precheck_failed"
+            ) {
+                fail(e);
+            }
+            let message = text::failed(Lang::En, &e.message);
+            eprintln!(
+                "[ERROR] {}",
+                text::failed(terminal_lang(), &e.render(terminal_lang()))
+            );
+            print_failure_guidance(home);
+            events::result(
+                "failed",
+                Some((&e, message.lines().next().unwrap_or(&message))),
+                None,
+            );
+            crate::util::exit(e.exit_code());
         }
-        let message = text::failed(Lang::En, &e.message);
-        eprintln!(
-            "[ERROR] {}",
-            text::failed(terminal_lang(), &e.render(terminal_lang()))
-        );
-        print_failure_guidance(home);
-        events::result(
-            "failed",
-            Some((&e, message.lines().next().unwrap_or(&message))),
-        );
-        crate::util::exit(e.exit_code());
-    }
+    };
     events::say(text::done(
         terminal_lang(),
         aproxy::install::swap::bin_path_in(home).display(),
     ));
-    events::result("installed", None);
+    report_agent_skills(&agents, events::say);
+    if let Some(args) = adopt {
+        let steps = integration::apply(home, args.no_path, args.no_shortcut);
+        events::adopted(&steps, &agents);
+    } else {
+        events::result("installed", None, Some(&agents));
+    }
     crate::util::exit(0);
+}
+
+fn agent_skill_reason(failure: &AgentSkillFailure, lang: Lang) -> &str {
+    failure
+        .reason
+        .as_deref()
+        .unwrap_or_else(|| text::agent_skills_foreign(lang))
+}
+
+/// 安装事件与独立文档安装使用同一组状态；失败时仍报告另一处已经写入的文件。
+pub(super) fn agent_skills_json(agents: &AgentSkills) -> serde_json::Value {
+    let status = if !agents.failed.is_empty() {
+        "failed"
+    } else if !agents.touched.is_empty() {
+        "changed"
+    } else if agents.attempted {
+        "unchanged"
+    } else {
+        "skipped"
+    };
+    let touched: Vec<_> = agents
+        .touched
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let failed: Vec<_> = agents.failed.iter().map(|failure| serde_json::json!({
+        "dir":failure.dir.display().to_string(),"reason":agent_skill_reason(failure, Lang::En)
+    })).collect();
+    serde_json::json!({"status":status,"touched":touched,"failed":failed})
+}
+
+/// 普通说明遵守调用命令的输出模式，未写入的每个目录始终单独告警。
+pub(super) fn report_agent_skills(agents: &AgentSkills, say: impl FnOnce(String)) {
+    let lang = terminal_lang();
+    if !agents.touched.is_empty() {
+        let files: Vec<_> = agents
+            .touched
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        say(text::agent_skills_changed(lang, &files.join(", ")));
+    } else if agents.opted_out {
+        say(text::agent_skills_skipped(lang).into());
+    } else if agents.attempted && agents.failed.is_empty() {
+        say(text::agent_skills_present(lang).into());
+    }
+    for failure in &agents.failed {
+        eprintln!(
+            "{}",
+            text::agent_skills_failed(
+                lang,
+                failure.dir.display(),
+                agent_skill_reason(failure, lang)
+            )
+        );
+    }
 }
 
 /// 接手者结局等待上限：与安装锁 stale 判定同量级（滚动重启每实例最坏
@@ -755,7 +897,22 @@ const HANDOVER_WAIT_SECS: u64 = aproxy::install::state::STALE_AFTER_SECS;
 /// 清场）或 phase 为 done。cleaning 的持锁与状态写入仍可能失败，不能把它当成成功；
 /// 等待者退出才删得掉的 Windows 旧镜像由接手者在写成 done 后重试。失败判据：phase=failed、
 /// 接手进程已死而安装未终结、等待超时。
-async fn await_handover(home: &std::path::Path) -> Result<(), InstallFailure> {
+async fn finish_handover(
+    home: &std::path::Path,
+    skill: Option<&SkillUpdate>,
+    download_proxy: Option<&str>,
+) -> Result<AgentSkills, InstallFailure> {
+    if await_handover(home).await?
+        && let Some(skill) = skill
+    {
+        return Ok(
+            aproxy::install::flow::update_installed_skills(home, skill, download_proxy).await,
+        );
+    }
+    Ok(AgentSkills::default())
+}
+
+async fn await_handover(home: &std::path::Path) -> Result<bool, InstallFailure> {
     let mut owner = OwnerExit::default();
     wait_for_outcome(home, |pid| owner.observe(pid)).await
 }
@@ -808,18 +965,18 @@ impl OwnerExit {
 async fn wait_for_outcome(
     home: &std::path::Path,
     mut exited: impl FnMut(u32) -> Option<Option<u32>>,
-) -> Result<(), InstallFailure> {
+) -> Result<bool, InstallFailure> {
     use aproxy::install::state::{ExitEvidence, InstallPhase, load_in, state_path_in};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(HANDOVER_WAIT_SECS);
     loop {
         if events::take_outcome(home)? {
-            return Ok(());
+            return Ok(true);
         }
         match load_in(home).inspect(events::observe) {
             None if !state_path_in(home).exists() => {
                 // rename 可能恰在两次读取之间完成。
-                events::take_outcome(home)?;
-                return Ok(());
+                // 不存在也可能是 --abort 或老二进制清场，不能据此发布文档。
+                return events::take_outcome(home);
             }
             // 文件在但读不出（状态损坏）：不臆断，继续等到超时
             None => {}
@@ -830,7 +987,13 @@ async fn wait_for_outcome(
                             .try_with(|o| o.id == id)
                             .unwrap_or(false)
                     }) && exited(s.installer_pid).is_none() => {}
-                InstallPhase::Done => return Ok(()),
+                InstallPhase::Done => {
+                    return Ok(s.report_to.is_some_and(|id| {
+                        aproxy::install::state::OBSERVER
+                            .try_with(|o| o.id == id)
+                            .unwrap_or(false)
+                    }));
+                }
                 InstallPhase::Failed => {
                     return Err(match &s.last_error {
                         Some(reason) => InstallFailure::recorded(&s, reason.clone()),
@@ -905,51 +1068,59 @@ async fn run_plan(
     home: &std::path::Path,
     run_dir: &std::path::Path,
     plan: aproxy::install::flow::InstallPlan,
-    adopt: bool,
-    skill_enabled: bool,
-    download_proxy: Option<&str>,
+    args: &InstallArgs,
 ) {
+    let adopt = args.adopt.then_some(args);
+    let proxy = effective_proxy(args);
     match aproxy::install::flow::check_restartable(home).await {
         Ok(ports) => events::plan(&ports),
         Err(e) => fail(e),
     }
-    if let Err(e) = aproxy::install::flow::check_jurisdiction(run_dir, home, adopt).await {
+    if let Err(e) = aproxy::install::flow::check_jurisdiction(run_dir, home, adopt.is_some()).await
+    {
         fail(e.into());
     }
     let target = plan.target_version.clone();
     events::say(text::install(terminal_lang(), &target));
+    let skill = SkillOptions {
+        enabled: !args.no_skills,
+        no_agent_skills: args.no_agent_skills,
+    };
     let result =
-        aproxy::install::flow::run_install(home, run_dir, &plan, skill_enabled, download_proxy)
-            .await;
-    report_outcome(home, result).await;
+        aproxy::install::flow::run_install(home, run_dir, &plan, skill, proxy.as_deref()).await;
+    report_outcome(home, result, adopt, proxy.as_deref()).await;
 }
 
 /// --abort：显式回滚（仅 swapping 前可完全回滚，此后只进不退）。
 fn handle_abort(home: &std::path::Path) {
-    let Some(state) = aproxy::install::state::load_in(home) else {
-        println!("{}", text::no_installation(terminal_lang()));
-        return;
-    };
-    // swapping 及之后只进不退（运行实例可能已开始滚动）——拒绝并说明
-    if state.phase >= aproxy::install::state::InstallPhase::Swapping {
-        fail(InstallFailure::because(
-            "install_failed",
-            Cause::CannotAbort(state.phase),
-        ));
+    match aproxy::install::state::abort_in(home) {
+        Ok(true) => println!("{}", text::aborted(terminal_lang())),
+        Ok(false) => println!("{}", text::no_installation(terminal_lang())),
+        Err(e) => fail(e),
     }
-    // swapping 前：二进制未动，干净回滚 = 清现场（staging + 状态文件）
-    if let Some(staged) = &state.staged_path {
-        let _ = std::fs::remove_file(staged);
-    }
-    if let Some(v) = Some(state.target_version.clone()) {
-        let _ = std::fs::remove_dir_all(aproxy::install::staging::staging_dir_in(home, &v));
-    }
-    aproxy::install::state::remove_in(home);
-    println!("{}", text::aborted(terminal_lang()));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn musl_rejects_an_explicit_desktop_download() {
+        use super::{Lang, validate_online_variant};
+        let err =
+            validate_online_variant("x86_64-unknown-linux-musl", Some("desktop")).unwrap_err();
+        assert_eq!(err.code, "install_download_failed");
+        assert_eq!(
+            err.message,
+            "There is no desktop build for musl; only headless builds are published for it. On a glibc Linux distribution, install the GNU desktop build instead. Nothing was changed."
+        );
+        assert_eq!(
+            err.render(Lang::Zh),
+            "musl 没有带界面的版本，只发布 headless 版本；在 glibc 的 Linux 发行版上，可以改装 gnu 构建的带界面版本。什么都没有改动。"
+        );
+        assert!(validate_online_variant("aarch64-unknown-linux-musl", Some("headless")).is_ok());
+        assert!(validate_online_variant("aarch64-unknown-linux-musl", None).is_ok());
+        assert!(validate_online_variant("x86_64-unknown-linux-gnu", Some("desktop")).is_ok());
+    }
+
     #[cfg(windows)]
     #[test]
     fn signalled_owner_can_exit_with_still_active_as_its_real_code() {
@@ -979,16 +1150,19 @@ mod tests {
     #[tokio::test]
     async fn terminal_publish_between_state_and_exit_probe_wins() {
         use aproxy::install::state::{self, InstallPhase, InstallSource, InstallState};
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
         for success in [false, true] {
+            // 失败分支保留现场给等待者；成功分支不接管这份现场。
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
             let mut st = InstallState::new_marking("x", InstallSource::From);
             st.phase = InstallPhase::Verifying;
-            st.installer_pid = 1;
-            state::write_in(home, &mut st).unwrap();
-            let result = wait_for_outcome(home, |_| {
+            let other_pid = std::process::id().wrapping_add(1);
+            st.installer_pid = other_pid;
+            let mut st = state::create_new_in(home, st).unwrap();
+            let result = wait_for_outcome(home, |pid| {
+                assert_eq!(pid, other_pid);
                 if success {
-                    state::remove_in(home);
+                    state::remove_in(home, &st).unwrap();
                 } else {
                     state::fail_in(
                         home,
@@ -1015,7 +1189,7 @@ mod tests {
         let home = dir.path();
         let mut st = InstallState::new_marking("x", InstallSource::From);
         st.phase = InstallPhase::Cleaning;
-        state::write_in(home, &mut st).unwrap();
+        let mut st = state::create_new_in(home, st).unwrap();
         let publish = async {
             tokio::task::yield_now().await;
             state::fail_in(

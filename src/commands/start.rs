@@ -67,7 +67,18 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
     let overrides = overrides_from_cli(&args);
     let cfg = match resolve_runtime_config(&overrides, cfg_file) {
         Ok(c) => c,
-        Err(e) => return config_failure(&e).report(json),
+        Err(mut e) => {
+            // 启动目标可能不在 home 的目录清单中；把解析出的实际路径带进同一份双语诊断。
+            if explicit
+                && let ConfigError::Invalid { diagnostics, .. } = &mut e
+                && let Some(hint) = diagnostics
+                    .iter_mut()
+                    .find(|d| d.code == "config_legacy_shape")
+            {
+                hint.message = aproxy::migrate::path_hint(&cfg_path);
+            }
+            return config_failure(&e).report(json);
+        }
     };
     let listen_addr = cfg.listen_addr.clone();
     let port = daemon::port_of(&listen_addr).to_string();
@@ -131,8 +142,9 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
         }
     }
 
+    let launch_info = args.launch.resolve("start");
     if args.foreground {
-        return match serve_forever(cfg, cfg_file, None).await {
+        return match serve_forever(cfg, cfg_file, None, launch_info).await {
             Ok(()) => 0,
             Err(ServeFailure::Launch(reason)) => {
                 report_launch(reason, None);
@@ -149,7 +161,7 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
     let exe = std::env::current_exe().expect("cannot locate the current executable");
     let log_path = crate::server::resolve_daemon_log_path(cfg.log_file.as_deref());
     let spec = spec::capture(cfg_file, overrides, &log_path);
-    let info = match launch(&exe, &spec).await {
+    let info = match launch(&exe, &spec, &launch_info).await {
         Ok(info) => info,
         Err(e) => {
             return super::spawn_failure(&e, |lang| {
@@ -173,7 +185,10 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
     if !cfg.base_url.is_empty() {
         // 与上一行同一出口：这一行同样会被整段粘贴求助
         let base = aproxy_ipc::redact::url(cfg.base_url.trim_end_matches('/'));
-        println!("{}", text::client(current(), &info.instance.listen_addr));
+        println!(
+            "{}",
+            text::client(current(), &client_addr(&info.instance.listen_addr))
+        );
         println!("{}", text::upstream(current(), &base));
     }
     // 仅转发模式是放弃重试保障的取舍，启动提示里必须显式说出来
@@ -238,7 +253,7 @@ pub(crate) fn config_failure(error: &ConfigError) -> Failure {
 /// 这个进程没有控制台：在日志初始化之前出的错（规格读不出来）与配置错误都写进
 /// startup.log，拉起方在子进程退出后从那里摘录原因。
 pub(crate) async fn handle_serve_cmd(spec_path: &Path) -> u8 {
-    let mut spec = match spec::read_spec_file(spec_path) {
+    let (mut spec, launch_info) = match spec::read_spec_file(spec_path) {
         Ok(spec) => spec,
         Err(e) => {
             report_launch(
@@ -288,7 +303,7 @@ pub(crate) async fn handle_serve_cmd(spec_path: &Path) -> u8 {
             true,
         );
     }
-    if let Err(failure) = serve_forever(cfg, cfg_file, Some(spec)).await {
+    if let Err(failure) = serve_forever(cfg, cfg_file, Some(spec), launch_info).await {
         let e = match failure {
             ServeFailure::Launch(reason) => {
                 report_launch(reason, Some(spec_path));
@@ -311,6 +326,20 @@ pub(crate) async fn handle_serve_cmd(spec_path: &Path) -> u8 {
     0
 }
 
+/// 通配地址只能用于绑定；客户端连接同族环回地址，端口取自已经绑定的实例应答。
+fn client_addr(listen: &str) -> String {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    match listen.parse::<SocketAddr>() {
+        Ok(SocketAddr::V4(addr)) if addr.ip().is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port())).to_string()
+        }
+        Ok(SocketAddr::V6(addr)) if addr.ip().is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, addr.port())).to_string()
+        }
+        _ => listen.to_owned(),
+    }
+}
+
 /// 把监听地址里的端口换成 `port`（地址部分原样保留，含 IPv6 的方括号）。
 fn replace_port(listen_addr: &str, port: u16) -> String {
     match listen_addr.rsplit_once(':') {
@@ -322,6 +351,21 @@ fn replace_port(listen_addr: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_addr_preserves_the_bound_port_and_only_rewrites_wildcards() {
+        let bound = replace_port("0.0.0.0:0", 41002);
+        for (listen, client) in [
+            (bound.as_str(), "127.0.0.1:41002"),
+            ("[::]:41003", "[::1]:41003"),
+            ("127.0.0.1:7", "127.0.0.1:7"),
+            ("[0:0:0:0:0:0:0:1]:7", "[0:0:0:0:0:0:0:1]:7"),
+            ("192.168.1.100:9", "192.168.1.100:9"),
+            ("proxy.local:8", "proxy.local:8"),
+        ] {
+            assert_eq!(client_addr(listen), client);
+        }
+    }
 
     #[test]
     fn replace_port_keeps_the_host_part() {

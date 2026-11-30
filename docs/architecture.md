@@ -242,7 +242,9 @@ CLI 定义（cli.rs）、动作本身（ops/）与子命令的渲染（commands/
   的 Host 各式各样，默认拦截会破坏既有用法（另有非回环监听告警）。
 - **Origin 校验**（防网页跨站调用）：任何带 `Origin` 头的请求默认拒绝，除非
   精确匹配 `allowed_origins`（不区分大小写、忽略末尾 `/`）；与监听地址无关。
-  CLI 类客户端不发 `Origin`，对它们零影响。
+  浏览器的 no-cors GET/HEAD 可以不带 `Origin`，所以不带 `Origin` 而
+  `Sec-Fetch-Site` 为 `same-site` / `cross-site` 的请求同样拒绝（同一码，
+  `details.origin` 为空）。CLI 类客户端两个头都不发，对它们零影响。
 - 两个列表都支持 `"*"` 关闭对应校验；`[]` 等同未配置。分层：config.toml >
   settings.json 的 `defaults.allowed_hosts`/`defaults.allowed_origins` > 内置空。
 - 被拒请求本地回 403，文案点名配置项与修法：**绝不转发、绝不注入 api_key、
@@ -702,7 +704,8 @@ CLI 覆盖、settings 注入、validate）干跑一遍，换监听地址时再�
 
 ## 安装与升级（install）
 
-`aproxy install` 把二进制安全落位到 `~/.aproxy/bin/`，对客户端 ≈ 无感。
+`aproxy install` 把二进制安全落位到 `~/.aproxy/bin/`，再逐个重启实例；
+每次重启沿用优雅停止的 10 秒宽限，超过 10 秒的在途请求会被中断，新进程就绪前的新连接可能失败。
 四条铁律：先标记（状态文件先于一切动作，崩溃可识别；它是 `<home>/install/state.json`，
 代码与文档里习称 install.state）、先下载后
 rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC PrepareSwap
@@ -773,10 +776,14 @@ rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC Pre
   （CLI 入口、看护者拉起的）在安装者健在时一律不接手
 - **download**：有序下载链条 github → npm → cargo-binstall → cargo
   （settings `update.download_chain` 严格数组可配 + url 模板通道，CDN 域名不硬
-  编码）；github=.sha256 强校验、npm=integrity 强校验（跟随 ~/.npmrc
-  镜像）、cargo=本地编译自证；下载代理（`update.download_proxy`/`--download-proxy`）
-  与上游请求代理绝对分离
-- **skills**：skill 文档支线（并行下载、失败不影响安装、原子目录替换）
+  编码）；github 必须取到发布附带的 `.sha256` 并一致；npm（跟随 ~/.npmrc 镜像）
+  校验 registry 的 `dist.integrity`（SHA-512），只有 `dist.shasum` 的旧镜像退到
+  SHA-1；url 模板与 cargo-binstall 取得到 `.sha256` 就比对，不一致即失败，取不到
+  （以及 npm 两种摘要都没有）时记一条未独立校验的警告后继续；cargo 信任 crates.io
+  的源码、本地编译。任何渠道的产物落位前都要先跑通 `--version`。下载代理
+  （`update.download_proxy`/`--download-proxy`）与上游请求代理绝对分离
+- **skills**：skill 文档支线：二进制落位之后才更新（交棒时由发起者在看到本次安装
+  done 之后更新），失败不影响安装，原子目录替换
 - **force**（`aproxy install --force`，契约 C6–C8）：普通安装失败、卡住或装着的版本坏了
   时的兜底。从 0.2.0 起，任意版本的强制安装都要能装任意版本、结束任意版本启动的进程，
   所以它只依赖冻结的 C1–C8，不走 IPC、不读注册表与 install.state、不读写配置与
@@ -923,13 +930,11 @@ aproxy-desktop 需要的 home 与运行时由 bin 经 `Options` 交进去。浏�
   任务下载已经发布的每个 0.2.0 版本（预发布也算；清单在 ci.yml 的 `PREV_VERSIONS`，每发一个
   版本加一个）的无界面资产，让它与当前构建互相强制安装——谁执行、装上谁、被结束的进程是谁
   启动的，四种组合都走——断言进程按台账结束、二进制换好、端口放开
-  （`tests/force_cross_version.rs`，同样平时 `#[ignore]`）。macos-build 只要求两种变体都
-  编得过。macOS 测试是独立 job，**已知红**（`/proc` 依赖，见「平台」）：不设
-  skip 也不设 `continue-on-error`，红色就是「未完成」的如实信号，独立成 job 后不淹没其他
-  平台的结论
-- **发布门禁**（`release.yml`）：tag 触发后先构建一次前端，再在 windows 与 ubuntu 上按
-  两种变体复跑 fmt/clippy/test/`--version` 冒烟（tag 可能落后于 main），全绿才进入构建；
-  macOS 不进门禁。构建出 20 个二进制（每个平台 desktop 与 headless 各一份，musl 只有
+  （`tests/force_cross_version.rs`，同样平时 `#[ignore]`）。macOS 与 windows、ubuntu 同为
+  门槛：两种变体都跑 clippy、全量测试与 `--version` 冒烟
+- **发布门禁**（`release.yml`）：tag 触发后先构建一次前端，再在 windows、ubuntu 与 macOS 上按
+  两种变体复跑 fmt/clippy/test/`--version` 冒烟（tag 可能落后于 main），全绿才进入构建。
+  构建出 22 个二进制（每个平台 desktop 与 headless 各一份，musl 只有
   headless；Linux gnu 的带界面版在 `ubuntu:22.04` 容器里构建），每个都核对嵌着的 C5 版本行、
   能跑的再真的执行 `--version`；之后由 `examples/release-manifest.rs` 生成发布清单
   `aproxy-manifest.json` 并用强制安装读清单的代码读回核对。渠道发布幂等：npm 与 crates.io
@@ -946,18 +951,17 @@ aproxy-desktop 需要的 home 与运行时由 bin 经 `Options` 交进去。浏�
 |---|---|
 | Windows（x64 / x86 / arm64） | 全功能（开发与主测试平台） |
 | Linux（x86_64 / aarch64，glibc 与 musl） | 全功能；headless 的 gnu 产物 glibc 下限 2.28，带界面的 gnu 产物要 glibc 2.34 与 WebKitGTK 2.40；更低的 glibc 与 musl 系统用 musl 产物（只有 headless） |
-| macOS（Apple Silicon / Intel） | 提供预构建二进制，但未经真机验证；看门狗、`aproxy install` 与依赖进程查询的实例管理用到 Linux 专有接口（`/proc`），在 macOS 上不可用或退化 |
+| macOS（Apple Silicon / Intel） | 全功能；CI 在 Apple Silicon 上跑全部测试，看护者、安装与桌面窗口在 GitHub 的 macOS runner 上实测过；Intel 版交叉编译，没有在 Intel 上运行过 |
 
-unix 分支（UDS IPC、run 目录里的心跳文件、`/proc` 进程查询、单步 rename 交换）按
-**Linux** 实现：`#[cfg(unix)]` 路径读 `/proc` 取进程创建时间，macOS 上没有它，所以 macOS 上
-进程创建时间读取，以及一切靠「pid + 创建时间」核验身份的环节（看护者的收养与处决、
-`stop --force`、靠创建时间判定安装者存活的 install 宣告）无法工作。这部分需要在 macOS 真机上补齐实现与验证（后续贡献者），
-补齐之前 README 的平台矩阵如实标注为暂不支持。macOS 的代理转发路径不依赖它们，
-可用。
+unix 分支（UDS IPC、run 目录里的心跳文件、单步 rename 交换）在 Linux 与 macOS 上共用；进程查询
+分平台实现：Linux 读 `/proc`，macOS 用 `proc_pidinfo`（创建时间取 `proc_bsdinfo` 的启动秒与微秒、
+僵尸按进程状态判定、镜像路径用 `proc_pidpath`），所以一切靠「pid + 创建时间」核验身份的环节
+（看护者的收养与处决、`stop --force`、install 宣告）在两个平台上同样工作，见 `src/process.rs` 与
+`aproxy-ipc/src/registry.rs`。
 
 桌面界面另有平台前提：Windows 要 WebView2 运行时（Windows 11 自带）；Linux 的带界面构建
 动态链接 WebKitGTK 4.1，缺库时整个二进制都起不来，所以 musl 只有 headless，没有图形界面的
-机器也该用 headless；macOS 只保证两种变体都编得过。`aproxy install` 与 `install --force`
+机器也该用 headless；macOS 用系统自带的 WebKit，不需要另装。`aproxy install` 与 `install --force`
 不预先猜本机缺什么，只看下载下来的二进制自己的 `--version` 能不能跑：系统要求属于目标版本的
 构建，会随以后的发布变化（换构建基线、换 WebKitGTK 的 API 与 soname），而安装器的代码随正在
 运行的旧版本永远不变——强制安装尤其要能装以后任何一版。没写 `--variant` 时按
@@ -999,7 +1003,7 @@ Ubuntu 22.04 等系统启动即报 `GLIBC_2.39 not found`（alpha.17 实测如�
 - **0.2.0**：当前开发线（`0.2.0-alpha.*` 预发布）。与 0.1.x 互不兼容、不能原地升级
   （迁移步骤见 CHANGELOG），可安装版本的下限是 0.2.0；引入桌面界面与主题、扩展（早期的 alpha
   版只显示演示数据，现在接的是真实数据，见「桌面界面」）。
-- 发布产物：x86_64 的 Windows 与 Linux gnu 同时提供 baseline 与 x86-64-v3
-  （AVX2）两种指令集变体。`aproxy install` 运行时检测 AVX2，只在这两个目标上选 v3
+- 发布产物：x86_64 的 Windows、Linux gnu 与 macOS 同时提供 baseline 与 x86-64-v3
+  （AVX2）两种指令集变体。`aproxy install` 运行时检测 AVX2，只在这三个目标上选 v3
   （它按名字找资产，别的目标取 `-v3` 只会 404）；强制安装按发布清单选，清单里没有 v3
   档就用 baseline；一键安装脚本保守地装 baseline；musl 与其他架构只有 baseline。

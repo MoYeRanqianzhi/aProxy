@@ -1,12 +1,12 @@
 name: Release
 
-# 主线（tag v*）的发布：前端构建 → 发布门槛（两种变体的全量验证）→ 20 个产物的构建矩阵 → skill
+# 主线（tag v*）的发布：前端构建 → 发布门槛（两种变体的全量验证）→ 22 个产物的构建矩阵 → skill
 # 打包 → 发布清单（生成并核对）→ GitHub Release → npm 与 crates.io 两个渠道（publish-npm /
 # publish-crates，trusted publishing / OIDC）。
 #
 # 产物（文件名不带版本号，版本由 tag 承载，见 install 计划「发布资产命名」）：
-#   带桌面界面的 desktop  aproxy-<target>[-v3][.exe]           9 个（musl 没有带界面版）
-#   无界面的 headless     aproxy-headless-<target>[-v3][.exe]  11 个
+#   带桌面界面的 desktop  aproxy-<target>[-v3][.exe]           10 个（musl 没有带界面版）
+#   无界面的 headless     aproxy-headless-<target>[-v3][.exe]  12 个
 #   aproxy-manifest.json  发布清单（永久兼容契约 C6）：强制安装靠它找资产
 #   aproxy-skills.zip（内含 manifest.json）
 #   每个二进制与 skill 包附 .sha256
@@ -86,17 +86,17 @@ jobs:
           if-no-files-found: error
 
   test:
-    # 发布门槛：与 CI 相同的全量验证（fmt/clippy/测试/--version 冒烟），windows 与 ubuntu、带界面
-    # 与无界面四路都全绿才进入构建。--workspace 覆盖 aproxy-envelope 与 aproxy-format（理由见
+    # 发布门槛：与 CI 相同的全量验证（fmt/clippy/测试/--version 冒烟），windows、ubuntu 与 macOS
+    # 三个平台、带界面与无界面六路都全绿才进入构建：macOS 与另外两个平台一样在支持范围内，它的
+    # 测试红了同样挡住发布。--workspace 覆盖 aproxy-envelope 与 aproxy-format（理由见
     # Cargo.toml [workspace] 注释）；headless 再排除 aproxy-desktop（它是 workspace 成员，
-    # --workspace 会把它当作选中的包编译，--no-default-features 管不到它）。macOS 已知红、支持未
-    # 完成，不进门禁。
+    # --workspace 会把它当作选中的包编译，--no-default-features 管不到它）。
     needs: frontend
     name: test (${{ matrix.os }}, ${{ matrix.variant }})
     strategy:
       fail-fast: false # 各路各自跑完，一次看到全部失败面
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        os: [windows-latest, ubuntu-24.04, macos-latest]
         variant: [desktop, headless]
         include:
           - variant: desktop
@@ -136,12 +136,14 @@ jobs:
         run: bash .github/scripts/version-smoke.sh target/debug/aproxy${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.variant }}
 
   build:
-    # 在 runner 宿主机上构建的 17 个产物：Windows 与 macOS 的两个变体，Linux 的 headless（gnu 用
+    # 在 runner 宿主机上构建的 19 个产物：Windows 与 macOS 的两个变体，Linux 的 headless（gnu 用
     # cargo-zigbuild 压低 glibc 下限，musl 静态链接，两者都只出 headless）。Linux gnu 的带界面版要在
     # 老系统里链接 WebKitGTK，另见 build-linux-desktop。
     #
-    # x86-64-v3（AVX2，约 2013 年后主流 CPU）只给 x64 的 Windows 与 Linux gnu 出；install 按
-    # is_x86_feature_detected 自动选档，失败回退 baseline。Windows x86（32 位）在 x64 runner 上
+    # x86-64-v3（AVX2，约 2013 年后主流 CPU）给 x64 的 Windows、Linux gnu 与 macOS 出；install 按
+    # is_x86_feature_detected 自动选档，失败回退 baseline（Apple Silicon 上经 Rosetta 跑的 x86_64
+    # 版查不到 AVX2 时同样取 baseline）。macOS 的 x86_64 两档都在 Apple Silicon runner 上交叉编译，
+    # 冒烟只核对嵌着的版本行。Windows x86（32 位）在 x64 runner 上
     # 交叉编译（MSVC 自带 x86 交叉工具链），Windows 与 Linux 的 ARM64 用原生 arm runner（ring 要
     # 编 C），macOS 在 Apple Silicon runner 上原生出 arm64、交叉出 x86_64。
     needs: test
@@ -160,8 +162,10 @@ jobs:
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ui: headless, cpu: baseline, ext: .exe }
           - { os: macos-latest, target: aarch64-apple-darwin, ui: desktop, cpu: baseline, ext: "" }
           - { os: macos-latest, target: x86_64-apple-darwin, ui: desktop, cpu: baseline, ext: "" }
+          - { os: macos-latest, target: x86_64-apple-darwin, ui: desktop, cpu: x86-64-v3, ext: "" }
           - { os: macos-latest, target: aarch64-apple-darwin, ui: headless, cpu: baseline, ext: "" }
           - { os: macos-latest, target: x86_64-apple-darwin, ui: headless, cpu: baseline, ext: "" }
+          - { os: macos-latest, target: x86_64-apple-darwin, ui: headless, cpu: x86-64-v3, ext: "" }
           # zigbuild: true：用 cargo-zigbuild 按 GNU_GLIBC_FLOOR 链接（见顶部 env）
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, ui: headless, cpu: baseline, ext: "", zigbuild: true }
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, ui: headless, cpu: x86-64-v3, ext: "", zigbuild: true }
@@ -323,7 +327,7 @@ jobs:
             aproxy-skills.zip.sha256
 
   manifest:
-    # 发布清单（永久兼容契约 C6）：从 20 个二进制生成 aproxy-manifest.json，并用强制安装读清单的
+    # 发布清单（永久兼容契约 C6）：从 22 个二进制生成 aproxy-manifest.json，并用强制安装读清单的
     # 同一段代码读回核对，做法见 examples/release-manifest.rs 的模块文档。要编译并运行仓库代码，
     # 所以与写仓库的 release job 分开，只有只读权限。--no-default-features：清单代码在 lib 里，
     # 用不着编译桌面界面。
@@ -511,7 +515,7 @@ jobs:
           path: artifacts
       # 保留 crate 的文档路径，只多带原包的清单；工作副本的 LF 由 .gitattributes 保证。
       - name: Include the verified skills manifest in the crate
-        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .claude/skills/manifest.json
+        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .agents/skills/manifest.json
       - name: Install WebKitGTK
         run: |
           sudo apt-get update
@@ -537,12 +541,23 @@ jobs:
         if: steps.plan.outputs.args != ''
         run: cargo publish --dry-run --locked --allow-dirty ${{ steps.plan.outputs.args }}
       # 检查 dry-run 实际打出的包；只发其他 crate 时没有 aproxy 包可检验。
+      # cargo 把打好的包放在 target/package/ 下，但具体在哪、放几份随版本变：cargo 1.100 一次发多个
+      # crate 时，dry-run 在 target/package/tmp-crate/ 与 tmp-registry/ 各留一份（2026-11-27 实测），别的版本
+      # 可能直接放在 target/package/。按文件名找出全部，逐个核对；一个都没有就失败
       - name: Verify packaged crate skills against the release archive
         if: contains(format(' {0} ', steps.plan.outputs.args), ' -p aproxy ')
         run: |
           export APROXY_HOME="$(mktemp -d)"
-          cargo run --locked --no-default-features --bin aproxy -- skill __verify-package \
-            artifacts/aproxy-skills.zip "$RELEASE_VERSION" --packaged-crate "target/package/aproxy-$RELEASE_VERSION.crate"
+          mapfile -t crates < <(find target/package -name "aproxy-$RELEASE_VERSION.crate" -type f)
+          if [[ ${#crates[@]} -eq 0 ]]; then
+            echo "::error::target/package 下没有 aproxy-$RELEASE_VERSION.crate"
+            exit 1
+          fi
+          for crate in "${crates[@]}"; do
+            echo "核对 $crate"
+            cargo run --locked --no-default-features --bin aproxy -- skill __verify-package \
+              artifacts/aproxy-skills.zip "$RELEASE_VERSION" --packaged-crate "$crate"
+          done
       - uses: rust-lang/crates-io-auth-action@v1.0.6
         if: steps.plan.outputs.args != ''
         id: crates-auth
@@ -573,7 +588,7 @@ jobs:
           path: artifacts
       # 保留 crate 的文档路径，只多带原包的清单；工作副本的 LF 由 .gitattributes 保证。
       - name: Include the verified skills manifest in the crate
-        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .claude/skills/manifest.json
+        run: unzip -p artifacts/aproxy-skills.zip manifest.json > .agents/skills/manifest.json
       - name: Install WebKitGTK
         run: |
           sudo apt-get update
@@ -590,9 +605,20 @@ jobs:
         if: steps.plan.outputs.args != ''
         run: cargo publish --dry-run --locked --allow-dirty ${{ steps.plan.outputs.args }}
       # 检查 dry-run 实际打出的包；只发其他 crate 时没有 aproxy 包可检验。
+      # cargo 把打好的包放在 target/package/ 下，但具体在哪、放几份随版本变：cargo 1.100 一次发多个
+      # crate 时，dry-run 在 target/package/tmp-crate/ 与 tmp-registry/ 各留一份（2026-11-27 实测），别的版本
+      # 可能直接放在 target/package/。按文件名找出全部，逐个核对；一个都没有就失败
       - name: Verify packaged crate skills against the release archive
         if: contains(format(' {0} ', steps.plan.outputs.args), ' -p aproxy ')
         run: |
           export APROXY_HOME="$(mktemp -d)"
-          cargo run --locked --no-default-features --bin aproxy -- skill __verify-package \
-            artifacts/aproxy-skills.zip "$RELEASE_VERSION" --packaged-crate "target/package/aproxy-$RELEASE_VERSION.crate"
+          mapfile -t crates < <(find target/package -name "aproxy-$RELEASE_VERSION.crate" -type f)
+          if [[ ${#crates[@]} -eq 0 ]]; then
+            echo "::error::target/package 下没有 aproxy-$RELEASE_VERSION.crate"
+            exit 1
+          fi
+          for crate in "${crates[@]}"; do
+            echo "核对 $crate"
+            cargo run --locked --no-default-features --bin aproxy -- skill __verify-package \
+              artifacts/aproxy-skills.zip "$RELEASE_VERSION" --packaged-crate "$crate"
+          done

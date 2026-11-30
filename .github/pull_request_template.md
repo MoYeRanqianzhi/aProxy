@@ -3,9 +3,9 @@ Thanks for contributing to aProxy. Answer each question below: "unknown" or "non
 answer, a guess is not. Text between these comment markers is hidden once the pull request is
 published, so it can stay.
 
-Adding a danger signal to the audit skills (.claude/skills/aproxy-audit-*)? Use the full template
+Adding a danger signal to the audit skills (.agents/skills/aproxy-audit-*)? Use the full template
 instead of this one:
-https://github.com/MoYeRanqianzhi/aProxy/blob/main/.claude/skills/aproxy-contribute-security/references/pr-template.md
+https://github.com/MoYeRanqianzhi/aProxy/blob/main/.agents/skills/aproxy-contribute-security/references/pr-template.md
 
 Found a vulnerability in aProxy itself? Do not open a pull request; report it privately as
 SECURITY.md describes.

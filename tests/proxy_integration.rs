@@ -3931,10 +3931,7 @@ async fn forward_only_enforces_max_body_mb() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn forward_only_unreachable_upstream_returns_502() {
-    // 绑定但不 listen：连接会被拒绝，而端口在请求结束前不会被并行测试的监听器拿走。
-    let reservation = tokio::net::TcpSocket::new_v4().unwrap();
-    reservation.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let dead_addr = reservation.local_addr().unwrap();
+    let (_reservation, dead_addr) = common::refused_address();
 
     let mut cfg = proxy_config_for(&format!("http://{dead_addr}"));
     cfg.forward_only = Some(true);
@@ -4876,6 +4873,8 @@ fn hung_instance_is_reported_and_only_force_stops_it() {
     let start = aproxy_ipc::ledger::start_marker(pid).expect("读不到哑进程的启动标记");
     let run_dir = home.path().join("run");
     let info = aproxy::daemon::InstanceRecord {
+        launch_reason: "unknown".into(),
+        launch_note: String::new(),
         pid,
         start,
         instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -5015,30 +5014,38 @@ fn stop_from_another_home_does_not_reach_this_instance() {
 
 #[test]
 fn daemon_without_its_control_endpoint_exits_without_registering() {
-    // 同一 home 里已有实例占着端口 P 的控制端点；后来者监听 127.0.0.2:P，
-    // TCP 绑得上，控制端点却建不成。它必须启动失败、在 startup.log 说明原因，
-    // 不登记、不覆盖前者的注册与恢复记录。曾经它不带控制通道跑下去——stop、
-    // status 都找不到它，它的 .pid 还盖掉了前者的记录
+    // 前者占住同一 home、同一端口的控制端点。后来者能在另一个地址绑定 TCP，
+    // 却不能覆盖前者的注册与恢复记录，也不能在没有控制通道时继续运行。
     let home = TestHome::new();
     let run_dir = home.path().join("run");
-    let port = free_port();
-    let cfg = |name: &str, ip: &str| {
+    let cfg = |name: &str, addr: &str| {
         let path = home.path().join(name);
         std::fs::write(
             &path,
-            format!("base_url = \"https://{ip}.example.com\"\nlisten_addr = \"{ip}:{port}\"\n"),
+            format!("base_url = \"https://local.example.com\"\nlisten_addr = \"{addr}\"\n"),
         )
         .unwrap();
         path
     };
-    let cfg_a = cfg("a.toml", "127.0.0.1");
-    let cfg_b = cfg("b.toml", "127.0.0.2");
-    home.stop_on_drop(port);
-    let pid_a = spawn_daemon_in(&home, &cfg_a);
-    assert!(
-        wait_daemon_ready_in(&run_dir, port),
-        "守护 a 未就绪 (pid {pid_a})"
-    );
+    let cfg_a = cfg("a.toml", "127.0.0.1:0");
+    let out = home
+        .cmd()
+        .args(["start", "--json", "--config"])
+        .arg(cfg_a)
+        .output()
+        .report_exit()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let started = common::output_document(&out);
+    let port = home.track_started_port(&started);
+    let pid_a = u32::try_from(started["pid"].as_u64().unwrap()).unwrap();
+    // macOS 的 lo0 默认没有 127.0.0.2，用同一端口的 IPv6 回环地址，不修改网卡配置。
+    let second = if cfg!(target_os = "macos") {
+        "[::1]"
+    } else {
+        "127.0.0.2"
+    };
+    let cfg_b = cfg("b.toml", &format!("{second}:{port}"));
 
     let mut late = ChildGuard(
         home.serve_cmd(&cfg_b)
@@ -5231,7 +5238,7 @@ fn daemon_lifecycle_start_status_stop() {
 
     // 身份判定：守护登记的启动标记必须与现算的一致（看门狗收养/选举/
     // 处决关卡与 stop --force 的全部前置；pid + 启动标记，与二进制名无关）
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let rec = aproxy::daemon::read_instance_file_in(&run_dir, &port.to_string())
             .expect("守护应已写注册表");
@@ -6785,7 +6792,6 @@ fn ipc_stats_reflect_real_traffic() {
 fn ipc_stats_reflect_forward_only_traffic() {
     const REQUESTS: u64 = 4;
 
-    let port = free_port();
     let home = TestHome::new();
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -6808,25 +6814,25 @@ fn ipc_stats_reflect_forward_only_traffic() {
     std::fs::write(
         &cfg_file,
         format!(
-            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:{port}\"\ndelivery = \"forward\"\n"
+            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:0\"\ndelivery = \"forward\"\n"
         ),
     )
     .unwrap();
-    home.stop_on_drop(port);
 
     let out = home
         .cmd()
-        .arg("start")
-        .arg("--config")
+        .args(["start", "--json", "--config"])
         .arg(&cfg_file)
         .output()
         .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
-        "start 应成功，stderr: {}",
+        "start 应成功，stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let port = home.track_started_port(&common::output_document(&out));
 
     let run_dir = home.path().join("run");
     let port_str = port.to_string();

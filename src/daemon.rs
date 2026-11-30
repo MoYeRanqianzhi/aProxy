@@ -226,7 +226,11 @@ impl ControlState {
 
     /// 写本实例的期望状态记录。已经收到过不带 `keep_restore` 的 shutdown 时不写，返回
     /// `Ok(false)`。
-    pub fn write_restore(&self, spec: &crate::spec::InstanceSpec) -> io::Result<bool> {
+    pub fn write_restore(
+        &self,
+        spec: &crate::spec::InstanceSpec,
+        claim: Option<&crate::spec::RestoreClaim>,
+    ) -> io::Result<bool> {
         let stopped = self
             .stop_requested
             .lock()
@@ -234,8 +238,12 @@ impl ControlState {
         if *stopped {
             return Ok(false);
         }
-        crate::spec::write_restore_in(std::path::Path::new(&self.run_dir), self.port(), spec)?;
-        Ok(true)
+        crate::spec::publish_restore_in(
+            std::path::Path::new(&self.run_dir),
+            self.port(),
+            spec,
+            claim,
+        )
     }
 
     /// 兑现不带 `keep_restore` 的 shutdown：记下「用户要它停下」，删掉期望状态记录。
@@ -619,138 +627,161 @@ pub fn spawn_detached_with(
 ) -> io::Result<u32> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-        use windows_sys::Win32::System::Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-            CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
-        };
-
-        /// Windows 命令行引号规则：含空格/制表符/引号的参数包引号；
-        /// 参数内的 `"` 转成 `""`，引号前的连续 `\` 翻倍（闭引号前同样翻倍）。
-        fn quote_arg(arg: &str) -> String {
-            if !arg.is_empty()
-                && !arg
-                    .chars()
-                    .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '"'))
-            {
-                return arg.to_string();
-            }
-            let mut out = String::with_capacity(arg.len() + 2);
-            out.push('"');
-            let mut backslashes = 0usize;
-            for c in arg.chars() {
-                match c {
-                    '\\' => backslashes += 1,
-                    '"' => {
-                        out.push_str(&"\\".repeat(backslashes * 2 + 1));
-                        out.push('"');
-                        backslashes = 0;
-                    }
-                    _ => {
-                        out.push_str(&"\\".repeat(backslashes));
-                        out.push(c);
-                        backslashes = 0;
-                    }
-                }
-            }
-            // 闭引号前的 `\` 同样要翻倍，否则会被当作转义引号
-            out.push_str(&"\\".repeat(backslashes * 2));
-            out.push('"');
-            out
-        }
-
-        let mut cmdline = quote_arg(&exe.display().to_string());
-        for arg in args {
-            cmdline.push(' ');
-            cmdline.push_str(&quote_arg(arg));
-        }
-        let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut cmdline_wide: Vec<u16> = cmdline.encode_utf16().chain(Some(0)).collect();
-        // 没有要改的变量时传 NULL（继承），省掉一次整块复制
-        let env_block = (!launch.env.is_empty()).then(|| windows_env_block(launch.env));
-        let env_ptr = env_block
-            .as_ref()
-            .map_or(std::ptr::null(), |block| block.as_ptr().cast());
-        let cwd_wide: Option<Vec<u16>> = launch
-            .cwd
-            .map(|dir| dir.as_os_str().encode_wide().chain(Some(0)).collect());
-        let cwd_ptr = cwd_wide
-            .as_ref()
-            .map_or(std::ptr::null(), |dir| dir.as_ptr());
-
-        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        let mut create = |flags: u32| -> Result<(), u32> {
-            let ok = unsafe {
-                CreateProcessW(
-                    exe_wide.as_ptr(),
-                    cmdline_wide.as_mut_ptr(),
-                    std::ptr::null(), // lpProcessAttributes：默认安全描述符
-                    std::ptr::null(), // lpThreadAttributes：默认安全描述符
-                    0,                // bInheritHandles=FALSE：核心目的，杜绝句柄泄漏
-                    flags,
-                    env_ptr,
-                    cwd_ptr,
-                    &si,
-                    &mut pi,
-                )
-            };
-            if ok == 0 {
-                Err(unsafe { GetLastError() })
-            } else {
-                Ok(())
-            }
-        };
-        let base = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        if create(base | CREATE_BREAKAWAY_FROM_JOB).is_err() {
-            // 作业不允许脱出（或别的原因）：去掉标志再试。这一次的错误才是要报的错误——
-            // 可执行文件不在、没有权限这类原因两次都会失败
-            create(base).map_err(|code| io::Error::from_raw_os_error(code as i32))?;
-            append_startup_log(&format!(
-                "warning: pid {} could not leave the launcher's job object and stays inside it; ending that job ends this process too",
-                pi.dwProcessId
-            ));
-        }
-        let pid = pi.dwProcessId;
-        // 守护进程只关心 pid；句柄持有会导致进程退出通知与资源泄漏
-        unsafe {
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-        Ok(pid)
+        spawn_detached_process(exe, args, launch).map(|(pid, _)| pid)
     }
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let mut cmd = Command::new(exe);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (name, value) in launch.env {
-            match value {
-                Some(value) => cmd.env(name, value),
-                None => cmd.env_remove(name),
-            };
-        }
-        if let Some(dir) = launch.cwd {
-            cmd.current_dir(dir);
-        }
-        // SAFETY: 闭包在 fork 之后、exec 之前的子进程里运行，只调用 setsid 这一个
-        // async-signal-safe 的系统调用，不分配内存、不碰锁
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        Ok(cmd.spawn()?.id())
+        Ok(detached_command(exe, args, launch).spawn()?.id())
     }
+}
+
+/// 把原始进程句柄交给需要观察退出状态的拉起者；只要 pid 的路径立即释放句柄。
+#[cfg(windows)]
+pub(crate) fn spawn_detached_process(
+    exe: &std::path::Path,
+    args: &[String],
+    launch: &Launch<'_>,
+) -> io::Result<(u32, std::os::windows::io::OwnedHandle)> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    /// Windows 命令行引号规则：含空格/制表符/引号的参数包引号；
+    /// 参数内的 `"` 转成 `""`，引号前的连续 `\` 翻倍（闭引号前同样翻倍）。
+    fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty()
+            && !arg
+                .chars()
+                .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '"'))
+        {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.push_str(&"\\".repeat(backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        // 闭引号前的 `\` 同样要翻倍，否则会被当作转义引号
+        out.push_str(&"\\".repeat(backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    let mut cmdline = quote_arg(&exe.display().to_string());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(arg));
+    }
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut cmdline_wide: Vec<u16> = cmdline.encode_utf16().chain(Some(0)).collect();
+    // 没有要改的变量时传 NULL（继承），省掉一次整块复制
+    let env_block = (!launch.env.is_empty()).then(|| windows_env_block(launch.env));
+    let env_ptr = env_block
+        .as_ref()
+        .map_or(std::ptr::null(), |block| block.as_ptr().cast());
+    let cwd_wide: Option<Vec<u16>> = launch
+        .cwd
+        .map(|dir| dir.as_os_str().encode_wide().chain(Some(0)).collect());
+    let cwd_ptr = cwd_wide
+        .as_ref()
+        .map_or(std::ptr::null(), |dir| dir.as_ptr());
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut create = |flags: u32| -> Result<(), u32> {
+        let ok = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                cmdline_wide.as_mut_ptr(),
+                std::ptr::null(), // lpProcessAttributes：默认安全描述符
+                std::ptr::null(), // lpThreadAttributes：默认安全描述符
+                0,                // bInheritHandles=FALSE：核心目的，杜绝句柄泄漏
+                flags,
+                env_ptr,
+                cwd_ptr,
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    };
+    let base = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    if create(base | CREATE_BREAKAWAY_FROM_JOB).is_err() {
+        // 作业不允许脱出（或别的原因）：去掉标志再试。这一次的错误才是要报的错误——
+        // 可执行文件不在、没有权限这类原因两次都会失败
+        create(base).map_err(|code| io::Error::from_raw_os_error(code as i32))?;
+        append_startup_log(&format!(
+            "warning: pid {} could not leave the launcher's job object and stays inside it; ending that job ends this process too",
+            pi.dwProcessId
+        ));
+    }
+    // SAFETY: CreateProcessW 成功后两个句柄都归本进程；主线程句柄不再使用，
+    // 进程句柄保留到观测结束，哪怕子进程在首次轮询前就已退出也不会丢失退出码。
+    unsafe {
+        CloseHandle(pi.hThread);
+        Ok((
+            pi.dwProcessId,
+            OwnedHandle::from_raw_handle(pi.hProcess as _),
+        ))
+    }
+}
+
+/// 准备独立会话与标准流；需要管理子进程的启动者从同一份命令取得自己的 Child。
+#[cfg(unix)]
+pub(crate) fn detached_command(
+    exe: &std::path::Path,
+    args: &[String],
+    launch: &Launch<'_>,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (name, value) in launch.env {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+    if let Some(dir) = launch.cwd {
+        cmd.current_dir(dir);
+    }
+    // SAFETY: 闭包在 fork 之后、exec 之前的子进程里运行，只调用 setsid 这一个
+    // async-signal-safe 的系统调用，不分配内存、不碰锁
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// 在当前进程的环境上套用 `changes`，写成 CreateProcessW 要的环境块：UTF-16 的
@@ -901,7 +932,7 @@ pub fn collect_garbage_in(run_dir: &std::path::Path, logs_dir: &std::path::Path)
             hearts.push((port.to_string(), path));
         } else if let Some(writer) = leftover_writer_pid(&name)
             && older_than(&path, GC_MIN_AGE_SECS)
-            && (crate::process::process_exited(writer) != Some(false)
+            && (crate::process::process_exited(writer) == Some(true)
                 || (name.ends_with(".result") && startup_writer_reused(&path, writer)))
             && std::fs::remove_file(&path).is_ok()
         {
@@ -1945,6 +1976,8 @@ mod tests {
 
     fn sample_info(port: &str) -> InstanceRecord {
         InstanceRecord {
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
             pid: 42,
             start: String::new(),
             instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -2016,19 +2049,18 @@ mod tests {
 
     // ---------------- 进程身份（pid + 创建时间，与二进制名称无关） ----------------
     //
-    // 被测对象是名字与 aProxy 无关的子进程（Windows PING.EXE / Linux sleep），
+    // 被测对象是名字与 aProxy 无关的子进程（Windows PING.EXE / unix sleep），
     // 由测试自己 spawn 并回收：旧的镜像名关卡会一律拒绝它，新判定只看 pid +
-    // 创建时间。macOS 读不到创建时间（不在本轮支持范围），只在 Windows/Linux
-    // 编译运行。端口用 597xx 段：没有其他测试在用，避免与「端点必须无人应答」
+    // 创建时间。端口用 597xx 段：没有其他测试在用，避免与「端点必须无人应答」
     // 的测试（59xxx）互相干扰。
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     use crate::process::tests::{spawn_unrelated_child, wait_child_exit};
 
     /// stop --force 的身份策略：登记时间不符（pid 复用）拒绝；无时间戳的旧
     /// 记录且端点无人应答（归属无从证明）拒绝；身份一致即终止——被杀的进程
     /// 名字与 aProxy 无关，证明判定不看名称
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn force_terminate_checks_identity_not_name() {
         let mut child = spawn_unrelated_child();
@@ -2071,7 +2103,7 @@ mod tests {
     /// 重拉/恢复落到新端口后退役旧端口记录：同端口不动；旧端口记录属于已死
     /// 进程 → 期望状态记录与实例记录一并删除；旧端口已被另一个在世实例接手（身份
     /// 核验通过，或旧版本记录 pid 在世无从核验）→ 记录归它，不动
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn port_move_does_not_remove_a_new_desire_published_during_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -2099,7 +2131,7 @@ mod tests {
         ));
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn retire_moved_port_records_only_touches_dead_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -2195,17 +2227,17 @@ mod tests {
 
         // 启动时写入
         let state = make();
-        assert!(state.write_restore(&spec).unwrap());
+        assert!(state.write_restore(&spec, None).unwrap());
         assert!(path.is_file());
         // stop：记录删掉，之后的写入被拒（启动途中收到 stop 的实例不会把记录写回来）
         state.forget_restore();
         assert!(!path.exists());
-        assert!(!state.write_restore(&spec).unwrap());
+        assert!(!state.write_restore(&spec, None).unwrap());
         assert!(!path.exists());
 
         // 带 keep_restore 的 shutdown 不走 forget_restore：经真实的请求处理验证
         let state = Arc::new(make());
-        assert!(state.write_restore(&spec).unwrap());
+        assert!(state.write_restore(&spec, None).unwrap());
         let (client, server) = tokio::io::duplex(4096);
         let handler = tokio::spawn(handle_conn(server, state.clone()));
         let line = IpcOp::STOP_KEEPING_RESTORE.request_line();
@@ -3100,7 +3132,7 @@ mod tests {
             reply.replace(&["0"; BUCKET_COUNT].join(","), "ZEROS"),
             concat!(
                 r#"{"v":1,"ok":true,"result":{"#,
-                r#""instance":{"pid":42,"start":"","instance_id":"19ac3f2e8b5d1a2b","version":"0.0.0-test","listen_addr":"127.0.0.1:12345","config_path":"C:/tmp/config.toml","base_url":"https://api.example.com","started_at":1700000000000,"log_path":null,"foreground":false},"#,
+                r#""instance":{"pid":42,"start":"","instance_id":"19ac3f2e8b5d1a2b","version":"0.0.0-test","listen_addr":"127.0.0.1:12345","config_path":"C:/tmp/config.toml","base_url":"https://api.example.com","started_at":1700000000000,"log_path":null,"foreground":false,"launch_reason":"unknown","launch_note":""},"#,
                 r#""state":"serving","#,
                 r#""behavior":{"delivery":"retry","disk_cache":true,"keepalive":{"trigger":"any","interval_secs":15},"retry_rules":1,"history":{"body_budget_mb":64}},"#,
                 r#""activity":{"last_request_at":1700000000000,"requests_total":120,"retries_total":7,"rescued_total":0,"upgraded_total":0,"in_flight":0,"retrying":0,"by_code":{},"#,
@@ -3191,6 +3223,8 @@ mod tests {
     #[test]
     fn instance_record_shape_is_pinned() {
         let record = InstanceRecord {
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
             pid: 4321,
             start: "w:133712345678901234".into(),
             instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -3202,7 +3236,7 @@ mod tests {
             log_path: Some("/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log".into()),
             foreground: false,
         };
-        let in_snapshot = r#"{"pid":4321,"start":"w:133712345678901234","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12345","config_path":"/home/u/.aproxy/config.toml","base_url":"https://api.example.com","started_at":1760190000123,"log_path":"/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log","foreground":false}"#;
+        let in_snapshot = r#"{"pid":4321,"start":"w:133712345678901234","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12345","config_path":"/home/u/.aproxy/config.toml","base_url":"https://api.example.com","started_at":1760190000123,"log_path":"/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log","foreground":false,"launch_reason":"unknown","launch_note":""}"#;
         assert_eq!(serde_json::to_string(&record).unwrap(), in_snapshot);
 
         let dir = tempfile::tempdir().unwrap();
@@ -3225,6 +3259,7 @@ mod tests {
         )
         .expect("以后追加的字段读得过去");
         assert!(foreground.foreground);
+        assert!(foreground.launch_reason.is_empty() && foreground.launch_note.is_empty());
         assert_eq!((foreground.config_path, foreground.log_path), (None, None));
         // schema 更高的记录不解读；旧版本的形状读不懂
         assert_eq!(
@@ -3749,6 +3784,42 @@ mod tests {
         server.abort();
     }
 
+    /// Cargo.lock 选中的 mio 不得低于 1.2.4。控制通道两端都是 Tokio 的命名管道，底下是 mio 的
+    /// `NamedPipe`：mio 1.2.3 及更早的版本在 ReadFile/WriteFile 已经以 ERROR_IO_PENDING 提交之后，
+    /// 还用 GetOverlappedResult(bWait=FALSE) 偷看一次结果；若多线程运行时的 I/O 驱动线程恰好已经
+    /// 取走这次读的完成包（对端刚关管道，读以 ERROR_BROKEN_PIPE 结束），偷看就拿到这个错误，于是
+    /// 把「已提交」当成「没提交」，不给完成回调预留 `Arc<Inner>` 的引用，回调照样释放一次：
+    /// 管道对象被提前释放，随后的正常释放再释放一次，进程以 0xC0000374（STATUS_HEAP_CORRUPTION）
+    /// 无声退出（tokio-rs/mio#2011，1.2.4 的 tokio-rs/mio#2014 修复）。CLI 每次 IPC 都是「写一行、
+    /// 读一行就断开」，实例答完一行就关管道，客户端读完应答补交的下一次读常常正赶上这次断开，
+    /// 容易落进这个窗口。`--locked` 构建只认 Cargo.lock，降回旧版本不会有任何编译期提示，所以
+    /// 在这里守住下限。
+    #[test]
+    fn locked_mio_keeps_submitted_named_pipe_io_referenced() {
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+            .expect("工作区根目录的 Cargo.lock");
+        // 每个 `[[package]]` 块里 name 行之后紧跟 version 行；依赖树里可能同时有几份 mio
+        let versions: Vec<semver::Version> = lock
+            .split("[[package]]")
+            .filter(|block| block.lines().any(|line| line.trim() == r#"name = "mio""#))
+            .filter_map(|block| {
+                let line = block
+                    .lines()
+                    .find(|l| l.trim_start().starts_with("version = "))?;
+                semver::Version::parse(line.trim().strip_prefix("version = ")?.trim_matches('"'))
+                    .ok()
+            })
+            .collect();
+        assert!(!versions.is_empty(), "Cargo.lock 里没有 mio");
+        let floor = semver::Version::new(1, 2, 4);
+        for version in versions {
+            assert!(
+                version >= floor,
+                "Cargo.lock 选中了 mio {version}：低于 {floor} 的版本会在命名管道上重复释放"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn survey_does_not_credit_a_record_with_another_processs_answer() {
         // 记录说端口上是进程 X，端点上应答的却是另一个进程：不能把应答者当成
@@ -3859,7 +3930,7 @@ mod tests {
     }
 
     /// 保护期内谁都能读；超过保护期则按创建标记区分写者与占用同一 pid 的其他进程。
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn expired_startup_result_distinguishes_reused_and_live_writers() {
         let home = tempfile::tempdir().unwrap();
@@ -3894,6 +3965,27 @@ mod tests {
             age(&file, GC_MIN_AGE_SECS + 60);
             collect_garbage_in(&run, &logs);
             assert_eq!(file.exists(), keep);
+        }
+    }
+
+    /// Darwin 拒绝查询 pid 0，得到的是未知而非 ESRCH；即使超过保护期也不能据此删文件。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn garbage_collection_keeps_handoffs_with_unknown_writer_state() {
+        let home = tempfile::tempdir().unwrap();
+        let run = home.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        assert_eq!(crate::process::process_exited(0), None);
+        for name in [
+            "100-0.spec.json",
+            "settings.json.tmp-0-100",
+            "startup-100-0.result",
+        ] {
+            let file = run.join(name);
+            std::fs::write(&file, b"{}").unwrap();
+            age(&file, GC_MIN_AGE_SECS + 60);
+            collect_garbage_in(&run, &home.path().join("logs"));
+            assert!(file.is_file(), "{name}");
         }
     }
 

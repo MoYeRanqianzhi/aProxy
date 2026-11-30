@@ -184,7 +184,7 @@ enum PassiveCheck {
     Lines(StreamErrorScanner),
 }
 impl PassiveCheck {
-    /// 只有跨过界限时才付逐行扫描的成本；分小段喂前缀，不把一大块误当成一条过长的行。
+    /// 只有跨过界限时才付逐行扫描的成本；先交出缓存的前缀，再从当前块接着扫。
     fn feed(&mut self, bytes: &[u8]) {
         if let Self::Resident(prefix) = self {
             if bytes.len() <= RESIDENT_LIMIT - prefix.len() {
@@ -192,15 +192,11 @@ impl PassiveCheck {
                 return;
             }
             let mut lines = StreamErrorScanner::new();
-            for piece in prefix.chunks(16 * 1024) {
-                lines.feed(piece);
-            }
+            lines.feed(prefix);
             *self = Self::Lines(lines);
         }
         if let Self::Lines(lines) = self {
-            for piece in bytes.chunks(16 * 1024) {
-                lines.feed(piece);
-            }
+            lines.feed(bytes);
         }
     }
     /// 只有 HTTP 实体完整时才判伪成功；中断可能截在合法 JSON 当中，不能被误报为错误体。
@@ -486,7 +482,9 @@ pub(super) async fn forward_response(
     };
     rec.phase(Phase::Forwarding);
     if status.is_client_error() || status.is_server_error() {
-        tap.failure = Some(AttemptFailure::response(status));
+        let failure = AttemptFailure::response(status);
+        failure.record_in(&state.stats);
+        tap.failure = Some(failure);
         rec.settle(
             crate::history::Outcome::UpstreamError,
             Some("upstream_failed"),
@@ -570,6 +568,7 @@ pub(super) async fn forward_response(
                                     ))
                                     .is_ok()
                         });
+                        let already_counted = tap.failure.is_some();
                         tap.failure = Some(failure.clone());
                         if handed_back {
                             // 接收方将取消这次交付。先结清历史、释放连接，再停在这一层；
@@ -578,7 +577,10 @@ pub(super) async fn forward_response(
                             drop(resp);
                             return std::future::pending().await;
                         }
-                        failure.record_in(&state.stats);
+                        // 失败统计按尝试计数；错误状态已经计过，断流仍记进该次尝试的明细。
+                        if !already_counted {
+                            failure.record_in(&state.stats);
+                        }
                         tracing::warn!(code=%failure.code, error=%failure.message, forwarded_bytes=forwarded, "forward upstream response interrupted");
                         tap.rec.settle(
                             crate::history::Outcome::UpstreamError,
@@ -601,7 +603,7 @@ pub(super) async fn forward_response(
         );
         let content =
             streams::Content::Flow(stream.map(|r| r.map_err(streams::End::attempt)).boxed());
-        return match streams::chain(
+        let result = match streams::chain(
             &state,
             ctx.expect("response chain context"),
             &meta,
@@ -614,18 +616,16 @@ pub(super) async fn forward_response(
         )
         .await
         {
-            Ok(output) => match output.response(&state, false).await {
-                Ok(response) => Ok(response),
-                Err(t) => {
-                    t.record_in(&state.stats);
-                    Err(t)
-                }
-            },
-            Err(t) => {
-                t.record_in(&state.stats);
-                Err(t)
-            }
+            Ok(output) => output.response(&state, false, attempt).await,
+            Err(t) => Err(t),
         };
+        return result.inspect_err(|t| {
+            if t.is_replay_read_failure() {
+                ReplayFailure::new(&state, rec, attempt).record(t, false);
+            } else {
+                t.record_in(&state.stats);
+            }
+        });
     }
     // 与 build_replay_response 同款收尾：header 逐条经 from_bytes 校验过、status
     // 已降级兜底，body() 的错误态不可能出现（框架保证，不做不可达分支）

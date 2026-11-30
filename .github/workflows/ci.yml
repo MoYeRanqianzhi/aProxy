@@ -79,27 +79,72 @@ jobs:
       # 格式与特性无关，跑一遍就够
       - if: matrix.variant == 'desktop'
         run: cargo fmt --all -- --check
+      # 无界面版本不得多出任何依赖；只查本机平台，三个平台的 headless 作业合起来覆盖全部
+      - name: Assert the headless dependency tree has no UI crates
+        if: matrix.variant == 'headless'
+        shell: bash
+        run: bash .github/scripts/headless-tree.sh
       # --locked：Cargo.lock 是权威解析（windows-sys 精确钉死的历史教训——
       # 无锁重解析曾观察到直接依赖漂移到不兼容的新版本线）
       - run: cargo clippy --workspace ${{ matrix.flags }} --all-targets --locked -- -D warnings
-      # 不带目标过滤的 cargo test 会顺带编译 examples——transform_integration
-      # 依赖已编译的 examples/format-echo，加 --lib/--test 过滤时须另行构建
-      # 让系统在 aproxy.exe 异常终止时留下完整的转储：测试里出现过 aproxy 以 0xC0000374（堆损坏）
-      # 退出，退出码之外没有任何输出，没有转储就无从查起。只对这两个可执行文件名生效，
-      # 写的是这台一次性 runner 的注册表。
-      - name: Keep crash dumps of aproxy
+      # 让系统在 aproxy 和测试拉起的 format 程序异常终止时留下完整的转储：测试里出现过 aproxy 以
+      # 0xC0000374（堆损坏）退出，退出码之外没有任何输出，没有转储就无从查起。format-start-clock 是
+      # 冻结了服务端时钟的 aproxy 命令行，启动窗口的测试拿它当真正的 start 来跑；format-echo、
+      # format-official 是测试里被拉起的 format 程序。只对这几个可执行文件名生效，写的是这台一次性
+      # runner 的注册表。光登记还不够，要配合下一步清掉继承来的错误模式，见那里的说明。
+      - name: Keep crash dumps of aproxy and the test programs
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dumps" | Out-Null
-          foreach ($exe in 'aproxy.exe', 'aproxy-format.exe') {
+          foreach ($exe in 'aproxy.exe', 'aproxy-format.exe', 'format-start-clock.exe', 'format-echo.exe', 'format-official.exe') {
             $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
             New-Item -Force -Path $key | Out-Null
             Set-ItemProperty -Path $key -Name DumpFolder -Type ExpandString -Value "$env:RUNNER_TEMP\dumps"
             Set-ItemProperty -Path $key -Name DumpType -Type DWord -Value 2
             Set-ItemProperty -Path $key -Name DumpCount -Type DWord -Value 4
           }
-      - run: cargo test --workspace ${{ matrix.flags }} --locked --no-fail-fast --verbose
-      # 转储要配上同一次构建的可执行文件与符号才读得出调用栈
+          # WER 服务被禁用时 LocalDumps 同样不生效：打出服务状态，被禁用就改成手动启动。镜像上它是
+          # 按需启动的（Manual，平时 Stopped）；镜像本身只关了弹窗（DontShowUI）、把报告改成排队（ForceQueue）。
+          Get-Service WerSvc | Format-List Name, Status, StartType
+          if ((Get-Service WerSvc).StartType -eq 'Disabled') { Set-Service WerSvc -StartupType Manual }
+      # 不带目标过滤的 cargo test 会顺带编译 examples——transform_integration
+      # 依赖已编译的 examples/format-echo，加 --lib/--test 过滤时须另行构建。
+      #
+      # runner 起的 shell 自带错误模式 SEM_NOGPFAULTERRORBOX（pwsh 里是 0x8003，Git Bash 里是 0x3），
+      # 子进程创建时原样继承。带着这一位的进程崩溃时系统根本不交给 WER：上一步登记的 LocalDumps 不生效，
+      # 应用日志里也没有崩溃事件。所以在起 cargo 的同一个 pwsh 里先清掉这一位（错误模式按进程记，换一个
+      # 步骤就是另一个 pwsh），cargo、测试二进制以及它们拉起的 aproxy、format 程序都继承清掉之后的模式。
+      # 其余位照旧，系统仍不弹「插入磁盘」一类的提示框；镜像设了 DontShowUI，崩溃也不会弹窗卡住测试。
+      - name: cargo test
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Ci -Name ErrorMode -MemberDefinition @'
+          [DllImport("kernel32.dll")] public static extern uint GetErrorMode();
+          [DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
+          '@
+          $mode = [Ci.ErrorMode]::GetErrorMode()
+          if ($mode -band 2) { [Ci.ErrorMode]::SetErrorMode($mode - 2) | Out-Null }
+          Write-Host ("error mode 0x{0:x} -> 0x{1:x}" -f $mode, [Ci.ErrorMode]::GetErrorMode())
+          cargo test --workspace ${{ matrix.flags }} --locked --no-fail-fast --verbose
+      # 没有转储时，系统应用日志里的崩溃事件至少给出异常码、出错模块与偏移（事件 1000），
+      # 以及 WER 把报告与转储放到了哪里（事件 1001）。只挑提到 aproxy 或 format 程序的事件。
+      - name: Show crash events of aproxy and the test programs
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-Service WerSvc | Format-List Name, Status, StartType
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026 } -MaxEvents 200 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'aproxy|format-' } |
+            Format-List TimeCreated, Id, ProviderName, Message
+          Get-ChildItem -Recurse -ErrorAction SilentlyContinue "$env:ProgramData\Microsoft\Windows\WER" |
+            Where-Object { $_.FullName -match 'aproxy|format-' } |
+            Format-Table FullName, Length -AutoSize
+          # 排队的报告目录可能带着小转储；拷进转储目录，随下一步一起上传（上传步骤只认一个盘）
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dumps\wer" | Out-Null
+          Get-ChildItem -Directory -ErrorAction SilentlyContinue "$env:ProgramData\Microsoft\Windows\WER\ReportQueue", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive" |
+            Where-Object { $_.Name -match 'aproxy|format-' } |
+            ForEach-Object { Copy-Item -Recurse -Force $_.FullName "$env:RUNNER_TEMP\dumps\wer\" }
+      # 转储要配上同一次构建的可执行文件与符号才读得出调用栈。example 的符号文件名里连字符换成下划线
       - name: Upload crash dumps
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -111,6 +156,12 @@ jobs:
             target/debug/aproxy.pdb
             target/debug/aproxy-format.exe
             target/debug/aproxy_format.pdb
+            target/debug/examples/format-start-clock.exe
+            target/debug/examples/format_start_clock.pdb
+            target/debug/examples/format-echo.exe
+            target/debug/examples/format_echo.pdb
+            target/debug/examples/format-official.exe
+            target/debug/examples/format_official.pdb
           if-no-files-found: ignore
           retention-days: 14
       - name: Smoke-test --version (C5)
@@ -121,7 +172,7 @@ jobs:
     # unix 分支已在 Ubuntu/WSL 实测全绿（2026-09-11，见团队记忆
     # install-three-platform-e2e）——CI 从编译面 check 升级为真实测试门槛，
     # 防止 unix-only 代码的编译/行为回归再次溜进 main。
-    # 与 macOS 拆成独立 job：macOS 已知红（见下）时，ubuntu 的结论仍然单独可读。
+    # 与 macOS 分成独立 job，各平台的结论单独可读。
     # 钉 24.04 而不跟 ubuntu-latest：带界面的变体编译要系统的 libwebkit2gtk-4.1-dev，
     # 镜像换代时包名与版本可能跟着变，换镜像要当作一次有意的改动。
     name: ubuntu (${{ matrix.variant }})
@@ -167,15 +218,10 @@ jobs:
         run: |
           npm ci
           npm run build
-      # 无界面版本不得多出任何依赖：依赖树（全部目标平台）里不能出现桌面界面那一族
+      # 无界面版本不得多出任何依赖；只查本机平台，三个平台的 headless 作业合起来覆盖全部
       - name: Assert the headless dependency tree has no UI crates
         if: matrix.variant == 'headless'
-        run: |
-          tree=$(cargo tree -p aproxy --no-default-features -e normal --target all --prefix none --locked)
-          if grep -E '^(aproxy-desktop|tauri|tauri-[a-z-]+|wry|tao|webview2-com|webkit2gtk) ' <<<"$tree"; then
-            echo "::error::headless 的依赖树里出现了桌面界面的依赖（见上面列出的包）"
-            exit 1
-          fi
+        run: bash .github/scripts/headless-tree.sh
       # windows 上的 clippy 不编译 #[cfg(unix)] 代码，零警告纪律在这里补上 unix 面
       - run: cargo clippy --workspace ${{ matrix.flags }} --all-targets --locked -- -D warnings
       - run: cargo test --workspace ${{ matrix.flags }} --locked --no-fail-fast
@@ -241,7 +287,7 @@ jobs:
             sep: ":"
     runs-on: ${{ matrix.os }}
     env:
-      PREV_VERSIONS: v0.2.0-alpha.1 v0.2.0-alpha.2 v0.2.0-alpha.3 v0.2.0-alpha.4
+      PREV_VERSIONS: v0.2.0-alpha.1 v0.2.0-alpha.2 v0.2.0-alpha.3 v0.2.0-alpha.4 v0.2.0-beta.1
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -266,55 +312,48 @@ jobs:
       # 一次只跑一种组合：每种都要起实例与看护者、等 restore，并发只会互相拖慢
       - run: cargo test --locked --no-default-features --test force_cross_version -- --ignored --nocapture --test-threads=1
 
-  macos-build:
-    # macOS 不在 0.2.0 的支持范围（测试见下面的 macos 任务，已知红），但两种变体都必须编得过：
-    # 带界面的变体在 macOS 上链接 WebKit 与 AppKit，任何平台分支写错都在这里暴露。
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: aproxy-desktop/ui/package-lock.json
-      - name: Build the desktop front end
-        working-directory: aproxy-desktop/ui
-        run: |
-          npm ci
-          npm run build
-      - run: cargo build --workspace --all-targets --locked
-      - name: Smoke-test --version (C5, desktop)
-        run: bash .github/scripts/version-smoke.sh target/debug/aproxy desktop
-      # 无界面变体会重新链接同一个 target/debug/aproxy，所以紧接着冒烟
-      - run: cargo build --workspace --exclude aproxy-desktop --no-default-features --all-targets --locked
-      - name: Smoke-test --version (C5, headless)
-        run: bash .github/scripts/version-smoke.sh target/debug/aproxy headless
-
   macos:
-    # 已知红：#[cfg(unix)] 的共享内存与进程查询实现是 Linux 专用（/dev/shm、
-    # /proc），macOS 上 3 个 lib 测试失败——待有 macOS 真机的贡献者完成支持，
-    # 见团队记忆 2026-09-12-macos-support-required。不加 skip、不设
-    # continue-on-error：红色就是「未完成」的如实信号；独立成 job 后不再淹没
-    # windows/ubuntu 的结论。能否编译由上面的 macos-build 单独给出结论。
+    # macOS 在 0.2.0 的支持范围内，与 windows、ubuntu 同为门槛：两种变体都跑 clippy、全量测试与
+    # --version 冒烟，任何一项红都挡住合入，release.yml 的发布门槛同样包含 macOS。windows 上的
+    # clippy 不编译 #[cfg(target_os = "macos")] 的代码，ubuntu 上也不编译，零警告纪律在这里补上
+    # macOS 这一面；带界面的变体在 macOS 上链接 WebKit 与 AppKit，平台分支写错在编译时就暴露。
+    name: macos (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: desktop
+            flags: ""
+          - variant: headless
+            flags: --exclude aproxy-desktop --no-default-features
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ${{ matrix.variant }}
       - uses: actions/setup-node@v7.1.0
+        if: matrix.variant == 'desktop'
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: aproxy-desktop/ui/package-lock.json
       - name: Build the desktop front end
+        if: matrix.variant == 'desktop'
         working-directory: aproxy-desktop/ui
         run: |
           npm ci
           npm run build
-      - run: cargo test --locked
+      # 无界面版本不得多出任何依赖；只查本机平台，三个平台的 headless 作业合起来覆盖全部
+      - name: Assert the headless dependency tree has no UI crates
+        if: matrix.variant == 'headless'
+        run: bash .github/scripts/headless-tree.sh
+      - run: cargo clippy --workspace ${{ matrix.flags }} --all-targets --locked -- -D warnings
+      - run: cargo test --workspace ${{ matrix.flags }} --locked --no-fail-fast
+      - name: Smoke-test --version (C5)
+        run: bash .github/scripts/version-smoke.sh target/debug/aproxy ${{ matrix.variant }}

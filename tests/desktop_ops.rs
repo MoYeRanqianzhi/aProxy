@@ -83,7 +83,7 @@ async fn explicit_home_control_keeps_the_selected_process_alive_on_identity_mism
             .unwrap(),
         start::Preflight::Clear
     ));
-    let live = start::launch_in(home.path(), exe, &spec)
+    let live = start::launch_in(home.path(), exe, &spec, &spec::Launch::new("start"))
         .await
         .unwrap()
         .instance;
@@ -141,12 +141,28 @@ async fn window_operations_refuse_stale_choices_replaced_runs_and_responsive_for
         .unwrap();
     let one = ops.start_instance(start.target.clone()).await.unwrap();
     home.stop_on_drop(one.port);
+    assert_eq!(
+        aproxy::daemon::ipc_ping_in(&home.path().join("run"), &one.port.to_string())
+            .await
+            .unwrap()
+            .instance
+            .launch_reason,
+        "start"
+    );
     assert!(matches!(
         ops.force_stop_instance(one.clone()).await,
         Err(Fault::DesktopForceRefused { .. })
     ));
     let two = ops.restart_instance(one.clone()).await.unwrap();
     home.stop_on_drop(two.port);
+    assert_eq!(
+        aproxy::daemon::ipc_ping_in(&home.path().join("run"), &two.port.to_string())
+            .await
+            .unwrap()
+            .instance
+            .launch_reason,
+        "restart"
+    );
     assert_ne!(one.instance_id, two.instance_id);
     assert!(matches!(
         ops.stop_instance(one.clone()).await,
@@ -230,6 +246,8 @@ async fn force_targets_only_the_owned_unresponsive_test_process() {
     let start = aproxy_ipc::ledger::start_marker(pid).unwrap();
     let id = "aced000000000001".to_owned();
     let rec = aproxy::daemon::InstanceRecord {
+        launch_reason: "unknown".into(),
+        launch_note: String::new(),
         pid,
         start,
         instance_id: id.clone(),
@@ -338,7 +356,9 @@ proxy = 'http://proxy-user:private-password@localhost:8080'
 async fn implicit_default_can_be_created_but_external_target_needs_windows_acknowledgement() {
     use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, Fault, InstanceOps};
     let home = TestHome::new();
-    let elsewhere = TestHome::new();
+    let elsewhere = TestHome::unborn();
+    // 由创建时就受保护的父目录继承，不依赖测试机临时目录的 DACL。
+    aproxy::fsx::secure_home_in(elsewhere.path()).unwrap();
     let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
     let patch = || -> Vec<Edit> {
         serde_json::from_value(json!([{"op":"set","key":"base_url","value":"http://127.0.0.1:9"}]))
@@ -375,7 +395,15 @@ async fn implicit_default_can_be_created_but_external_target_needs_windows_ackno
         id: alias.target.id,
     };
     #[cfg(windows)]
-    let inherited = aproxy::fsx::dacl_sddl(&external).unwrap();
+    let inherited = {
+        let dacl = aproxy::fsx::dacl_sddl(&external).unwrap();
+        assert!(dacl.starts_with("D:(A;ID;"), "{dacl}");
+        assert!(
+            dacl.split('(').skip(1).all(|ace| ace.starts_with("A;ID;")),
+            "{dacl}"
+        );
+        dacl
+    };
     let v = host.validate_config(t.clone(), patch()).await.unwrap();
     assert_eq!(v.external_acl, cfg!(windows));
     assert_eq!(
@@ -974,7 +1002,7 @@ async fn run_form_binds_the_read_destination_and_keeps_launch_overrides_private(
         },
         &home.path().join("own.log"),
     );
-    let live = start::launch_in(home.path(), exe, &launch)
+    let live = start::launch_in(home.path(), exe, &launch, &spec::Launch::new("start"))
         .await
         .unwrap()
         .instance;

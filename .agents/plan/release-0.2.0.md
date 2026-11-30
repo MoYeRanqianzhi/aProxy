@@ -482,7 +482,8 @@
   TRAFFIC_LIGHTS）；浅色、深色、拖动、双击缩放、⌘K、各页面都在 runner 上截图核对过。截图做法：交互工作流
   `macos-shell.yml` 的等待步骤代为 `screencapture`（经 SSH 起的进程没有屏幕录制权限），鼠标用 `cliclick`。
   同一轮修了最小宽度下三处各平台共有的问题（`cc752669`、`77224738`）。
-- 还没做：macOS 菜单栏的应用名显示为小写的 `aproxy`（裸二进制取进程名，打成 .app 才有 CFBundleName）；
+- 还没做：macOS 菜单栏的应用名显示为小写的 `aproxy`（裸二进制取进程名；之后 t17 按用户 2026-11-25 的决定生成
+  `~/Applications/aProxy.app`，从它打开时的名字待真机确认，见 TODO）；
   配置页显示的路径会被规范化成 `/private/tmp/...`，与实例页的 `/tmp/...` 不一致（家目录下的配置不受影响）；
   t15 合入后在 runner 上再截一轮，并在 Windows 上确认标题栏没有变化。
 - 2026-11-25 进展（三平台外观，规矩见记忆 desktop-window-chrome、desktop-screenshots）：

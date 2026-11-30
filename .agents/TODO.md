@@ -14,7 +14,7 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
 计划：[plan/release-0.2.0.md](plan/release-0.2.0.md)，执行顺序、tag 节点与进度在它的「执行顺序与进度」一节（2026-11-11 用户：
 做完 0.2.0、过程中持续提交与打 tag）；定调：[0.2.0-direction](memory/2026-10-11-0.2.0-direction.md)。
 **接下来做什么、谁在做，看 [plan/codex-tasks-0.2.0.md](plan/codex-tasks-0.2.0.md)**（交给 Codex 的任务清单，按先后排好）。
-已发：alpha.1（2026-10-13）、alpha.2（2026-11-17）、alpha.3（2026-11-19）、alpha.4（2026-11-21，format 一线做完）、beta.1（2026-11-27，功能齐了：界面接入真实数据、i18n、skill 命令、扩展与主题）、rc.1（2026-11-30）。下一个：v0.2.0。
+已发：alpha.1（2026-10-13）、alpha.2（2026-11-17）、alpha.3（2026-11-19）、alpha.4（2026-11-21，format 一线做完）、beta.1（2026-11-27，功能齐了：界面接入真实数据、i18n、skill 命令、扩展与主题）、rc.1（2026-11-30）、**v0.2.0 正式版（2026-11-30，tag 在 `ecec2a2a`）**。之后是 0.2.x 补丁版本。
 
 - [ ] **W2 契约实现**（按设计稿 §14）：全部做完（B10a–B10d、B11、W2c 随 alpha.4 发出）；剩实现落地后重写永久接口清单
 - [ ] **性能**（用户 2026-11-20）：在服务器上严格测出基线，功能都接入之后重测，rc.1 之前做优化。见
@@ -60,7 +60,7 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   断言失败时两者都打印）；同一提交的 windows (headless) 与下一个提交都是绿的。stdout 为空说明走的是只写 stderr 的
   分支——`stop_instance` 的失败提示都写 stdout，所以更像是选目标阶段的 `Unresponsive`（ping 不通而进程还在），
   这是推测，等下一次带 stderr 的失败来证实
-- [ ] **W7 发布 0.2.0**。另外两件：
+- [x] **W7 发布 0.2.0**（2026-11-30 发布；预发布措辞、SECURITY.md、迁移指南、CHANGELOG 在 `ecec2a2a` 一起改了）。另外两件：
   - 撤回预发布期的措辞（`--pre` / `@next` / `--version`、「目前只有预发布」）。2026-10-13 文档终审列的位置：README.md 31、60–63，
     README_EN.md 81、135–142、183，docs/INSTALL_AGENT.md 54–58、156，compatibility.md 步骤 3，CHANGELOG.md 24；
     「演示数据、预览版」的说法已在 2026-11-24 随真实数据改掉（README、architecture、aproxy-cli skill）。行号会漂，按内容找。

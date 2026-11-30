@@ -45,14 +45,12 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   Rust 侧 t10b 2026-11-23 已派出，进度见 [codex-tasks-0.2.0](plan/codex-tasks-0.2.0.md) 的 9b）
 - [ ] **README 截图**（用户 2026-10-12）：UI 完成后构造演示数据，拍中英两套截图，中文版用于 README.md，英文版用于
   README_EN.md。演示数据里不能出现真实的 key、上游地址或个人信息
-- [ ] **macOS 的 .app 入口还没在真机上看过**（rc.1 之前）：用户 2026-11-25 定了 macOS 要有 .app，t17 已实现——
-  `install --adopt`（install.sh 默认调用）生成 `~/Applications/aProxy.app`，Info.plist 的 `CFBundleName` 是 `aProxy`，
-  `Contents/MacOS/aProxy` 是指向 `<home>/bin/aproxy` 的符号链接（`src/commands/install/integration/unix.rs` 的
-  `shortcut`）。t17 只在 WSL 夹具里核对过文件，没在 macOS 上从 Finder/Launchpad 打开过。要在 runner 上看：菜单栏名字与
-  Dock 名字、图标是不是 aProxy（入口是符号链接，系统若按解析后的路径找主 bundle 就会退回小写进程名——这是推测）、
-  换过二进制后再打开、隔离属性与 Gatekeeper。W8 截图里的小写 `aproxy` 来自直接运行裸二进制（`aproxy desktop`），那条路
-  显示小写是预期的。另一处：配置页把 `/tmp/...` 规范化成 `/private/tmp/...`，与实例页不一致（家目录下的配置不受影响），
-  放到 0.2.x
+- [x] **macOS 的 .app 入口**（2026-11-30 在 macOS runner 上实测，排查工作流 run 46361383090，用完分支已删）：`install --adopt`
+  生成的 `~/Applications/aProxy.app` 用 `open` 打开，菜单栏名字是 `aProxy`，Dock 是 aProxy 的图标，`lsappinfo` 记的
+  bundle 路径是这个 .app、bundleID `io.github.moyeranqianzhi.aproxy`，可执行文件解析到 `<home>/bin/aproxy`——「符号链接会让
+  系统退回小写进程名」的推测不成立。按安装器的方式换过二进制（新 inode、同路径）再打开，照常起来。.app 是本机生成的，没有
+  隔离属性，Gatekeeper 不介入；二进制是链接器的临时签名，启动不受影响。直接运行裸二进制（`aproxy desktop`）时 Dock 里是
+  终端图标、名字小写，是预期。配置页把 `/tmp/...` 规范化成 `/private/tmp/...` 的不一致放到 0.2.x
 - [ ] **W6 审查发现的修复与重构**；另含 W1 留下的 restart 偶发：
   `tests/restart_integration.rs:170`（`restart_after_port_change_reports_new_port`）断言失败时打印 restart 的 stdout 与
   stderr，再查 2026-10-12 演练 38291736162 的 test (windows-latest, desktop) 里那次偶发（现在只有「restart 应成功，实际

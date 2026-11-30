@@ -52,11 +52,7 @@ highest-versioned pre-release and prints a note. Pass `--pre`
 pre-release or not (by version number, not by creation time). An explicit tag (`sh install.sh v0.2.0-alpha.2`,
 `-Version v0.2.0-alpha.2`) overrides all of this.
 
-**0.2.0 is currently available as a pre-release only**, so without `--pre` the
-scripts install the stable 0.1.x, which has no desktop window, no variants and
-no `install --force`. To install 0.2.0 pass `--pre` (for `irm | iex`, set
-`$env:APROXY_PRE = "1"` first) or name the tag, and check `aproxy --version`
-afterwards.
+Check `aproxy --version` afterwards: it should name 0.2.0 or later.
 
 **Windows (PowerShell — preferred):**
 
@@ -162,8 +158,6 @@ run `aproxy migrate --dry-run`, show the user the plan, run `aproxy migrate`,
 and settle with the user whatever it leaves for review (a 0.1.x transformer, a
 global `api_key` without `defaults.base_url`): `migrate.md` in the same folder
 explains each case.
-While 0.2.0 is a pre-release, the reinstall needs `--pre` (step 1), or the
-script installs 0.1.x again.
 
 **Force install (0.2.0 and later), when the normal install fails or hangs, or
 the installed version is broken:** `aproxy install --force` skips the
@@ -222,7 +216,7 @@ them.
 ## 3. Verify
 
 ```sh
-aproxy --version   # e.g. aproxy v0.2.0-alpha.2 (desktop; x86_64-unknown-linux-gnu)
+aproxy --version   # e.g. aproxy v0.2.0 (desktop; x86_64-unknown-linux-gnu)
 aproxy status      # lists running instances (empty is fine after install)
 ```
 
@@ -345,7 +339,7 @@ the home directly.
 | `aproxy install` stopped with an instance rolled back | the new version failed to start for that instance; read `startup.log`, fix, rerun `aproxy install` |
 | `aproxy install` on 0.1.x fails with `--version 输出无版本号` | 0.1.x cannot install 0.2.0 or later; nothing was changed. Reinstall as described in "From 0.1.x to 0.2.0" (step 2) |
 | `aproxy install` keeps failing or hangs, or `aproxy` itself no longer runs | after the user agrees to cut in-flight requests: `aproxy install --force` (step 2, "Force install"); with a broken binary, run a downloaded release binary as `<it> install --force --from <it> --yes` |
-| `npm i -g @meowo/aproxy` installs an old version | pre-releases are published under the `next` tag: use `@meowo/aproxy@next` |
+| `npm i -g @meowo/aproxy` installs an old version | npm's cache or a pinned version: `npm i -g @meowo/aproxy@latest`; pre-releases are under the `next` tag |
 | Everything else | `aproxy status`, then `aproxy logs <port>` — log files are randomly named per start; never guess them by port |
 
 The full reference lives in the skill docs (step 5) or

@@ -96,11 +96,7 @@ Add `--pre` to let pre-releases compete too and take the highest version
 (`-Pre` for PowerShell, or set `APROXY_PRE=1`). Only tags in the form `vX.Y.Z`
 or `vX.Y.Z-(alpha|beta|rc).N` are considered.
 
-> **0.2.0 is currently available as a pre-release only.** Unless you ask for
-> it, every channel below installs the stable 0.1.0, which has none of the
-> desktop window, the two variants or `install --force` described here. To
-> install 0.2.0: add `--pre` to the install script, use `@next` with npm, and
-> name the version with cargo. 0.1.x cannot be upgraded to 0.2.0 in place; see
+> If 0.1.x is already installed, it cannot be upgraded to 0.2.0 in place; see
 > "Upgrading from 0.1.x" below.
 
 ```powershell
@@ -148,21 +144,17 @@ Other channels (afterwards `aproxy install --adopt` moves the install to the
 standard location):
 
 ```sh
-npm install -g @meowo/aproxy@next            # with the desktop interface; picks the right binary
-npm install -g @meowo/aproxy-headless@next   # without it (servers, Linux without WebKitGTK); both provide the aproxy command, install one
-cargo install aproxy --locked --version 0.2.0-rc.1      # builds from source; needs rustc 1.90+
+npm install -g @meowo/aproxy                 # with the desktop interface; picks the right binary
+npm install -g @meowo/aproxy-headless        # without it (servers, Linux without WebKitGTK); both provide the aproxy command, install one
+cargo install aproxy --locked                # builds from source; needs rustc 1.90+
 ```
 
-Pre-releases go to npm's `next` tag and the `latest` tag is kept for stable releases; cargo
-without a version also takes only stable releases. 0.2.0 is a pre-release for now, so the
-commands above carry the tag or the version (the `latest` tag of `@meowo/aproxy-headless` is only a
-placeholder and must not be used). Once 0.2.0 is released as a stable version, drop `@next` and
-`--version`.
+Stable releases go to npm's `latest` tag and pre-releases to `next` (add `@next` to try a
+pre-release); cargo without a version takes only stable releases.
 
 `cargo install` builds the version with the desktop interface by default; on Linux, install the
 WebKitGTK 4.1 development package first (Debian/Ubuntu: `libwebkit2gtk-4.1-dev`). On Linux
-servers use `cargo install aproxy --locked --no-default-features` (with `--version` as well) for
-the headless build.
+servers use `cargo install aproxy --locked --no-default-features` for the headless build.
 `--locked` builds with the dependency versions in the package's Cargo.lock, the ones tested
 before the release; without it cargo picks the newest compatible version of each dependency.
 `cargo binstall aproxy` fetches the prebuilt desktop build (headless on musl systems); for the
@@ -204,9 +196,7 @@ longer ones, such as long streams or requests waiting to retry.
   (the Chinese version is "从 0.1.x 迁移" in the [CHANGELOG](CHANGELOG.md)), then
   convert settings.json and the config files to the 0.2.0 keys with
   `aproxy migrate` (preview with `--dry-run`; each original is kept as
-  `<file>.0.1.bak`). While
-  0.2.0 is a pre-release, add `--pre` to the install script when reinstalling,
-  or it installs 0.1.x again.
+  `<file>.0.1.bak`).
 - **Download channels and proxy**: online installs try github → npm →
   cargo-binstall → cargo in that order; `update.download_chain` in settings.json
   reorders them or adds a mirror (URL template). Use `--download-proxy <URL>`

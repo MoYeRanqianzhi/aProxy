@@ -6,7 +6,7 @@
 
 ### 受支持的版本
 
-只有最新的稳定版会收到安全修复：0.2.0 发布之前是 0.1.x，之后是 0.2.x。0.2.0 的预发布版（`-alpha`、`-beta`、`-rc`）用来试用，其中发现的问题在下一个预发布版里修，不单独发补丁；更早的预发布版不再维护，请升级。
+只有最新的 0.2.x 会收到安全修复，修复随下一个 0.2.x 补丁版本发布。0.1.x 不再维护：它与 0.2.x 不能原地升级，迁移方法见 CHANGELOG 的「从 0.1.x 迁移」。预发布版（`-alpha`、`-beta`、`-rc`）用来试用，其中发现的问题在之后的版本里修，不单独发补丁。
 
 ### 威胁模型
 
@@ -48,7 +48,7 @@ aProxy 是**本机单用户**的 API 代理：
 
 ### Supported versions
 
-Only the latest stable version receives security fixes: 0.1.x until 0.2.0 is released, 0.2.x after that. The 0.2.0 pre-releases (`-alpha`, `-beta`, `-rc`) are for trying out; problems found in them are fixed in the next pre-release, not patched separately. Older pre-releases are unmaintained; please upgrade.
+Only the latest 0.2.x receives security fixes, shipped in the next 0.2.x patch release. 0.1.x is no longer maintained: it cannot be upgraded to 0.2.x in place; see "Moving from 0.1.x to 0.2.0" in the aproxy-cli skill. Pre-releases (`-alpha`, `-beta`, `-rc`) are for trying out; problems found in them are fixed in a later release, not patched separately.
 
 ### Threat model
 

@@ -19,6 +19,19 @@ by keepalive ends with a terminal SSE error event; see Configuration.)
 
 [中文](README.md)
 
+![Overview: four instances, one of them retrying against a shaky upstream](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-macos-dark.png)
+
+<details>
+<summary>More screenshots (request details, instance page)</summary>
+
+![Request details: a 529 on the first attempt, success on the second; the client only waited a little longer](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-macos-dark.png)
+
+![Instance page: requests in flight being retried, with the configuration and format programs alongside](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-linux.png)
+
+Every page on Windows 11, macOS and Linux, light and dark, in English and Chinese: see the [screenshot gallery](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots). The screenshots use the built-in demo data.
+
+</details>
+
 ## What it does
 
 - **Infinite retries** — What stands in the way becomes the way. Network

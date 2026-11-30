@@ -8,6 +8,19 @@
 
 [English](README_EN.md)
 
+![总览：四个实例，其中一个上游不稳、正在重试](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-windows.png)
+
+<details>
+<summary>更多截图（请求详情、实例页）</summary>
+
+![请求详情：第一次 529、第二次成功，客户端只是多等了一会](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-windows.png)
+
+![实例页：在途请求逐个重试，配置与 format 程序一目了然](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-macos.png)
+
+每个页面在 Windows 11、macOS、Linux 上的浅色、深色与中英文截图见[截图图集](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots)。截图用的是内置的演示数据。
+
+</details>
+
 ## 其术
 
 - **无限重试** —— 夫唯不争，故天下莫能与之争。网络错误、4xx/5xx、错误 JSON（200 携带 error）皆触发重试；客户端断开即中止上游请求（计费保护）。两个**显式出口**：`delivery = "forward"` 模式（显式放弃重试，换取请求体与响应的流式直通）与 `[[retry.rules]]`（对确定性报错的上游端点，达到 `max_attempts` 即透传真实响应，不再无限等待；仅当流式请求的响应头已被保活心跳提交时，改以终态 SSE error 事件告知）。

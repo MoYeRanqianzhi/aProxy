@@ -138,7 +138,7 @@ unix 分支（UDS IPC / unix spawn / /dev/shm 心跳 / kill 信号）在此前**
 - **重要环境修正**：首版 mock（python http.server）未设 TCP_NODELAY 且响应
   分两次 write，Nagle×delayed-ACK 咬合产生 42ms 假延迟——曾误判「经代理
   188 RPS vs 直连 191 RPS 持平」。修正 mock 后真实开销如上表。
-  **对照数据（docs/benchmark-memory.md 等）若使用同类 python mock，
+  **对照数据（2026-09 的 docs/benchmark-memory.md，已由 docs/benchmark.md 取代，见 git 历史）若使用同类 python mock，
   其绝对值同样受此影响，横向比较时需注意**。
 - 代理单请求开销 ~0.8ms（c1 短请求），高并发下吞吐开销来自多一跳 +
   hyper 客户端/服务端两套栈。

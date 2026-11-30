@@ -249,7 +249,15 @@ Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，�
       主代理在排查分支 `probe/wer-dumps` 上实测，查明 LocalDumps 对测试拉起的进程不生效：runner 的 shell 自带
       SEM_NOGPFAULTERRORBOX，子进程继承后崩溃不交给 WER（那 5 次没有转储与此吻合）。`7afd592f` 让测试步骤先清掉这一位，并登记、上传三个 format 程序，
       见记忆 [ci-windows-crash-dumps](../memory/ci-windows-crash-dumps.md)。ASan 手动任务不加：缺陷已修，CI 上再崩溃
-      有转储可看，本机做法记在 mio 那条记忆里。
+      有转储可看，本机做法记在 mio 那条记忆里。改动后 main 的 CI（run 46353218639）两个 Windows 任务都过了，测试步骤
+      打印了 `error mode 0x8003 -> 0x8001`，用时没有变长；同一次 run 里 Ubuntu headless 有一个与此无关的测试竞态，交 t35。
+    - t35（2026-11-30 启动，默认模型，任务书 `codex.local/t35-watchdog-settings-race.md`，分支
+      `codex/t35-watchdog-race` 在 `.worktrees/codex`，target `%TEMP%\aproxy-t19-target`，pid 46788，会话
+      `01a22acb-6ac9-7ef1-bbdd-57d92c755cf6`）：`restart_integration::replacement_watchdog_keeps_slow_retries` 在 CI run
+      46353218639 的 Ubuntu headless 上失败（第 690 行，重试时刻不在 60 秒之后）。主代理的判断：测试先拉起看护者、之后才
+      写 `max_restarts: 1`，看护者偶尔抢先读到默认值 5，实例的死亡又在它第一次重读设置之前处理，于是按 1 秒退避入队。
+      A 用 500 毫秒的人为延迟验证这个机制（不提交），B 让看护者起来之前就写好设置，并排查 tests/ 里同样形状的写法。
+      只改测试，不动产品代码。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

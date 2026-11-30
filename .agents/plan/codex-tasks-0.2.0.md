@@ -260,7 +260,8 @@ Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，�
       只改测试，不动产品代码。
       结论：机制成立。A 加 500 毫秒延迟后 3 次都在同一断言失败；B 新增 `spawn_watchdog_with_settings`，拉起前写好
       `max_restarts: 1`，修后带延迟 3/3、不带延迟 20/20 通过，restart_integration 全文件 25 过。B.2 逐个看了 tests/ 下
-      38 个文件，没有别处是同样的竞态。合入 `c36d714f`。
+      38 个文件，没有别处是同样的竞态。合入 `c36d714f`。合入后 main 的 CI 与 Review 全绿（`ddb6cbf2`，CI run
+      46357419041、Review run 46357419040）。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

@@ -230,6 +230,11 @@
       JSON 与按 GitHub 规则核对文件和标题的测试共用一张表（`3a733cae`）。C：两轮诊断（`fc5dd418`、`0f2830a0`）查明
       Windows Server 2025 上 DACL 与属主、标签等同一次查询会清掉 ACE 的继承标志，改为 DACL 单独查询、同口径校验
       （`2c6612d2`，见记忆 windows-dacl-query）；macOS 端口竞态改为绑定端口 0。
+    - t34（2026-11-30 启动，gpt-6.2-sol，任务书 `codex.local/t34-heap-corruption.md`，分支 `codex/t34-heap` 在
+      `.worktrees/codex-t19`）：给 Windows 上 `aproxy start` 的 `0xC0000374` 下结论（rc.1 之前必须结案）。A 清点 11-15 起
+      所有 Windows CI 任务里有没有再出现、WER 记下了什么；B 列出 start 这个 CLI 进程能走到的全部 unsafe 与 Windows FFI，
+      逐条看异步 I/O 缓冲、释放函数、长度与退出时仍在跑的线程；C 用 ASan（nightly，装在用户目录）或加压循环试着复现；
+      D 修确认的缺陷，结论分三种（找到并修好／修了一个可能的原因但无证据／什么都没找到），不许把第二种说成第一种。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

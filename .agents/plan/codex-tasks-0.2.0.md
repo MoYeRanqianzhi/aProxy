@@ -243,9 +243,13 @@ Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，�
       在读写刚提交就失败时多释放一次（tokio-rs/mio#2011，1.2.4 修复）；mio 自带的竞态测试在 1.2.3 上 16 次全失败；ASan 构建
       的 aproxy 11 轮里复现一次与 CI 同形的失败，报告指向 CLI 自己 `wait_ready` → `ipc_ping_in` 里释放的管道对象；1.2.4 上
       18 轮干净。主代理核对了 mio 两版的源码差异、上游 CHANGELOG 与那份 ASan 报告。合入 `c4449be6`（mio 1.2.4，只改
-      Cargo.lock 里 mio 一项，加守住下限的测试）；不用 1.2.5（它重写了命名管道代码）。子代理建议 ci.yml 的 LocalDumps 加上
-      测试里的 format 程序、另设跑 ASan 的手动任务：改 `.github/` 前先问用户。合入后 main 的 CI 与 Review 全绿（`51054f2c`，CI run
-      46340857060、Review run 46340856968，cargo-deny 对 mio 1.2.4 无异议）。
+      Cargo.lock 里 mio 一项，加守住下限的测试）；不用 1.2.5（它重写了命名管道代码）。合入后 main 的 CI 与 Review 全绿
+      （`51054f2c`，CI run 46340857060、Review run 46340856968，cargo-deny 对 mio 1.2.4 无异议）。
+      子代理另建议 ci.yml 的 LocalDumps 加上测试里的 format 程序、另设跑 ASan 的手动任务；用户 2026-11-30 交主代理决定。
+      主代理在排查分支 `probe/wer-dumps` 上实测，查明 LocalDumps 对测试拉起的进程不生效：runner 的 shell 自带
+      SEM_NOGPFAULTERRORBOX，子进程继承后崩溃不交给 WER（那 5 次没有转储与此吻合）。`7afd592f` 让测试步骤先清掉这一位，并登记、上传三个 format 程序，
+      见记忆 [ci-windows-crash-dumps](../memory/ci-windows-crash-dumps.md)。ASan 手动任务不加：缺陷已修，CI 上再崩溃
+      有转储可看，本机做法记在 mio 那条记忆里。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

@@ -3784,6 +3784,42 @@ mod tests {
         server.abort();
     }
 
+    /// Cargo.lock 选中的 mio 不得低于 1.2.4。控制通道两端都是 Tokio 的命名管道，底下是 mio 的
+    /// `NamedPipe`：mio 1.2.3 及更早的版本在 ReadFile/WriteFile 已经以 ERROR_IO_PENDING 提交之后，
+    /// 还用 GetOverlappedResult(bWait=FALSE) 偷看一次结果；若多线程运行时的 I/O 驱动线程恰好已经
+    /// 取走这次读的完成包（对端刚关管道，读以 ERROR_BROKEN_PIPE 结束），偷看就拿到这个错误，于是
+    /// 把「已提交」当成「没提交」，不给完成回调预留 `Arc<Inner>` 的引用，回调照样释放一次：
+    /// 管道对象被提前释放，随后的正常释放再释放一次，进程以 0xC0000374（STATUS_HEAP_CORRUPTION）
+    /// 无声退出（tokio-rs/mio#2011，1.2.4 的 tokio-rs/mio#2014 修复）。CLI 每次 IPC 都是「写一行、
+    /// 读一行就断开」，实例答完一行就关管道，客户端读完应答补交的下一次读常常正赶上这次断开，
+    /// 容易落进这个窗口。`--locked` 构建只认 Cargo.lock，降回旧版本不会有任何编译期提示，所以
+    /// 在这里守住下限。
+    #[test]
+    fn locked_mio_keeps_submitted_named_pipe_io_referenced() {
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+            .expect("工作区根目录的 Cargo.lock");
+        // 每个 `[[package]]` 块里 name 行之后紧跟 version 行；依赖树里可能同时有几份 mio
+        let versions: Vec<semver::Version> = lock
+            .split("[[package]]")
+            .filter(|block| block.lines().any(|line| line.trim() == r#"name = "mio""#))
+            .filter_map(|block| {
+                let line = block
+                    .lines()
+                    .find(|l| l.trim_start().starts_with("version = "))?;
+                semver::Version::parse(line.trim().strip_prefix("version = ")?.trim_matches('"'))
+                    .ok()
+            })
+            .collect();
+        assert!(!versions.is_empty(), "Cargo.lock 里没有 mio");
+        let floor = semver::Version::new(1, 2, 4);
+        for version in versions {
+            assert!(
+                version >= floor,
+                "Cargo.lock 选中了 mio {version}：低于 {floor} 的版本会在命名管道上重复释放"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn survey_does_not_credit_a_record_with_another_processs_answer() {
         // 记录说端口上是进程 X，端点上应答的却是另一个进程：不能把应答者当成

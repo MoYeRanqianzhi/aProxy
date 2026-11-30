@@ -57,3 +57,4 @@
 - [Desktop card display context](memory/desktop-card-display-context.md) -- Why source-redacted run text still needs a matching desktop survey.
 - [Request poll stack](memory/request-poll-stack.md) -- Distinguish a Windows instance stack overflow during response delivery from a startup or clock race.
 - [Windows DACL query](memory/windows-dacl-query.md) -- Windows Server 2025 上 DACL 与属主、标签等放进同一次查询会清掉 ACE 的继承标志（ID）；DACL 必须单独查询、同口径比较
+- [mio named pipe double free](memory/windows-named-pipe-mio-double-free.md) -- Windows 上命令以 0xC0000374 无声退出：mio <= 1.2.3 的命名管道在读写刚提交就失败时多释放一次；锁在 1.2.4 以上，再出现按新问题查

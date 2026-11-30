@@ -33,8 +33,7 @@
 
 ### alpha.4 之前（全部做完，alpha.4 于 2026-11-21 发布）
 
-发布时没结案的一件事：Windows 上 `aproxy start` 以 `0xC0000374` 退出，CI 上出现过两次，原因未明，
-见 [TODO](../TODO.md)；rc.1 之前必须结案。
+Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，见下面 t34 与记忆 windows-named-pipe-mio-double-free）。
 
 1. **每段的审查**：第一段 v01 到 v06、第二段 v07 与 v08、第三段 v09 与 v10 已派。每段两份：一份审这一段的新功能，
    一份逐条复核上一轮审查之后的修复。结论逐条裁定；成立的进 t06 的下一条 Revision，改动落在下一段之前或之中的 fix 提交里。
@@ -238,6 +237,14 @@
       Codex 两次都在开头被 OpenAI 的内容过滤拦下（「possible cybersecurity risk」；第二次已把任务书改成普通的崩溃排查措辞，
       仍被拦，日志 `codex.local/t34-heap-corruption.blocked{1,2}.jsonl`）。同 v30 的处理，改由 Claude 子代理按同一份任务书做。
       以后这类内存错误、sanitizer 方向的排查直接交 Claude 子代理。
+      结论（第二种：修了一个能造成这个现象的缺陷，没有证据证明 CI 上那几次就是它）：A 清点 11-15 以来 1322 个 Windows 任务
+      （656 个跑测试），失败的 91 个逐个搜日志，共 7 次而不是 4 次，start、stop、restart 都有，11-26 之后 124 个任务没再出现；
+      7 次都没有转储或 WER 事件。B 逐条核对我们自己在这条路径上的 unsafe 与 Windows 调用，没有缺陷。C：mio 1.2.3 的命名管道
+      在读写刚提交就失败时多释放一次（tokio-rs/mio#2011，1.2.4 修复）；mio 自带的竞态测试在 1.2.3 上 16 次全失败；ASan 构建
+      的 aproxy 11 轮里复现一次与 CI 同形的失败，报告指向 CLI 自己 `wait_ready` → `ipc_ping_in` 里释放的管道对象；1.2.4 上
+      18 轮干净。主代理核对了 mio 两版的源码差异、上游 CHANGELOG 与那份 ASan 报告。合入 `c4449be6`（mio 1.2.4，只改
+      Cargo.lock 里 mio 一项，加守住下限的测试）；不用 1.2.5（它重写了命名管道代码）。子代理建议 ci.yml 的 LocalDumps 加上
+      测试里的 format 程序、另设跑 ASan 的手动任务：改 `.github/` 前先问用户。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

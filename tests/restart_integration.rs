@@ -237,7 +237,17 @@ fn spawn_daemon_with(home: &TestHome, exe: &Path, cfg: &Path) -> ChildGuard {
 /// 启动看护者（扫描周期 1s，只看得到隔离主目录的 run/），stdout 落文件供断言它的处置
 /// 日志。先打开 settings 里的开关：看护者每个周期都读它，关着就退出
 fn spawn_watchdog(home: &TestHome, exe: &Path, log: &Path) -> ChildGuard {
-    home.enable_watchdog();
+    spawn_watchdog_with_settings(home, exe, log, r#"{"watchdog": {"enabled": true}}"#)
+}
+
+/// 拉起看护者前写好完整的 settings.json，其中必须打开看护者开关。
+fn spawn_watchdog_with_settings(
+    home: &TestHome,
+    exe: &Path,
+    log: &Path,
+    settings: &str,
+) -> ChildGuard {
+    home.settings(settings);
     let out = std::fs::File::create(log).unwrap();
     ChildGuard(
         home.watchdog_cmd_with(exe)
@@ -651,8 +661,13 @@ fn replacement_watchdog_keeps_slow_retries() {
             child
         })
         .collect::<Vec<_>>();
-    let mut first = spawn_watchdog(&h, &exe, &log);
-    h.settings(r#"{"watchdog":{"enabled":true,"max_restarts":1}}"#);
+    // 看护者启动时读取 settings，首次重读前就可能处理死亡事件，重拉上限须在拉起前写好。
+    let mut first = spawn_watchdog_with_settings(
+        &h,
+        &exe,
+        &log,
+        r#"{"watchdog":{"enabled":true,"max_restarts":1}}"#,
+    );
     assert!(
         wait_for(Duration::from_secs(15), || ports.iter().all(|p| {
             log_has(&log, &["Watchdog adopted instance", &p.to_string()])

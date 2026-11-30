@@ -66,6 +66,9 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   - 撤回预发布期的措辞（`--pre` / `@next` / `--version`、「目前只有预发布」）。2026-10-13 文档终审列的位置：README.md 31、60–63，
     README_EN.md 81、135–142、183，docs/INSTALL_AGENT.md 54–58、156，compatibility.md 步骤 3，CHANGELOG.md 24；
     「演示数据、预览版」的说法已在 2026-11-24 随真实数据改掉（README、architecture、aproxy-cli skill）。行号会漂，按内容找。
+    **时机（2026-11-30 定）**：rc.1 仍是预发布，这些说法要到 v0.2.0 正式版发出的同一个提交里才撤，早撤了照文档安装的人会装回
+    0.1.0。同一批改：SECURITY.md「受支持的版本」两种语言（改成只有最新的 0.2.x 收修复）、aproxy-cli 迁移指南 `moving.md` 第 4 步
+    的 `--pre`/`@next`、CHANGELOG 的 `[Unreleased]` 落成 `[0.2.0] - <日期>`、README 的 cargo 命令去掉 `--version`。
   - 0.1.x 的 settings.json 与 config.toml 的过渡：`aproxy migrate [--dry-run]` 已做完（t13），见 [release-0.2.0](plan/release-0.2.0.md)
     W7 一节与记忆 migration-validation-boundary。
 

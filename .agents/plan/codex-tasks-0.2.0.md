@@ -244,7 +244,8 @@ Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，�
       的 aproxy 11 轮里复现一次与 CI 同形的失败，报告指向 CLI 自己 `wait_ready` → `ipc_ping_in` 里释放的管道对象；1.2.4 上
       18 轮干净。主代理核对了 mio 两版的源码差异、上游 CHANGELOG 与那份 ASan 报告。合入 `c4449be6`（mio 1.2.4，只改
       Cargo.lock 里 mio 一项，加守住下限的测试）；不用 1.2.5（它重写了命名管道代码）。子代理建议 ci.yml 的 LocalDumps 加上
-      测试里的 format 程序、另设跑 ASan 的手动任务：改 `.github/` 前先问用户。
+      测试里的 format 程序、另设跑 ASan 的手动任务：改 `.github/` 前先问用户。合入后 main 的 CI 与 Review 全绿（`51054f2c`，CI run
+      46340857060、Review run 46340856968，cargo-deny 对 mio 1.2.4 无异议）。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
 18. **tag rc.1 → v0.2.0**。
 

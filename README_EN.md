@@ -39,39 +39,64 @@ English · [简体中文](README.md)
   seconds straight, all 800 waiting clients got complete, correct responses.
   To the client, the request just took a little longer.
 
-![Overview: four instances, one of them retrying against a shaky upstream](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-macos-dark.png)
+The desktop window on three platforms (click a platform to switch, click a picture for full size):
 
-<details>
-<summary>More screenshots (request details, instance page)</summary>
+<details open>
+<summary><b>Windows 11</b></summary>
+<br>
 
-![Request details: a 529 on the first attempt, success on the second; the client only waited a little longer](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-macos-dark.png)
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-windows.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
 
-![Instance page: requests in flight being retried, with the configuration and format programs alongside](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-linux.png)
-
-Every page on Windows 11, macOS and Linux, light and dark, in English and Chinese: see the [screenshot gallery](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots). The screenshots use the built-in demo data.
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-windows.png" alt="Request details: a 529 on the first attempt, success on the second; the client only waited a little longer" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-windows.png" alt="Instance page: requests in flight being retried, with the configuration and format programs alongside" width="49%">
 
 </details>
+
+<details>
+<summary><b>macOS</b></summary>
+<br>
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-macos.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-macos.png" alt="Request details: a 529 on the first attempt, success on the second; the client only waited a little longer" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-macos.png" alt="Instance page: requests in flight being retried, with the configuration and format programs alongside" width="49%">
+
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
+<br>
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-linux.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-linux.png" alt="Request details: a 529 on the first attempt, success on the second; the client only waited a little longer" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-linux.png" alt="Instance page: requests in flight being retried, with the configuration and format programs alongside" width="49%">
+
+</details>
+
+Every page in light and dark, in English and Chinese: see the [screenshot gallery](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots). The screenshots use the built-in demo data.
 
 ## Features
 
 ### Pure: the core only forwards and retries
 
-- **The proxy port only passes traffic through**: paths, queries and headers
+> "Look to the plain, hold to the simple." — *Tao Te Ching*
+
+- **The proxy port only passes traffic through** — Transparency as a principle. Paths, queries and headers
   are forwarded as they are, and the client gets the upstream's own response
   bytes. Control commands such as `status` and `stop` use a separate channel
   (a named pipe on Windows, a Unix socket on Linux and macOS) that takes no
   port and speaks no HTTP.
-- **No conversion logic in the core**: protocol conversion, key rotation,
+- **No conversion logic in the core** — Protocol conversion, key rotation,
   routing by model and retry policy all come from external format programs
   (next section). A capability you don't configure is not loaded and uses no
   resources.
-- **Less is more**: one executable, about 7.7 MB for the headless build; an
+- **Less is more** — One executable, about 7.7 MB for the headless build; an
   instance is one `config.toml`, and the whole home keeps its program state in
   a single `settings.json`.
 
 ### Programmable: everything else is a format program or an extension
 
-- **Seven programmable moments**: before a request goes upstream, before a
+> "The Way gives birth to one, one to two, two to three, and three to the ten thousand things." — *Tao Te Ching*
+
+- **Seven programmable moments** — Let change come, and meet it with plainness. Before a request goes upstream, before a
   retry, after a failed attempt, before the response is delivered, as a
   streamed response passes through, on every heartbeat, and after the request
   ends, aProxy can hand the decision to an external format program. It can be
@@ -80,21 +105,23 @@ Every page on Windows 11, macOS and Linux, light and dark, in English and Chines
   retry or stop and how long to wait: your program decides. Any forwarding or
   retry policy you can write as code can be plugged in; in that sense,
   aProxy's behaviour is Turing-complete.
-- **Chained, with circuit breakers**: programs run as a chain in configuration
+- **Chained, with circuit breakers** — Programs run as a chain in configuration
   order, official and your own mixed freely. A program that keeps failing
   trips its breaker: a judging program is skipped and requests fall back to
   unlimited retries.
-- **The official `aproxy-format` works out of the box**: protocol conversion
+- **The official `aproxy-format` works out of the box** — Protocol conversion
   between OpenAI Chat, OpenAI Responses and Anthropic Messages (**streaming
   and non-streaming**), key rotation with cooldown, multi-channel routing and
   failover by model, retry policy by status code and response body, and an
   automatic per-request choice between true streaming and unlimited retries.
-- **Desktop extensions and themes**: an extension is JavaScript running in the
+- **Desktop extensions and themes** — An extension is JavaScript running in the
   window that can add pages and panels and read and write instances and
   configuration; a theme changes colours, style sheets, images and fonts. See
   [docs/extensions.md](docs/extensions.md) to write one.
 
 ### Fast
+
+> "The blade has no thickness and the joints have space; it moves through them with room to spare." — *Zhuangzi*
 
 Written in Rust, with no garbage collector and no runtime dependencies.
 Measured on a Linux VM with 2 vCPUs and 1.7 GiB of memory (medians;
@@ -123,22 +150,24 @@ Measured on a Linux VM with 2 vCPUs and 1.7 GiB of memory (medians;
 
 ### Secure
 
-- **Serves only this machine by default**: listens on loopback only; inbound
+> "Deal with a thing before it exists; set it in order before disorder begins." — *Tao Te Ching*
+
+- **Serves only this machine by default** — Listens on loopback only; inbound
   Host checks stop DNS rebinding, and Origin checks stop web pages from using
   the proxy to call the upstream. A refused request gets a local 403: it is
   not forwarded, gets no key injected and is never retried.
-- **Keys don't leak**: upstream requests do not follow redirects, so a key is
+- **Keys don't leak** — Upstream requests do not follow redirects, so a key is
   never carried to a host a 3xx points at; keys never appear on the instance's
   or watchdog's command line; logs, `status` and the desktop window mask
   credentials, so they are safe to paste and share.
-- **The control channel admits only you**: only the user who started the
+- **The control channel admits only you** — Only the user who started the
   instance (plus SYSTEM or root); on Unix the socket is 0600 and every
   connection's uid is checked. The home directory is accessible to its owner
   only, is tightened when its permissions are too wide, and `aproxy doctor`
   reports problems.
-- **Billing protection**: when the client disconnects, the upstream request is
+- **Billing protection** — When the client disconnects, the upstream request is
   aborted at once, so you don't pay for a result nobody will read.
-- **Know what you install**: install scripts verify SHA256; before a
+- **Know what you install** — Install scripts verify SHA256; before a
   third-party extension is installed, each applicable risk is listed (closed
   source, digest mismatch, very few stars, cannot be verified) and must be
   confirmed, and bundled audit skills let your agent review it first.
@@ -148,7 +177,9 @@ vulnerability, and "Security notes" below for safe use.
 
 ### Never fails: retries, watchdog and self-healing
 
-- **Infinite retries**: network errors, 4xx/5xx and error JSON (a 200 carrying
+> "Carve and never stop, and even metal and stone will yield." — *Xunzi*
+
+- **Infinite retries** — What stands in the way becomes the way. Network errors, 4xx/5xx and error JSON (a 200 carrying
   an error) all trigger retries, with exponential backoff and a configurable
   cap. Two exits you opt into explicitly: `delivery = "forward"` drops retries
   in exchange for streamed request and response passthrough, and
@@ -156,26 +187,26 @@ vulnerability, and "Security notes" below for safe use.
   real response through once `max_attempts` is reached instead of waiting
   forever (a streaming request whose headers a heartbeat already committed is
   told through a terminal SSE error event instead).
-- **Background daemon**: `aproxy start` runs in the background and survives
+- **Background daemon** — `aproxy start` runs in the background and survives
   closing the terminal; `status`, `stop`, `logs` and `restore` manage every
   instance.
-- **Watchdog**: a global supervisor revives crashed or hung instances, on by
+- **Watchdog** — Nothing slips through. A global supervisor revives crashed or hung instances, on by
   default. Process identity is checked by PID plus creation time,
   independent of the executable's file name. After `watchdog.max_restarts`
   failed respawns it does not give up: it retries every 300 s until the
   instance starts or `aproxy stop` deletes its record, and a respawned
   instance must stay up 60 s before earlier failures are forgotten. It
   re-reads settings every scan, so turning off `watchdog.enabled` stops it.
-- **Self-healing**: after a crash, power loss or reboot, `aproxy restore`
+- **Self-healing** — To return is to endure; to know enduring is to see clearly. After a crash, power loss or reboot, `aproxy restore`
   brings every instance back in one command, and succeeds quietly when there
   is nothing to restore, which makes it safe for login autostart. An
   instance's desired-state record (config file, override flags, pinned port,
   launch-time proxy environment and PATH, log path) is deleted only by
   `stop`; a failed `restart` or a temporarily missing config file leaves it in
   place, so the instance can be brought back once the cause is fixed.
-- **Multi-instance**: every `config.toml` is its own instance on its own port,
+- **Multi-instance** — All things grow side by side and do not harm one another. Every `config.toml` is its own instance on its own port,
   with no interference.
-- **Upgrades that can't strand you**: `aproxy install` restarts instances one
+- **Upgrades that can't strand you** — `aproxy install` restarts instances one
   by one, and if one fails to start it is brought back on the old binary and
   the rollout stops; if an install is broken beyond running, a forced install
   is the fallback, and from 0.2.0 on any two releases can force-install each
@@ -183,13 +214,13 @@ vulnerability, and "Security notes" below for safe use.
 
 ### And also
 
-- **Desktop window**: an overview of every instance, why each attempt of each
+- **Desktop window** — An overview of every instance, why each attempt of each
   request failed, configuration editing and updates. A headless build without
   the window is there for servers.
-- **Built for agents**: one sentence gets an agent to install and configure
+- **Built for agents** — One sentence gets an agent to install and configure
   it; every release ships skills an agent reads to operate and troubleshoot
   aProxy for you.
-- **Cross-platform**: Windows, Linux (glibc and musl) and macOS, on x86 and
+- **Cross-platform** — Windows, Linux (glibc and musl) and macOS, on x86 and
   ARM; install with a script, npm or cargo.
 
 ## Getting started

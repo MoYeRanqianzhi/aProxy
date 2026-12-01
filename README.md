@@ -24,35 +24,62 @@
 - **高性能** —— Rust 编写，一个可执行文件，没有运行时依赖。空闲实例约 8 MiB，24 毫秒启动到能服务；每个请求的 CPU 开销约 150 微秒，单核每秒处理六千多个请求，p99 1.6 毫秒；对话类请求的开销藏在上游的生成时间里，测不出来。（[实测](docs/benchmark.md)）
 - **不失败** —— 限流、5xx、断流、超时都在本地接住：无限重试，指数退避；流式请求等待期间注入心跳保活，成功后按原字节完整回放。上游连续出错 120 秒，在等的 800 个客户端全部拿到完整、正确的响应。对客户端来说，这次请求只是慢了一点。
 
-![总览：四个实例，其中一个上游不稳、正在重试](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-windows.png)
+桌面界面在三个平台上的样子（点平台名切换，点图片看原尺寸）：
 
-<details>
-<summary>更多截图（请求详情、实例页）</summary>
+<details open>
+<summary><b>Windows 11</b></summary>
+<br>
 
-![请求详情：第一次 529、第二次成功，客户端只是多等了一会](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-windows.png)
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-windows.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
 
-![实例页：在途请求逐个重试，配置与 format 程序一目了然](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-macos.png)
-
-每个页面在 Windows 11、macOS、Linux 上的浅色、深色与中英文截图见[截图图集](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots)。截图用的是内置的演示数据。
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-windows.png" alt="请求详情：第一次 529、第二次成功，客户端只是多等了一会" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-windows.png" alt="实例页：在途请求逐个重试，配置与 format 程序一目了然" width="49%">
 
 </details>
+
+<details>
+<summary><b>macOS</b></summary>
+<br>
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-macos.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-macos.png" alt="请求详情：第一次 529、第二次成功，客户端只是多等了一会" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-macos.png" alt="实例页：在途请求逐个重试，配置与 format 程序一目了然" width="49%">
+
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
+<br>
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-linux.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-linux.png" alt="请求详情：第一次 529、第二次成功，客户端只是多等了一会" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-linux.png" alt="实例页：在途请求逐个重试，配置与 format 程序一目了然" width="49%">
+
+</details>
+
+每个页面的浅色、深色与中英文截图见[截图图集](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots)。截图用的是内置的演示数据。
 
 ## 特性
 
 ### 纯粹：本体只做转发与重试
 
-- **代理端口只做透传**：路径、查询串、请求头原样转发，响应按上游的原字节交给客户端。`status`、`stop` 这些控制命令走单独的通道（Windows 上是命名管道，Linux 与 macOS 上是 Unix socket），不占代理端口，也不经 HTTP。
-- **本体不含任何转换逻辑**：协议转换、多 key 轮换、按模型路由、重试策略，全部由外部的 format 程序提供（见下一节）。不需要的能力不配置，就不加载、不占资源。
-- **少即是多**：一个可执行文件，无界面版本约 7.7 MB；一个实例就是一份 `config.toml`，整个 home 的程序状态只有一份 `settings.json`。
+> 见素抱朴，少私寡欲。——《道德经》
+
+- **代理端口只做透传** —— 大音希声，大象无形。路径、查询串、请求头原样转发，响应按上游的原字节交给客户端。`status`、`stop` 这些控制命令走单独的通道（Windows 上是命名管道，Linux 与 macOS 上是 Unix socket），不占代理端口，也不经 HTTP。
+- **本体不含任何转换逻辑** —— 协议转换、多 key 轮换、按模型路由、重试策略，全部由外部的 format 程序提供（见下一节）。不需要的能力不配置，就不加载、不占资源。
+- **少即是多** —— 一个可执行文件，无界面版本约 7.7 MB；一个实例就是一份 `config.toml`，整个 home 的程序状态只有一份 `settings.json`。
 
 ### 可编程：其余能力全靠 format 程序与扩展
 
-- **七个时刻全部可编程**：发往上游之前、重试之前、一次尝试失败之后、响应交付之前、流式响应逐块经过时、每一拍心跳、请求结束之后，aProxy 都可以把决定交给外部的 format 程序。程序可以是任何可执行文件、用任何语言写，一行 JSON 一问一答。改写请求、换 key 换渠道、决定重试还是停止、等多久，都由你的程序说了算：能写成代码的转发与重试策略都能接进来，在这个意义上，aProxy 的行为是图灵完备的。
-- **串成一条链，坏了有熔断**：多个程序按配置顺序串成链，官方与自己写的可以混用。程序连续出错就熔断：判断类程序被跳过，请求回到无限重试。
-- **官方 `aproxy-format` 开箱即用**：OpenAI Chat、OpenAI Responses 与 Anthropic Messages 之间的协议转换（**流式与非流式**），多 key 轮换与冷却，按模型的多渠道路由与故障切换，按状态码与响应体的重试策略，按请求在真流式与无限重试之间自动选择。
-- **桌面扩展与主题**：扩展是在窗口里运行的 JavaScript，可以加页面和面板、读写实例与配置；主题换颜色、样式表、图片与字体。写法见 [docs/extensions.md](docs/extensions.md)。
+> 道生一，一生二，二生三，三生万物。——《道德经》
+
+- **七个时刻全部可编程** —— 化而欲作，吾将镇之以无名之朴。发往上游之前、重试之前、一次尝试失败之后、响应交付之前、流式响应逐块经过时、每一拍心跳、请求结束之后，aProxy 都可以把决定交给外部的 format 程序。程序可以是任何可执行文件、用任何语言写，一行 JSON 一问一答。改写请求、换 key 换渠道、决定重试还是停止、等多久，都由你的程序说了算：能写成代码的转发与重试策略都能接进来，在这个意义上，aProxy 的行为是图灵完备的。
+- **串成一条链，坏了有熔断** —— 多个程序按配置顺序串成链，官方与自己写的可以混用。程序连续出错就熔断：判断类程序被跳过，请求回到无限重试。
+- **官方 `aproxy-format` 开箱即用** —— OpenAI Chat、OpenAI Responses 与 Anthropic Messages 之间的协议转换（**流式与非流式**），多 key 轮换与冷却，按模型的多渠道路由与故障切换，按状态码与响应体的重试策略，按请求在真流式与无限重试之间自动选择。
+- **桌面扩展与主题** —— 扩展是在窗口里运行的 JavaScript，可以加页面和面板、读写实例与配置；主题换颜色、样式表、图片与字体。写法见 [docs/extensions.md](docs/extensions.md)。
 
 ### 高性能
+
+> 以无厚入有间，恢恢乎其于游刃必有余地矣。——《庄子·养生主》
 
 Rust 编写，无 GC、无运行时依赖。在一台 2 vCPU、1.7 GiB 内存的 Linux 虚拟机上测得（中位数，[完整报告](docs/benchmark.md)）：
 
@@ -74,28 +101,32 @@ Rust 编写，无 GC、无运行时依赖。在一台 2 vCPU、1.7 GiB 内存的
 
 ### 安全
 
-- **默认只服务本机**：只监听回环地址；入站 Host 校验防 DNS 重绑定，Origin 校验挡住网页借代理调用上游。被拒的请求在本地返回 403，不转发、不注入密钥、不进入重试。
-- **密钥不外泄**：上游请求不跟随重定向，密钥不会被带到 3xx 指向的主机；密钥不出现在实例与看护者的进程命令行上；日志、`status` 与桌面窗口对凭据打码，可以放心粘贴分享。
-- **控制通道只认自己人**：只接受启动实例的那个用户（以及 SYSTEM 或 root），Unix 上 socket 权限 0600 并逐个连接核对 uid。主目录只让属主访问，权限过宽时自动收紧，`aproxy doctor` 会指出问题。
-- **计费保护**：客户端断开，上游请求立即中止，不为没人要的结果付费。
-- **装什么都先讲清楚**：安装脚本校验 SHA256；第三方扩展安装前逐条列出风险（闭源、摘要对不上、仓库星数很少、核对不了）并要你确认，另附审查 skill 让 agent 先审一遍。
+> 为之于未有，治之于未乱。——《道德经》
+
+- **默认只服务本机** —— 只监听回环地址；入站 Host 校验防 DNS 重绑定，Origin 校验挡住网页借代理调用上游。被拒的请求在本地返回 403，不转发、不注入密钥、不进入重试。
+- **密钥不外泄** —— 上游请求不跟随重定向，密钥不会被带到 3xx 指向的主机；密钥不出现在实例与看护者的进程命令行上；日志、`status` 与桌面窗口对凭据打码，可以放心粘贴分享。
+- **控制通道只认自己人** —— 只接受启动实例的那个用户（以及 SYSTEM 或 root），Unix 上 socket 权限 0600 并逐个连接核对 uid。主目录只让属主访问，权限过宽时自动收紧，`aproxy doctor` 会指出问题。
+- **计费保护** —— 客户端断开，上游请求立即中止，不为没人要的结果付费。
+- **装什么都先讲清楚** —— 安装脚本校验 SHA256；第三方扩展安装前逐条列出风险（闭源、摘要对不上、仓库星数很少、核对不了）并要你确认，另附审查 skill 让 agent 先审一遍。
 
 威胁模型与漏洞报告方式见 [SECURITY.md](SECURITY.md)，使用上的注意事项见下文「安全须知」。
 
 ### 不失败：重试、看门狗与自愈
 
-- **无限重试**：网络错误、4xx/5xx、错误 JSON（200 里携带 error）都触发重试，指数退避，封顶可配。两个由你显式开启的出口：`delivery = "forward"` 放弃重试，换取请求体与响应的流式直通；`[[retry.rules]]` 让确定性报错的端点在达到 `max_attempts` 后透传真实响应，不再无限等待（流式请求的响应头已被心跳提交时，改以终态 SSE error 事件告知）。
-- **守护进程**：`aproxy start` 在后台启动，关掉终端也不停；`status`、`stop`、`logs`、`restore` 管理全部实例。
-- **看门狗**：全局看护进程自动重拉崩溃或卡死的实例，默认开启。身份按进程 ID 加创建时间核验，与可执行文件名无关。连续重拉失败也不放弃，转为每 300 秒重试一次，直到实例起来或被 `aproxy stop` 删掉期望状态记录；重拉出的实例存活满 60 秒才清空之前的失败计数。每个扫描周期重读 settings，关掉 `watchdog.enabled` 即退出。
-- **自愈**：崩溃、断电或系统重启之后，`aproxy restore` 一条命令恢复全部实例，没有要恢复的就静默成功，适合开机自启。期望状态记录（配置文件、覆盖参数、钉住的端口、启动时的代理环境与 PATH、日志路径）只有 `stop` 删除；`restart` 中途失败或配置文件暂时找不到时都保留，修好原因后可以拉回。
-- **多开**：每份 `config.toml` 一个实例，端口各自独立，互不干扰。
-- **升级不怕坏**：`aproxy install` 逐个滚动重启实例，某个实例起不来就用旧版本拉回并停止滚动；真坏到跑不起来，还有强制安装兜底，从 0.2.0 起任意两个版本之间都能互相强装。
+> 锲而不舍，金石可镂。——《荀子·劝学》
+
+- **无限重试** —— 夫唯不争，故天下莫能与之争。网络错误、4xx/5xx、错误 JSON（200 里携带 error）都触发重试，指数退避，封顶可配。两个由你显式开启的出口：`delivery = "forward"` 放弃重试，换取请求体与响应的流式直通；`[[retry.rules]]` 让确定性报错的端点在达到 `max_attempts` 后透传真实响应，不再无限等待（流式请求的响应头已被心跳提交时，改以终态 SSE error 事件告知）。
+- **守护进程** —— `aproxy start` 在后台启动，关掉终端也不停；`status`、`stop`、`logs`、`restore` 管理全部实例。
+- **看门狗** —— 天网恢恢，疏而不失。全局看护进程自动重拉崩溃或卡死的实例，默认开启。身份按进程 ID 加创建时间核验，与可执行文件名无关。连续重拉失败也不放弃，转为每 300 秒重试一次，直到实例起来或被 `aproxy stop` 删掉期望状态记录；重拉出的实例存活满 60 秒才清空之前的失败计数。每个扫描周期重读 settings，关掉 `watchdog.enabled` 即退出。
+- **自愈** —— 复命曰常，知常曰明。崩溃、断电或系统重启之后，`aproxy restore` 一条命令恢复全部实例，没有要恢复的就静默成功，适合开机自启。期望状态记录（配置文件、覆盖参数、钉住的端口、启动时的代理环境与 PATH、日志路径）只有 `stop` 删除；`restart` 中途失败或配置文件暂时找不到时都保留，修好原因后可以拉回。
+- **多开** —— 万物并育而不相害。每份 `config.toml` 一个实例，端口各自独立，互不干扰。
+- **升级不怕坏** —— `aproxy install` 逐个滚动重启实例，某个实例起不来就用旧版本拉回并停止滚动；真坏到跑不起来，还有强制安装兜底，从 0.2.0 起任意两个版本之间都能互相强装。
 
 ### 其他
 
-- **桌面界面**：总览全部实例，查看每个请求的每次尝试为什么失败，编辑配置，安装更新。也有不带界面的 headless 版本，给服务器用。
-- **为 agent 设计**：一句话就能让 agent 完成安装与配置；每个版本随附 skill，agent 读了就能替你操作和排障。
-- **跨平台**：Windows、Linux（glibc 与 musl）、macOS，x86 与 ARM；安装脚本、npm、cargo 任选。
+- **桌面界面** —— 总览全部实例，查看每个请求的每次尝试为什么失败，编辑配置，安装更新。也有不带界面的 headless 版本，给服务器用。
+- **为 agent 设计** —— 一句话就能让 agent 完成安装与配置；每个版本随附 skill，agent 读了就能替你操作和排障。
+- **跨平台** —— Windows、Linux（glibc 与 musl）、macOS，x86 与 ARM；安装脚本、npm、cargo 任选。
 
 ## 入门
 

@@ -15,7 +15,9 @@ metadata:
 - **每个细节页都截，展示各个功能。** README 只挑典型页面，其余作为额外图片供查看细节。
 - **完整图集放到一个专门的分支上**（`screenshots`，首页由 `.github/screenshots/gallery.py` 生成，2026-11-26 首次推送 run 45539839130 的 153 张图）。每次生成都把这个分支重置成只有一个提交再强推，克隆只带最新一套图，
   `.git` 不会越积越大；README 用的几张典型图经 PR 进 main。一套图约一百张、二三十 MB（每张 140–430 KB）。
-  README 里三个平台的切换只能用 `<details>`（GitHub markdown 没有标签页组件，也不能用脚本）。
+  README 里三个平台的切换只能用 `<details>`（GitHub markdown 没有标签页组件，也不能用脚本）。2026-12-01 用户再次要求
+  「做成可以左右切换的形式」：README 现在每个平台一个 `<details>`（第一个展开），里面总览一张、请求详情与实例页并排各 49%；
+  图在 `docs/images/<zh|en>-<overview|request|instance>-<windows|macos|linux>.png`，中文取 zh-CN 浅色、英文取 en 深色。
 - **Windows 用 Windows 11。** 用户：「演示也使用Win11，win10已经停止官方支持了」。`windows-latest` 是
   Windows Server 2025（镜像 windows-2025-vs2026），窗口是 Windows 10 的直角外观；公开仓库可用 `windows-11-arm`。
 - **不许缩放。** 截图链路里任何一步都不缩放，给用户看原图（1:1）。托管 runner 都是 1 倍显示：Windows 默认

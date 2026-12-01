@@ -8,7 +8,7 @@
 //! 3. 落盘之前再读一次文件：与第 2 步读到的不一样，说明有不拿锁的外部写者（编辑器），重新
 //!    读入、重新应用，最多 [`MAX_ATTEMPTS`] 次。
 //! 4. 原子地写回（临时文件、`sync_all`、rename；unix 上 0600）。目标是符号链接时写到它指向
-//!    的真实文件。
+//!    的真实文件；Windows 上 home 内的配置与 settings.json 使用同样的私有权限。
 //!
 //! `set` 不需要一张「已知键」的表：不认识的键、类型不对的值，都会让第 2 步的校验多出一条
 //! 诊断，于是被拒绝。`unset` 则接受任何键路径——删除总是安全的，这也是清掉一个不认识的键
@@ -145,28 +145,41 @@ pub(crate) fn rewrite_locked<E: From<EditError>>(
         if read_optional(&file).map_err(EditError::Io)? != before {
             continue;
         }
+        #[cfg(windows)]
+        if !private {
+            // 用真实路径判断归属：不能把 home 下指向外部的链接当成 home 内的配置。
+            // 文件尚不存在时先建父目录（与原子写相同），再解析父目录的实际位置。
+            let target = if before.is_some() {
+                file.canonicalize().map_err(EditError::Io)?
+            } else {
+                let parent = file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let name = file
+                    .file_name()
+                    .ok_or_else(|| EditError::Io(std::io::ErrorKind::InvalidInput.into()))?;
+                std::fs::create_dir_all(parent).map_err(EditError::Io)?;
+                parent.canonicalize().map_err(EditError::Io)?.join(name)
+            };
+            let replace = if target.starts_with(home.canonicalize().map_err(EditError::Io)?) {
+                crate::fsx::write_atomic_private
+            } else if before.is_some() {
+                crate::fsx::write_atomic_preserving_acl
+            } else {
+                crate::fsx::write_atomic
+            };
+            write_with_retry(&target, new.as_bytes(), replace).map_err(EditError::Io)?;
+            return Ok(Applied {
+                file,
+                changed: true,
+            });
+        }
         let replace = if private {
             crate::fsx::write_atomic_private
         } else {
             crate::fsx::write_atomic
         };
-        // 用真实路径判断归属：配置路径可能含 `..` 或经过符号链接。
-        #[cfg(windows)]
-        if !private && before.is_some() {
-            let target = file.canonicalize().map_err(EditError::Io)?;
-            if !target.starts_with(home.canonicalize().map_err(EditError::Io)?) {
-                write_with_retry(
-                    &target,
-                    new.as_bytes(),
-                    crate::fsx::write_atomic_preserving_acl,
-                )
-                .map_err(EditError::Io)?;
-                return Ok(Applied {
-                    file,
-                    changed: true,
-                });
-            }
-        }
         write_with_retry(&file, new.as_bytes(), replace).map_err(EditError::Io)?;
         return Ok(Applied {
             file,

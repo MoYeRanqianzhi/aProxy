@@ -58,6 +58,32 @@ fn write_config(home: &TestHome, name: &str, extra: &str) -> PathBuf {
     path
 }
 
+/// Home 内新建和覆盖都从临时文件创建时使用设置文件的保护权限；外部新建照常继承。
+#[cfg(windows)]
+#[test]
+fn home_config_writes_use_the_same_private_dacl_as_settings() {
+    let home = TestHome::new();
+    let outside = TestHome::new();
+    let existing = write_config(&home, "existing.toml", "");
+    let inherited = aproxy::fsx::dacl_sddl(&existing).unwrap();
+    assert!(!inherited.starts_with("D:P"), "{inherited}");
+    let new = home.path().join("nested").join("new.toml");
+    let external = outside.path().join("nested").join("new.toml");
+    for path in [&existing, &new, &external] {
+        let out = config(&home, path, &["set", "api_key", SECRET]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(std::fs::read_to_string(path).unwrap().contains(SECRET));
+    }
+    let expected = home.path().join("private-reference");
+    aproxy::fsx::write_atomic_private(&expected, b"").unwrap();
+    let private = aproxy::fsx::dacl_sddl(&expected).unwrap();
+    assert!(private.starts_with("D:P"), "{private}");
+    assert_eq!(aproxy::fsx::dacl_sddl(&existing).unwrap(), private);
+    assert_eq!(aproxy::fsx::dacl_sddl(&new).unwrap(), private);
+    let inherited = aproxy::fsx::dacl_sddl(&external).unwrap();
+    assert!(!inherited.starts_with("D:P"), "{inherited}");
+}
+
 /// home 外已有的配置可以比其所在目录更私密，写回时不能把它改回继承权限。
 #[cfg(windows)]
 #[test]

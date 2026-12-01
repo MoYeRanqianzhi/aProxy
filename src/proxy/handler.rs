@@ -82,11 +82,6 @@ async fn handle(
     mut trace: RequestTrace,
     delivery: &mut Delivery,
 ) -> Response {
-    // 星号不是可附在 base_url 后面的路径。这里拒绝，免得 URL 构造错误进入上游退避。
-    if uri.path() == "*" {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-
     // WebSocket 升级：代理按请求—响应转发，承载不了升级后的双向流。Upgrade 是逐跳头，转发时
     // 会被剥掉，上游看到的是一个普通请求，多半回 4xx，然后被无限重试——不如当场说清楚。
     // 只拦 websocket：别的升级（例如 curl --http2 对明文地址带的 `Upgrade: h2c`）按 HTTP 的

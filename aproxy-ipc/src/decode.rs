@@ -367,23 +367,41 @@ impl<F: Fn(u64) -> bool> std::io::Write for Preview<F> {
     }
 }
 
-/// 尝试按完整编码表解码。无效编码或损坏的流不妨碍投票：丢弃部分解码结果，
-/// 从不可变的原始 spool 直接取头尾，始终写 body_b64，即使这些字节恰好是 UTF-8。
+/// 尝试按完整编码表解码，最多扫描 8 MiB 明文。无效编码、损坏或超预算不妨碍投票：
+/// 丢弃部分解码结果，从原始 spool 取头尾。超预算时不知道解码后的总长，不能把已解出的
+/// 前缀当成完整预览或给出错误的截断字节数。
 pub fn read_preview(
-    mut reader: impl std::io::Read + std::io::Seek,
+    reader: impl std::io::Read + std::io::Seek,
     len: u64,
     encoding: Option<&str>,
     cancel: impl Fn(u64) -> bool,
 ) -> Option<(Vec<u8>, u64, bool)> {
+    read_preview_capped(reader, len, encoding, cancel, MAX_DECODED as u64)
+}
+
+fn read_preview_capped(
+    mut reader: impl std::io::Read + std::io::Seek,
+    len: u64,
+    encoding: Option<&str>,
+    cancel: impl Fn(u64) -> bool,
+    max_decoded: u64,
+) -> Option<(Vec<u8>, u64, bool)> {
     use std::io::SeekFrom;
+    // 没有实际编码的响应可直接定位头尾，不必顺序读取被跳过的中间部分。
+    let needs_decode = encoding.is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+    });
     let mut preview = Preview {
         head: Vec::new(),
         tail: Default::default(),
         count: 0,
         cancel,
     };
-    if let Some(encoding) = encoding
-        && decode_strict(encoding, &mut reader, &mut preview, u64::MAX).is_ok()
+    if let Some(encoding) = encoding.filter(|_| needs_decode)
+        && decode_strict(encoding, &mut reader, &mut preview, max_decoded).is_ok()
     {
         preview.head.extend(preview.tail);
         let skipped = preview.count - preview.head.len() as u64;
@@ -401,7 +419,7 @@ pub fn read_preview(
     let tail = keep - head;
     reader.seek(SeekFrom::Start(len - tail as u64)).ok()?;
     reader.read_exact(&mut raw[head..]).ok()?;
-    Some((raw, len - keep as u64, false))
+    Some((raw, len - keep as u64, encoding.is_some() && !needs_decode))
 }
 
 #[cfg(test)]
@@ -427,6 +445,44 @@ mod tests {
 
     fn zstd(data: &[u8]) -> Vec<u8> {
         ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn preview_budget_falls_back_to_raw_bytes_without_claiming_a_decoded_tail() {
+        let raw = gzip(SAMPLE.as_bytes());
+        let observed = std::cell::Cell::new(0);
+        let preview = read_preview_capped(
+            std::io::Cursor::new(&raw),
+            raw.len() as u64,
+            Some("gzip"),
+            |count| {
+                observed.set(count);
+                false
+            },
+            12,
+        );
+        assert_eq!(observed.get(), 13, "读取第 13 字节即可判为超限");
+        assert_eq!(preview, Some((raw.clone(), 0, false)));
+        assert_eq!(
+            read_preview_capped(
+                std::io::Cursor::new(&raw),
+                raw.len() as u64,
+                Some("gzip"),
+                |_| false,
+                SAMPLE.len() as u64,
+            ),
+            Some((SAMPLE.as_bytes().to_vec(), 0, true)),
+        );
+        assert_eq!(
+            read_preview_capped(
+                std::io::Cursor::new(SAMPLE),
+                SAMPLE.len() as u64,
+                Some("identity"),
+                |_| false,
+                12,
+            ),
+            Some((SAMPLE.as_bytes().to_vec(), 0, true)),
+        );
     }
 
     #[test]

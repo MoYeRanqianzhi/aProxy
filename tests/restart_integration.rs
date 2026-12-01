@@ -1568,8 +1568,14 @@ fn instance_survives_sigint_to_the_launchers_process_group() {
 #[cfg(unix)]
 #[tokio::test]
 async fn detached_watchdog_exit_is_reaped_by_its_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = TestHome::new();
-    let pid = aproxy::watchdog::spawn_watchdog(Path::new("/bin/true"), home.path()).unwrap();
+    // 只需要一个立即退出的子进程，不依赖系统把 true 装在哪个目录。
+    let child = home.path().join("watchdog-exit.sh");
+    std::fs::write(&child, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pid = aproxy::watchdog::spawn_watchdog(&child, home.path()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             // SAFETY: 信号 0 只查询这个测试刚拉起的 PID；僵尸仍在进程表里。

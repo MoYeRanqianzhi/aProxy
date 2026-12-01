@@ -681,7 +681,11 @@ pub(super) async fn run_attempts(
             trace.attempts += 1;
             let (head_tx, head_rx) = r.head_channel();
             let Some(head) = r
-                .wait(send_prepared(state, &req), None, "upstream head")
+                .wait(
+                    send_prepared(state, &req, &rec, attempt),
+                    None,
+                    "upstream head",
+                )
                 .await
             else {
                 return;

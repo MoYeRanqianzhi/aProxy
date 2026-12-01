@@ -148,11 +148,14 @@ impl AttemptFailure {
         )
     }
 
-    /// 上游回了一个算失败的响应：4xx / 5xx 记 `upstream_status`，2xx 但体是错误记
-    /// `upstream_error_body`
+    /// 上游回了一个算失败的响应：非预期的 101 或 4xx / 5xx 记 `upstream_status`，
+    /// 状态码未触发重试、但体是错误则记 `upstream_error_body`。
     pub(super) fn response(status: StatusCode) -> Self {
         let code = status.as_u16();
-        let mut failure = if status.is_client_error() || status.is_server_error() {
+        let mut failure = if status == StatusCode::SWITCHING_PROTOCOLS
+            || status.is_client_error()
+            || status.is_server_error()
+        {
             Self::new(
                 "upstream_status",
                 super::failure_text::status(aproxy_ipc::i18n::Lang::En, code),

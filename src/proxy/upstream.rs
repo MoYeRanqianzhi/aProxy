@@ -59,6 +59,8 @@ pub(super) fn spool_limit_bytes(config: &Config) -> usize {
 pub(super) async fn send_prepared(
     state: &AppState,
     req: &OutboundRequest,
+    rec: &crate::history::Recorder,
+    attempt: u32,
 ) -> Result<reqwest::Response, Box<ForwardResult>> {
     let (method, url, headers, req_body) =
         (&req.method, &req.target_url, &req.headers, req.sent_body());
@@ -93,9 +95,9 @@ pub(super) async fn send_prepared(
         }
     };
 
-    send_with_timeout(state, builder.send())
+    send_with_timeout(state, builder.send(), rec, attempt)
         .await
-        .map_err(|failure| Box::new(ForwardResult::NetworkError(failure, None)))
+        .map_err(|(failure, head)| Box::new(ForwardResult::NetworkError(failure, head)))
 }
 
 /// 用同一套规则过滤完整与半截尝试的响应头；不保留逐跳字段，保留重复的端到端字段。
@@ -213,16 +215,40 @@ pub(super) async fn gather_response(
 pub(super) async fn send_with_timeout(
     state: &AppState,
     send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
-) -> Result<reqwest::Response, AttemptFailure> {
+    rec: &crate::history::Recorder,
+    attempt: u32,
+) -> Result<reqwest::Response, FailedSend> {
     let limit = Duration::from_secs(state.config.first_byte_timeout_secs);
-    if limit.is_zero() {
-        return send.await.map_err(|e| send_failure(e, state));
+    let response = if limit.is_zero() {
+        send.await
+    } else {
+        tokio::time::timeout(limit, send)
+            .await
+            .map_err(|_| (AttemptFailure::first_byte_timeout(limit), None))?
     }
-    match tokio::time::timeout(limit, send).await {
-        Ok(result) => result.map_err(|e| send_failure(e, state)),
-        Err(_) => Err(AttemptFailure::first_byte_timeout(limit)),
+    .map_err(|e| (send_failure(e, state), None))?;
+
+    // 代理不向上游发出 Upgrade；101 不是可以提交的响应。保留收到的头供观察和格式判定，
+    // 但不把它当成完整实体交付，也不接管升级后的连接。
+    let status = response.status();
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        let headers = response.headers().clone();
+        rec.response_head(
+            attempt,
+            status.as_u16(),
+            headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())),
+            None,
+        );
+        return Err((
+            AttemptFailure::response(status),
+            Some(Box::new((status, headers))),
+        ));
     }
+    Ok(response)
 }
+
+/// 请求发送失败时，上游可能已发来不能交付的响应头。
+type FailedSend = (AttemptFailure, Option<Box<(StatusCode, HeaderMap)>>);
 
 /// 读响应体的下一块，最多等 `timeouts.read_idle_secs`（0 = 不限）：每读到一块就重新计时，
 /// 所以它限制的是两次读到数据之间的间隔，不是整个响应的时长。到点时以

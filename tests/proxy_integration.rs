@@ -7293,6 +7293,52 @@ async fn websocket_upgrade_is_refused_and_other_upgrades_are_ignored() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn unsolicited_protocol_switch_is_an_upstream_failure() {
+    for forward_only in [false, true] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = Router::new().route(
+            "/v1/x",
+            post({
+                let hits = hits.clone();
+                move |body: Bytes| {
+                    let hits = hits.clone();
+                    async move {
+                        assert_eq!(body, "payload");
+                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::SWITCHING_PROTOCOLS, "")
+                        } else {
+                            (StatusCode::OK, "success")
+                        }
+                    }
+                }
+            }),
+        );
+        let (upstream_url, _upstream) = bind_random_router(upstream).await;
+        let mut config = proxy_config_for(&upstream_url);
+        config.forward_only = Some(forward_only);
+        let (proxy_url, _proxy) =
+            bind_random_router(aproxy::proxy::router(AppState::new(config))).await;
+        let response = local_client()
+            .post(format!("{proxy_url}/v1/x"))
+            .body("payload")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap();
+        if forward_only {
+            let error = expect_aproxy_error(response, 502, "upstream_failed").await;
+            assert_eq!(error["upstream_status"], 101);
+            assert_eq!(error["details"]["last_code"], "upstream_status");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), "success");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
 // 缓冲路径：客户端声明了请求体却没发完就断开 → 400 client_body_aborted，不记「最近错误」
 // （那不是上游失败），也不发往上游
 #[tokio::test]

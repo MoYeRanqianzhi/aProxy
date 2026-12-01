@@ -28,7 +28,10 @@ pub(crate) mod util;
 use clap::FromArgMatches;
 use std::io::Write as _;
 
-use aproxy::cli::{Cli, Commands};
+use aproxy::{
+    cli::{Cli, Commands},
+    spawn::startup::LaunchReason,
+};
 
 use aproxy::settings;
 use aproxy_ipc::i18n::{Lang, current};
@@ -104,14 +107,76 @@ pub(crate) fn main() -> std::process::ExitCode {
 
     // 命令先把退出状态交回主线程，再让运行时撤销 I/O、回收工作和阻塞线程；
     // Windows 不应在这些线程仍可能持有管道或分配器状态时执行进程析构。
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("could not create the Tokio runtime");
+    let runtime = match initialize_runtime(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    }) {
+        Ok(runtime) => runtime,
+        Err(reason) => return runtime_failure(cli.command.as_ref(), reason),
+    };
     let code = runtime.block_on(run(cli));
     drop(runtime);
     commands::finish_json(i32::from(code));
     std::process::ExitCode::from(code)
+}
+
+/// Tokio 的 build 为 I/O 驱动返回 io::Error，但调度器借用阻塞池创建首个工作线程；
+/// 锁定的 Tokio 版本在系统拒绝创建该线程时 panic。只在构建期间、构建线程上接住这条
+/// 已知故障。其他 panic 保留原钩子与展开，不把程序错误误报成资源不足。
+fn initialize_runtime<T>(
+    build: impl FnOnce() -> std::io::Result<T> + std::panic::UnwindSafe,
+) -> Result<T, LaunchReason> {
+    use std::{panic, sync::Arc, thread};
+
+    let thread_refused = |payload: &(dyn std::any::Any + Send)| {
+        payload
+            .downcast_ref::<String>()
+            .is_some_and(|text| text.starts_with("OS can't spawn worker thread: "))
+    };
+    let caller = thread::current().id();
+    let previous = Arc::new(panic::take_hook());
+    let hook = Arc::clone(&previous);
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() != caller || !thread_refused(info.payload()) {
+            hook(info);
+        }
+    }));
+    let result = panic::catch_unwind(build);
+    panic::set_hook(Box::new(move |info| previous(info)));
+
+    match result {
+        Ok(result) => result.map_err(|e| LaunchReason::RuntimeInit {
+            error: e.to_string(),
+        }),
+        Err(payload) if thread_refused(payload.as_ref()) => Err(LaunchReason::RuntimeThreads),
+        Err(payload) => panic::resume_unwind(payload),
+    }
+}
+
+/// 后台实例没有终端，走正常的启动交接路径；其余命令的 JSON 必须仍是一个最终结果。
+fn runtime_failure(command: Option<&Commands>, reason: LaunchReason) -> std::process::ExitCode {
+    use aproxy_ipc::code::EXIT_FAILED;
+
+    match command {
+        Some(Commands::Serve { spec, .. }) => server::report_launch(reason, Some(spec)),
+        Some(Commands::Watchdog { .. }) => {
+            server::report_config_error(&reason.render(Lang::En), true);
+        }
+        Some(Commands::Install(args)) if args.force => {
+            eprintln!("{}", reason.render(current()));
+            return std::process::ExitCode::from(aproxy::install::force::EXIT_UNCHANGED as u8);
+        }
+        _ => {
+            if let Some(mode) = commands::JsonOutput::for_command(command) {
+                commands::print_doc(mode.error_document(serde_json::json!({
+                    "code": "command_failed", "message": reason.render(Lang::En), "details": {},
+                })));
+            }
+            eprintln!("{}", reason.render(current()));
+        }
+    }
+    std::process::ExitCode::from(EXIT_FAILED)
 }
 
 /// home 还未被接受，不能查台账或设置；按已解析的命令构造它约定的 JSON 错误。
@@ -483,6 +548,36 @@ fn resumes_install(command: &Commands) -> bool {
 #[cfg(test)]
 mod home_output_tests {
     use super::*;
+    #[test]
+    fn runtime_start_handles_thread_refusal_without_a_system_limit() {
+        // 模拟锁定版本 Tokio 的 panic，不占用进程表或创建失败所需的线程数。
+        let result = initialize_runtime(|| -> std::io::Result<()> {
+            let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+            panic!("OS can't spawn worker thread: {error}");
+        });
+        let Err(LaunchReason::RuntimeThreads) = result else {
+            panic!("expected a thread refusal, got {result:?}");
+        };
+        assert_eq!(
+            LaunchReason::RuntimeThreads.render(Lang::En),
+            "Cannot start: the operating system refused to create more threads (the process or thread limit is reached). Free up processes or raise the limit, then try again."
+        );
+        assert_eq!(
+            LaunchReason::RuntimeThreads.render(Lang::Zh),
+            "无法启动：操作系统拒绝创建更多线程（已达进程数或线程数上限）。请释放进程或调高上限后重试。"
+        );
+        assert!(matches!(
+            initialize_runtime(|| Err::<(), _>(std::io::Error::other("driver"))),
+            Err(LaunchReason::RuntimeInit { error }) if error == "driver"
+        ));
+        assert!(
+            std::panic::catch_unwind(|| {
+                initialize_runtime(|| -> std::io::Result<()> { panic!("unrelated panic") })
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn bootstrap_never_reads_force_or_worker_settings() {
         for (args, allowed) in [

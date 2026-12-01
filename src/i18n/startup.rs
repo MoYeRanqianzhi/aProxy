@@ -9,6 +9,8 @@ use aproxy_ipc::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+message!(runtime_threads(), en: "Cannot start: the operating system refused to create more threads (the process or thread limit is reached). Free up processes or raise the limit, then try again.", zh: "无法启动：操作系统拒绝创建更多线程（已达进程数或线程数上限）。请释放进程或调高上限后重试。");
+message!(runtime_init(error: &str), en: "Cannot initialize the async runtime: {error}", zh: "无法初始化异步运行时：{error}");
 message!(spec_read(path: &str, cause: &str), en: "cannot read the launch spec {path}: {cause}", zh: "无法读取启动规格 {path}：{cause}");
 message!(missing(path: &str), en: "Configuration file not found: {path}", zh: "配置文件不存在: {path}");
 message!(bad_settings(), en: "settings.json contains errors. The instance was not started:", zh: "settings.json 有错误，实例没有启动:");
@@ -56,6 +58,10 @@ impl From<&Diagnostic> for Issue {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "id", content = "args", rename_all = "snake_case")]
 pub enum LaunchReason {
+    /// 系统拒绝启动调度线程，实例尚未绑定服务或登记就绪。
+    RuntimeThreads,
+    /// 异步 I/O 驱动初始化失败；保留系统返回的原因。
+    RuntimeInit { error: String },
     /// 规格无法解析或读取。
     SpecRead { path: String, cause: Box<Reason> },
     /// 显式配置文件已经不在。
@@ -98,6 +104,8 @@ impl LaunchReason {
     /// 给接收端的语言渲染同一次启动留下的事实；文件、位置和错误码原样输出。
     pub fn render(&self, lang: Lang) -> String {
         let (mut lines, issues, hint) = match self {
+            Self::RuntimeThreads => return runtime_threads(lang).to_owned(),
+            Self::RuntimeInit { error } => return runtime_init(lang, error),
             Self::SpecRead { path, cause } => return spec_read(lang, path, &cause.render(lang)),
             Self::Missing { path } => return missing(lang, path),
             Self::Settings { path, issues } => (

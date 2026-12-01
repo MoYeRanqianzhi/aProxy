@@ -496,6 +496,7 @@ async fn dropped_disk_spool_buffer_deletes_partial_file() {
 fn spool_test_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
+        .enable_time()
         .build()
         .unwrap()
 }

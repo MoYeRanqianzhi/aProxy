@@ -878,6 +878,37 @@ async fn passthrough_success() {
     assert_eq!(body["pong"], 1);
 }
 
+#[tokio::test]
+async fn asterisk_target_is_rejected_locally() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream = Router::new().fallback({
+        let hits = hits.clone();
+        move || async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    });
+    let (upstream_url, _upstream) = bind_random_router(upstream).await;
+    for forward_only in [false, true] {
+        let mut config = proxy_config_for(&upstream_url);
+        config.forward_only = Some(forward_only);
+        let (url, _proxy) = bind_random_router(aproxy::proxy::router(AppState::new(config))).await;
+        let addr = url.strip_prefix("http://").unwrap();
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(
+            format!("OPTIONS * HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 400 "), "{response:?}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
 // ---------------------------------------------------------------------------
 // 6. /health 已不再是代理侧健康检查，完整透传到上游
 // ---------------------------------------------------------------------------

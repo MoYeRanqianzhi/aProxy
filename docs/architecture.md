@@ -187,7 +187,7 @@ CLI 定义（cli.rs）、动作本身（ops/）与子命令的渲染（commands/
   实例的缓存；启动标记防 pid 复用。实例正常停止时收掉自己的目录，已退出的进程留下的目录由
   开始服务之后的实例与看护者清理），
   重试重放与响应回放流式读文件——进程内存与负载大小解耦。读写走 OS page
-  cache，SSD 上吞吐与纯内存持平（实测数据见 [benchmark-memory.md](benchmark-memory.md)）。
+  cache，SSD 上吞吐与纯内存持平（2026-09 在 Windows 上实测；0.2.0 的内存数字见 [benchmark.md](benchmark.md)）。
 
 生命周期保证：临时文件在请求结束（Drop）、回放流 EOF、重试丢弃三路删除；
 实例启动时清空本端口目录回收崩溃残留。磁盘写失败按 `SpoolFailed` 终态处理
@@ -584,7 +584,7 @@ settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌�
 
 全局单看护进程（没有公开子命令，同二进制以内部入口 `aproxy __watchdog --home <dir>` 分离
 启动），把「进程级死亡/挂死 → 永久断流直到人工发现」降级为「秒级检出 → 退避重拉」。实测
-+2.4% 体积、+2.9MB 常驻、热路径零损耗（[benchmark-watchdog.md](benchmark-watchdog.md)）。
++2.4% 体积、+2.9MB 常驻、热路径零损耗（2026-09 在 Windows 上实测）。
 
 - **进程身份**：一律按「pid + 进程创建时间」核验，与二进制文件名无关（改名
   部署的实例同样受看护）。实例在注册表登记 `process_start`（Windows FILETIME /

@@ -263,7 +263,13 @@ Windows 上 CLI 以 `0xC0000374` 退出一事已由 t34 结案（2026-11-30，�
       38 个文件，没有别处是同样的竞态。合入 `c36d714f`。合入后 main 的 CI 与 Review 全绿（`ddb6cbf2`，CI run
       46357419041、Review run 46357419040）。
 17. **主代理：W7**。撤回预发布期的措辞、重写 SECURITY.md、README 截图（中英两套，演示数据）、CHANGELOG、技能核对。
-18. **tag rc.1 → v0.2.0**。
+18. **tag rc.1 → v0.2.0**。rc.1 ✓ 2026-11-30 打在 `e2c76a81`：打之前的发版演练 run 46360886449 全绿；Release run 46364900292
+    建了 47 个资产，npm 两组的 `next` 与 crates.io 四个包都是 0.2.0-rc.1，tag 已加进 ci.yml 的 `PREV_VERSIONS`（`93c7ad06`）。
+    同一轮做完的：性能文档 `docs/benchmark.md`（取代两份旧报告）、macOS 的 aProxy.app 实测（见 TODO）、三平台截图图集
+    （`screenshots` 分支，run 46361002137 的 153 张）与 README 的截图（`494de453`）。
+    v0.2.0 ✓ 2026-11-30 打在 `ecec2a2a`（用户：「发正式版」）：同一个提交撤回「只有预发布」的说法（README 两份、INSTALL_AGENT、
+    迁移指南第 4 步、CHANGELOG 的迁移步骤），SECURITY.md 改为只维护 0.2.x，CHANGELOG 落成 `[0.2.0] - 2026-11-30`，四个包升到
+    0.2.0；该提交的 CI 与 Review 全绿后打 tag，Release run 46371299818；tag 已加进 `PREV_VERSIONS`。
 
 ## 留给写任务书时核对的
 

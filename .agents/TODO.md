@@ -14,14 +14,14 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
 计划：[plan/release-0.2.0.md](plan/release-0.2.0.md)，执行顺序、tag 节点与进度在它的「执行顺序与进度」一节（2026-11-11 用户：
 做完 0.2.0、过程中持续提交与打 tag）；定调：[0.2.0-direction](memory/2026-10-11-0.2.0-direction.md)。
 **接下来做什么、谁在做，看 [plan/codex-tasks-0.2.0.md](plan/codex-tasks-0.2.0.md)**（交给 Codex 的任务清单，按先后排好）。
-已发：alpha.1（2026-10-13）、alpha.2（2026-11-17）、alpha.3（2026-11-19）、alpha.4（2026-11-21，format 一线做完）、beta.1（2026-11-27，功能齐了：界面接入真实数据、i18n、skill 命令、扩展与主题）。下一个：rc.1。
+已发：alpha.1（2026-10-13）、alpha.2（2026-11-17）、alpha.3（2026-11-19）、alpha.4（2026-11-21，format 一线做完）、beta.1（2026-11-27，功能齐了：界面接入真实数据、i18n、skill 命令、扩展与主题）、rc.1（2026-11-30）、**v0.2.0 正式版（2026-11-30，tag 在 `ecec2a2a`）**。之后是 0.2.x 补丁版本。
 
 - [ ] **W2 契约实现**（按设计稿 §14）：全部做完（B10a–B10d、B11、W2c 随 alpha.4 发出）；剩实现落地后重写永久接口清单
 - [ ] **性能**（用户 2026-11-20）：在服务器上严格测出基线，功能都接入之后重测，rc.1 之前做优化。见
   [plan/perf-0.2.0.md](plan/perf-0.2.0.md)。基线（p01）、重测（p02）做完；修了两处（大响应的错误检查、入站连接的
   `TCP_NODELAY`），服务器复测（p03）确认有效。用户 2026-11-29 定：请求历史默认预算保持 64 MiB（「正常不会差这点储存」）；
   性能优化可以推后，0.2.0 以能正常发布正式版为准，高负载内存超限、F2 在不限速小请求下没过 B10d、小请求的 CPU 开销都放到
-  0.2.1 之后慢慢迭代。p01–p03 测到的数字要写进 `docs/` 的新基准文档，替换两份旧的
+  0.2.1 之后慢慢迭代。p01–p03 测到的数字已写进 [docs/benchmark.md](../docs/benchmark.md)（2026-11-30，取代两份 2026-09 的旧报告）
 - [x] **Windows 上 CLI 以堆损坏（`0xC0000374`）无声退出**（2026-11-30 结案，t34）：CI 上 11-20 到 11-26 共 7 次，
   start、stop、restart 都有。mio 1.2.3 的命名管道在读写刚提交就失败时多释放一次，本机 ASan 复现了同形的失败；
   升到 1.2.4 并加了守住下限的测试（`c4449be6`）。CI 上那 7 次没有转储，不能证明就是它；再出现按新问题查，见记忆
@@ -43,16 +43,14 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   [w5e-extensions](plan/w5e-extensions.md) 顶部。
   接入真实数据的设计与分段见 [w5-real-data](plan/w5-real-data.md)（开机自启：三个平台各一种登记；扩展包：0.2.0 做，不做沙箱与授权，安装前逐条提醒，见 w5e-extensions 顶部；
   Rust 侧 t10b 2026-11-23 已派出，进度见 [codex-tasks-0.2.0](plan/codex-tasks-0.2.0.md) 的 9b）
-- [ ] **README 截图**（用户 2026-10-12）：UI 完成后构造演示数据，拍中英两套截图，中文版用于 README.md，英文版用于
+- [x] **README 截图**（2026-11-30 做完：README 与 README_EN 各三张，全套在 `screenshots` 分支）（用户 2026-10-12）：UI 完成后构造演示数据，拍中英两套截图，中文版用于 README.md，英文版用于
   README_EN.md。演示数据里不能出现真实的 key、上游地址或个人信息
-- [ ] **macOS 的 .app 入口还没在真机上看过**（rc.1 之前）：用户 2026-11-25 定了 macOS 要有 .app，t17 已实现——
-  `install --adopt`（install.sh 默认调用）生成 `~/Applications/aProxy.app`，Info.plist 的 `CFBundleName` 是 `aProxy`，
-  `Contents/MacOS/aProxy` 是指向 `<home>/bin/aproxy` 的符号链接（`src/commands/install/integration/unix.rs` 的
-  `shortcut`）。t17 只在 WSL 夹具里核对过文件，没在 macOS 上从 Finder/Launchpad 打开过。要在 runner 上看：菜单栏名字与
-  Dock 名字、图标是不是 aProxy（入口是符号链接，系统若按解析后的路径找主 bundle 就会退回小写进程名——这是推测）、
-  换过二进制后再打开、隔离属性与 Gatekeeper。W8 截图里的小写 `aproxy` 来自直接运行裸二进制（`aproxy desktop`），那条路
-  显示小写是预期的。另一处：配置页把 `/tmp/...` 规范化成 `/private/tmp/...`，与实例页不一致（家目录下的配置不受影响），
-  放到 0.2.x
+- [x] **macOS 的 .app 入口**（2026-11-30 在 macOS runner 上实测，排查工作流 run 46361383090，用完分支已删）：`install --adopt`
+  生成的 `~/Applications/aProxy.app` 用 `open` 打开，菜单栏名字是 `aProxy`，Dock 是 aProxy 的图标，`lsappinfo` 记的
+  bundle 路径是这个 .app、bundleID `io.github.moyeranqianzhi.aproxy`，可执行文件解析到 `<home>/bin/aproxy`——「符号链接会让
+  系统退回小写进程名」的推测不成立。按安装器的方式换过二进制（新 inode、同路径）再打开，照常起来。.app 是本机生成的，没有
+  隔离属性，Gatekeeper 不介入；二进制是链接器的临时签名，启动不受影响。直接运行裸二进制（`aproxy desktop`）时 Dock 里是
+  终端图标、名字小写，是预期。配置页把 `/tmp/...` 规范化成 `/private/tmp/...` 的不一致放到 0.2.x
 - [ ] **W6 审查发现的修复与重构**；另含 W1 留下的 restart 偶发：
   `tests/restart_integration.rs:170`（`restart_after_port_change_reports_new_port`）断言失败时打印 restart 的 stdout 与
   stderr，再查 2026-10-12 演练 38291736162 的 test (windows-latest, desktop) 里那次偶发（现在只有「restart 应成功，实际
@@ -62,10 +60,13 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   断言失败时两者都打印）；同一提交的 windows (headless) 与下一个提交都是绿的。stdout 为空说明走的是只写 stderr 的
   分支——`stop_instance` 的失败提示都写 stdout，所以更像是选目标阶段的 `Unresponsive`（ping 不通而进程还在），
   这是推测，等下一次带 stderr 的失败来证实
-- [ ] **W7 发布 0.2.0**。另外两件：
+- [x] **W7 发布 0.2.0**（2026-11-30 发布；预发布措辞、SECURITY.md、迁移指南、CHANGELOG 在 `ecec2a2a` 一起改了）。另外两件：
   - 撤回预发布期的措辞（`--pre` / `@next` / `--version`、「目前只有预发布」）。2026-10-13 文档终审列的位置：README.md 31、60–63，
     README_EN.md 81、135–142、183，docs/INSTALL_AGENT.md 54–58、156，compatibility.md 步骤 3，CHANGELOG.md 24；
     「演示数据、预览版」的说法已在 2026-11-24 随真实数据改掉（README、architecture、aproxy-cli skill）。行号会漂，按内容找。
+    **时机（2026-11-30 定）**：rc.1 仍是预发布，这些说法要到 v0.2.0 正式版发出的同一个提交里才撤，早撤了照文档安装的人会装回
+    0.1.0。同一批改：SECURITY.md「受支持的版本」两种语言（改成只有最新的 0.2.x 收修复）、aproxy-cli 迁移指南 `moving.md` 第 4 步
+    的 `--pre`/`@next`、CHANGELOG 的 `[Unreleased]` 落成 `[0.2.0] - <日期>`、README 的 cargo 命令去掉 `--version`。
   - 0.1.x 的 settings.json 与 config.toml 的过渡：`aproxy migrate [--dry-run]` 已做完（t13），见 [release-0.2.0](plan/release-0.2.0.md)
     W7 一节与记忆 migration-validation-boundary。
 

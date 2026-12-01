@@ -4,7 +4,7 @@
 
 - `docs/architecture.md` — 架构总览：模块职责、重试/流式回放、守护模型、IPC、restore、日志治理
   （**待同步**：main.rs 拆分后的模块分工、磁盘缓存双模缓冲）
-- `docs/benchmark-memory.md` — 高并发压测与磁盘缓存优化报告（before/after 实证）
+- `docs/benchmark.md` — 0.2.0 的性能实测（与 0.1.0 对比；数据来自 p01–p03，见 `.agents/plan/perf-0.2.0.md`）
 
 ## 面向 AI 用户（.agents/skills/）
 

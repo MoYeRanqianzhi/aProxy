@@ -43,7 +43,9 @@ message!(install_variant(target: &str, installed_variant: &str), en: "Installing
 
 message!(handoff(), en: "The target version has taken over the installation. Waiting while it prepares the instances, replaces the binary, restarts the instances one at a time and verifies them...", zh: "新版本进程已接手安装（让实例做好准备、替换二进制、逐个重启实例、最后核验），等待其完成...");
 
-message!(done(path: std::path::Display<'_>), en: "Installation complete: {path}. The binary is in place and the instances are running the target version.", zh: "安装完成：{path}（二进制已落位，实例已滚动到新版本）");
+message!(done(path: std::path::Display<'_>), en: "Installation complete: {path}. The binary is in place.", zh: "安装完成：{path}（二进制已落位）");
+
+message!(unresponsive(port: u16, pid: u32), en: "Installed. Instance on port {port} (pid {pid}) did not answer and was not replaced; it still runs the old version. Run `aproxy restart {port}` once it answers.", zh: "已安装。端口 {port} 的实例（pid {pid}）没有应答，未被替换，仍在运行旧版本。等它恢复应答后运行 `aproxy restart {port}`。");
 
 message!(halted(), en: "Rolling restarts stopped and will not retry automatically. aProxy brought the failing instance back with the old binary, or kept its desired-state record if that failed. Instances that were already restarted are not rolled back, and instances not yet reached were not touched; aproxy status shows each instance's version. Check whether the target version accepts the configuration. Correct the problem and run aproxy install <target-version> again, or reinstall the old version with aproxy install <old-version> --allow-downgrade.", zh: "滚动已中止，不会自动重试：出问题的实例已用旧二进制拉回（拉回失败时其期望状态记录已保留）；\
              已经重启过的实例不会回退，尚未轮到的实例未动，可用 aproxy status 查看各实例的版本。常见原因是新版本不接受现有配置——按上方原因修正后重新执行 aproxy install <目标版本> 完成升级；\

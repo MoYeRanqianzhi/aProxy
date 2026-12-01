@@ -103,22 +103,10 @@ pub(crate) async fn handle_force_cmd(args: &InstallArgs) -> ! {
 
 /// 入口分派：--abort / --from / --adopt / --continue（续作）/ 无参提示。
 pub(crate) async fn handle_install_cmd(args: InstallArgs) {
-    if args.json && !args.check {
-        return events::stream(install(args)).await;
-    }
-    if !args.check && !args.abort && !args.skills_only && args.handover_from.is_none() {
-        // 非 JSON 的发起者也需要本轮的终态；接手的进程沿用它的标识，不另建观察者。
-        use aproxy::install::state::{OBSERVER, Observer};
-        return OBSERVER
-            .scope(
-                Observer {
-                    id: (std::process::id(), aproxy::watchdog::now_millis()),
-                    state: |_| {},
-                    progress: |_, _| {},
-                },
-                install(args),
-            )
-            .await;
+    if !args.check
+        && (args.json || (!args.abort && !args.skills_only && args.handover_from.is_none()))
+    {
+        return events::scope(args.json, install(args)).await;
     }
     install(args).await;
 }
@@ -242,6 +230,7 @@ async fn install(args: InstallArgs) {
         };
         match result {
             Ok(agents) => {
+                events::warn_unresponsive();
                 report_agent_skills(&agents, |_| {});
                 tracing::info!("installation resumed and completed");
                 crate::util::exit(0);
@@ -823,6 +812,7 @@ async fn report_outcome(
         terminal_lang(),
         aproxy::install::swap::bin_path_in(home).display(),
     ));
+    events::warn_unresponsive();
     report_agent_skills(&agents, events::say);
     if let Some(args) = adopt {
         let steps = integration::apply(home, args.no_path, args.no_shortcut);

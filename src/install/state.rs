@@ -275,6 +275,10 @@ pub struct InstallState {
     /// 已完成的实例结局，交棒或进程中断后仍可观察。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instance_outcomes: Vec<InstanceOutcome>,
+    /// 未应答、落在滚动快照之外的实例（端口、pid、启动标记）。接棒者核验进程仍在后，
+    /// 由发起者从终态读取并报告，避免分离进程把告警写进看不到的标准流。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresponsive_instances: Vec<(u16, u32, String)>,
 }
 
 impl InstallState {
@@ -306,6 +310,7 @@ impl InstallState {
             report_to: OBSERVER.try_with(|o| o.id).ok(),
             phase_times: Vec::new(),
             instance_outcomes: Vec::new(),
+            unresponsive_instances: Vec::new(),
         }
     }
 }

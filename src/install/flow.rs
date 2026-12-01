@@ -767,6 +767,13 @@ async fn run_tail(
         if state.phase != InstallPhase::Done && (staging_gone || attempt == 5) {
             // 顺带清掉以前留下、此刻删得掉的中间文件残留。
             swap::sweep_residue_in(home, old);
+            // 已退出或被其他进程替换的实例不再警告；此处只查身份，不再等待原先失联的 IPC。
+            use aproxy_ipc::registry::{RecordIdentity, record_identity};
+            state.unresponsive_instances.retain(|(port, pid, start)| {
+                crate::daemon::read_instance_file_in(run_dir, &port.to_string())
+                    .is_some_and(|r| r.pid == *pid && r.start == *start)
+                    && record_identity(*pid, start) == RecordIdentity::Alive
+            });
             super::state::advance_in(home, state, InstallPhase::Done)?;
             // 等待者见到 done 才退出。此后只重试本次的唯一旧名，不再碰状态或 staging。
             let waiter = state.report_to.filter(|id| {
@@ -1095,11 +1102,12 @@ async fn run_forward_from_staged(
 
     // ---- swapping：竞态窗口防护（acked 与 swapping 之间用户新启实例 →
     // swap 前重比对快照，新增实例也要 ACK）
-    let now_live = live_ports(run_dir).await;
-    let fresh: Vec<String> = now_live
+    let survey = crate::daemon::survey_instances_in(run_dir).await;
+    let fresh: Vec<String> = survey
+        .responsive
         .iter()
+        .map(|info| crate::daemon::port_of(&info.instance.listen_addr).to_string())
         .filter(|p| !snapshot.contains(p))
-        .cloned()
         .collect();
     if !fresh.is_empty() {
         if let Err(e) = check_restartable(home)
@@ -1116,6 +1124,23 @@ async fn run_forward_from_staged(
         state.instance_snapshot.extend(fresh);
         state.instance_snapshot.sort_unstable();
         state.instance_snapshot.dedup();
+    }
+    // 这次普查也记录没有应答、未被纳入滚动快照的旧进程。续作若遇到交换已做完、
+    // 但 Swapped 尚未落盘的现场，保留原记录，不能把此后拉起的进程归为旧进程。
+    if state.old_path.is_none() {
+        state.unresponsive_instances = survey
+            .unresponsive
+            .into_iter()
+            .filter_map(|r| {
+                let port = crate::daemon::port_of(&r.listen_addr);
+                if state.instance_snapshot.iter().any(|p| p == port)
+                    || survey.incompatible.contains_key(port)
+                {
+                    return None;
+                }
+                Some((port.parse().ok()?, r.pid, r.start))
+            })
+            .collect();
     }
     super::state::advance_in(home, state, InstallPhase::Swapping)?;
     // 改 bin/ 期间持有安装锁（永久兼容契约 C4）：强制安装先结束全部安装者再拿这把锁，

@@ -16,22 +16,31 @@ struct Stream {
     /// 同一快照端口只交付一次滚动结局。
     ports: BTreeSet<u16>,
 }
-tokio::task_local! {static STREAM: RefCell<Stream>;}
+tokio::task_local! {
+    static STREAM: RefCell<Stream>;
+    // 告警在终态观察时收集，等命令核对成功后统一写 stderr，不占 JSON 的 stdout。
+    static UNRESPONSIVE: RefCell<Vec<(u16, u32)>>;
+}
 
-/// 只包住显式的 JSON 安装；并行的后台任务不继承这个输出目的地。
-pub(super) async fn stream(future: impl Future<Output = ()>) {
+/// 发起者观察本次安装终态。只有 JSON 命令有输出游标，后台任务不继承观察者。
+pub(super) async fn scope(json: bool, future: impl Future<Output = ()>) {
     let observer = Observer {
         id: (std::process::id(), aproxy::watchdog::now_millis()),
         state: observe,
         progress: |bytes, total| {
-            super::super::print_doc(
-                json!({"event":"progress","phase":"downloading","bytes":bytes,"total":total}),
-            )
+            let _ = STREAM.try_with(|_| {
+                super::super::print_doc(
+                    json!({"event":"progress","phase":"downloading","bytes":bytes,"total":total}),
+                );
+            });
         },
     };
-    STREAM
-        .scope(RefCell::default(), OBSERVER.scope(observer, future))
-        .await;
+    let install = UNRESPONSIVE.scope(RefCell::default(), OBSERVER.scope(observer, future));
+    if json {
+        STREAM.scope(RefCell::default(), install).await;
+    } else {
+        install.await;
+    }
 }
 
 /// 人读的说明在 JSON 模式下让出 stdout。
@@ -51,6 +60,19 @@ pub(super) fn plan(ports: &[u16]) {
 
 /// 按首次出现的相位与端口发事件；老接手者没有时间表时，只报告实际读到的相位。
 pub(super) fn observe(st: &InstallState) {
+    if st.phase == InstallPhase::Done
+        && OBSERVER
+            .try_with(|o| Some(o.id) == st.report_to)
+            .unwrap_or(false)
+    {
+        let _ = UNRESPONSIVE.try_with(|items| {
+            *items.borrow_mut() = st
+                .unresponsive_instances
+                .iter()
+                .map(|&(port, pid, _)| (port, pid))
+                .collect();
+        });
+    }
     let _ = STREAM.try_with(|stream| {
         let mut stream = stream.borrow_mut();
         let fallback = (st.phase, st.updated_at.saturating_mul(1000));
@@ -65,6 +87,18 @@ pub(super) fn observe(st: &InstallState) {
                     json!({"event":"instance","port":item.port,"outcome":item.outcome}),
                 );
             }
+        }
+    });
+}
+
+/// 仅在成功时报告未替换的实例；错误提示与 JSON 结果仍由安装命令单独负责。
+pub(super) fn warn_unresponsive() {
+    let _ = UNRESPONSIVE.try_with(|items| {
+        for (port, pid) in items.take() {
+            eprintln!(
+                "{}",
+                super::text::unresponsive(super::terminal_lang(), port, pid)
+            );
         }
     });
 }

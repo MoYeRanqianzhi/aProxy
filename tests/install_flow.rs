@@ -198,6 +198,63 @@ fn install_from_without_instances_fast_path() {
     //（bin_works 已覆盖 --version 试跑）
 }
 
+#[test]
+fn install_warns_about_live_records_without_control_endpoints() {
+    for json in [false, true] {
+        let env = TestEnv::new();
+        env.seed_bin();
+        // 登记仍存活的身份，不建控制端点；无须冻结真实实例或依赖 IPC 超时。
+        let pid = std::process::id();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let record = aproxy::daemon::InstanceRecord {
+            pid,
+            start: aproxy_ipc::ledger::start_marker(pid).unwrap(),
+            instance_id: "01d1506a2de7f901".into(),
+            version: "0.2.0-beta.1".into(),
+            listen_addr: addr.to_string(),
+            config_path: None,
+            base_url: "http://127.0.0.1/".into(),
+            started_at: 1,
+            log_path: None,
+            foreground: false,
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
+        };
+        let run = env.home().join("run");
+        aproxy::daemon::write_instance_file_in(&run, &record).unwrap();
+        let from = env.source_file("unresponsive");
+        let mut cmd = env.install_cmd(&["--from", from.to_str().unwrap(), "--no-skills"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().report_exit().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        if json {
+            for line in stdout.lines() {
+                serde_json::from_str::<serde_json::Value>(line).unwrap();
+            }
+            assert!(stdout.contains(r#""outcome":"installed""#), "{stdout}");
+        } else {
+            assert!(
+                stdout.contains("The target version has taken over"),
+                "{stdout}"
+            );
+        }
+        let line = format!(
+            "Installed. Instance on port {port} (pid {pid}) did not answer and was not replaced; it still runs the old version. Run `aproxy restart {port}` once it answers."
+        );
+        assert_eq!(stderr.lines().filter(|s| *s == line).count(), 1, "{stderr}");
+        assert_eq!(
+            aproxy::daemon::read_instance_file_in(&run, &port.to_string()),
+            Some(record)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. 有实例滚动重启：实例跑在规范 bin → install --from → 交给 staging 里的
 //    目标二进制 → 广播 ACK → swap →（Windows 再交给 bin 里的二进制）→ 滚动

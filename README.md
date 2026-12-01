@@ -2,6 +2,8 @@
 
 # aProxy
 
+简体中文 · [English](README_EN.md)
+
 **本地 API 代理，让 agent 的每一次请求都不失败。**
 
 纯粹 · 高性能 · 无限重试
@@ -14,8 +16,6 @@
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-b7410e?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/github/license/MoYeRanqianzhi/aProxy?color=blue)](LICENSE)
 
-简体中文 · [English](README_EN.md)
-
 </div>
 
 > 「飘风不终朝，骤雨不终日。」——《道德经》
@@ -24,39 +24,50 @@
 - **高性能** —— Rust 编写，一个可执行文件，没有运行时依赖。空闲实例约 8 MiB，24 毫秒启动到能服务；每个请求的 CPU 开销约 150 微秒，单核每秒处理六千多个请求，p99 1.6 毫秒；对话类请求的开销藏在上游的生成时间里，测不出来。（[实测](docs/benchmark.md)）
 - **不失败** —— 限流、5xx、断流、超时都在本地接住：无限重试，指数退避；流式请求等待期间注入心跳保活，成功后按原字节完整回放。上游连续出错 120 秒，在等的 800 个客户端全部拿到完整、正确的响应。对客户端来说，这次请求只是慢了一点。
 
-桌面界面在三个平台上的样子（点平台名切换，点图片看原尺寸）：
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/overview-zh-CN-light.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
 
-<details open>
+更多截图：点平台名展开，点图片看原尺寸。
+
+<details>
 <summary><b>Windows 11</b></summary>
-<br>
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-windows.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
+**浅色**
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-windows.png" alt="请求详情：第一次 529、第二次成功，客户端只是多等了一会" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-windows.png" alt="实例页：在途请求逐个重试，配置与 format 程序一目了然" width="49%">
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/overview-zh-CN-light.png" alt="Windows 11 · 浅色 · 总览" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/log-detail-zh-CN-light.png" alt="Windows 11 · 浅色 · 请求详情：第一次 529、第二次成功" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/instance-zh-CN-light.png" alt="Windows 11 · 浅色 · 实例页：在途请求逐个重试" width="32%">
+
+**深色**
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/overview-zh-CN-dark.png" alt="Windows 11 · 深色 · 总览" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/log-detail-zh-CN-dark.png" alt="Windows 11 · 深色 · 请求详情：第一次 529、第二次成功" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/instance-zh-CN-dark.png" alt="Windows 11 · 深色 · 实例页：在途请求逐个重试" width="32%">
 
 </details>
 
 <details>
 <summary><b>macOS</b></summary>
-<br>
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-macos.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
+**浅色**
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-macos.png" alt="请求详情：第一次 529、第二次成功，客户端只是多等了一会" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-macos.png" alt="实例页：在途请求逐个重试，配置与 format 程序一目了然" width="49%">
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/overview-zh-CN-light.png" alt="macOS · 浅色 · 总览" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/log-detail-zh-CN-light.png" alt="macOS · 浅色 · 请求详情：第一次 529、第二次成功" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/instance-zh-CN-light.png" alt="macOS · 浅色 · 实例页：在途请求逐个重试" width="32%">
+
+**深色**
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/overview-zh-CN-dark.png" alt="macOS · 深色 · 总览" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/log-detail-zh-CN-dark.png" alt="macOS · 深色 · 请求详情：第一次 529、第二次成功" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/instance-zh-CN-dark.png" alt="macOS · 深色 · 实例页：在途请求逐个重试" width="32%">
 
 </details>
 
 <details>
 <summary><b>Linux</b></summary>
-<br>
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-overview-linux.png" alt="总览：四个实例，其中一个上游不稳、正在重试" width="100%">
+**浅色**
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-request-linux.png" alt="请求详情：第一次 529、第二次成功，客户端只是多等了一会" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/zh-instance-linux.png" alt="实例页：在途请求逐个重试，配置与 format 程序一目了然" width="49%">
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/overview-zh-CN-light.png" alt="Linux · 浅色 · 总览" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/log-detail-zh-CN-light.png" alt="Linux · 浅色 · 请求详情：第一次 529、第二次成功" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/instance-zh-CN-light.png" alt="Linux · 浅色 · 实例页：在途请求逐个重试" width="32%">
+
+**深色**
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/overview-zh-CN-dark.png" alt="Linux · 深色 · 总览" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/log-detail-zh-CN-dark.png" alt="Linux · 深色 · 请求详情：第一次 529、第二次成功" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/instance-zh-CN-dark.png" alt="Linux · 深色 · 实例页：在途请求逐个重试" width="32%">
 
 </details>
 
-每个页面的浅色、深色与中英文截图见[截图图集](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots)。截图用的是内置的演示数据。
+每个页面的完整截图见[截图图集](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots)。截图用的是内置的演示数据。
 
 ## 特性
 

@@ -19,7 +19,7 @@ metadata:
 
 **Why:** 用户认为纯粹、高性能才是 aProxy 区别于同类的地方；典故是 README 的文学特色，去掉它被用户当场要求恢复。
 
-**How to apply:** 改 README 时保留这三点；新增的说法先在 benchmark、SECURITY.md 或代码里找到依据。截图的放法见 [[desktop-screenshots]]。
+**How to apply:** 改 README 时保留这三点；新增的说法先在 benchmark、SECURITY.md 或代码里找到依据。截图的放法与自动化见 [[desktop-screenshots]]。
 
 **Evidence:** 用户 2026-12-01 在本会话中的三条消息（「高性能、存粹简洁才是核心指标」「正文也多增加一些高性能、安全性、纯粹……类似图灵完备」「典故还是需要的」）。
 

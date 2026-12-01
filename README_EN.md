@@ -2,6 +2,8 @@
 
 # aProxy
 
+English · [简体中文](README.md)
+
 **A local API proxy that makes sure no agent request ever fails.**
 
 Pure · Fast · Retries without limit
@@ -13,8 +15,6 @@ Pure · Fast · Retries without limit
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#platform-support)
 [![Rust](https://img.shields.io/badge/Rust-1.90%2B-b7410e?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/github/license/MoYeRanqianzhi/aProxy?color=blue)](LICENSE)
-
-English · [简体中文](README.md)
 
 </div>
 
@@ -39,39 +39,50 @@ English · [简体中文](README.md)
   seconds straight, all 800 waiting clients got complete, correct responses.
   To the client, the request just took a little longer.
 
-The desktop window on three platforms (click a platform to switch, click a picture for full size):
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/overview-en-light.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
 
-<details open>
+More screenshots: click a platform to expand it, click a picture for full size.
+
+<details>
 <summary><b>Windows 11</b></summary>
-<br>
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-windows.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
+**Light**
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-windows.png" alt="Request details: a 529 on the first attempt, success on the second; the client only waited a little longer" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-windows.png" alt="Instance page: requests in flight being retried, with the configuration and format programs alongside" width="49%">
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/overview-en-light.png" alt="Windows 11 · Light · Overview" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/log-detail-en-light.png" alt="Windows 11 · Light · Request details: a 529 on the first attempt, success on the second" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/instance-en-light.png" alt="Windows 11 · Light · Instance page: requests in flight being retried" width="32%">
+
+**Dark**
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/overview-en-dark.png" alt="Windows 11 · Dark · Overview" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/log-detail-en-dark.png" alt="Windows 11 · Dark · Request details: a 529 on the first attempt, success on the second" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/windows/instance-en-dark.png" alt="Windows 11 · Dark · Instance page: requests in flight being retried" width="32%">
 
 </details>
 
 <details>
 <summary><b>macOS</b></summary>
-<br>
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-macos.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
+**Light**
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-macos.png" alt="Request details: a 529 on the first attempt, success on the second; the client only waited a little longer" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-macos.png" alt="Instance page: requests in flight being retried, with the configuration and format programs alongside" width="49%">
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/overview-en-light.png" alt="macOS · Light · Overview" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/log-detail-en-light.png" alt="macOS · Light · Request details: a 529 on the first attempt, success on the second" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/instance-en-light.png" alt="macOS · Light · Instance page: requests in flight being retried" width="32%">
+
+**Dark**
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/overview-en-dark.png" alt="macOS · Dark · Overview" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/log-detail-en-dark.png" alt="macOS · Dark · Request details: a 529 on the first attempt, success on the second" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/macos/instance-en-dark.png" alt="macOS · Dark · Instance page: requests in flight being retried" width="32%">
 
 </details>
 
 <details>
 <summary><b>Linux</b></summary>
-<br>
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-linux.png" alt="Overview: four instances, one of them retrying against a shaky upstream" width="100%">
+**Light**
 
-<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-request-linux.png" alt="Request details: a 529 on the first attempt, success on the second; the client only waited a little longer" width="49%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-instance-linux.png" alt="Instance page: requests in flight being retried, with the configuration and format programs alongside" width="49%">
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/overview-en-light.png" alt="Linux · Light · Overview" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/log-detail-en-light.png" alt="Linux · Light · Request details: a 529 on the first attempt, success on the second" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/instance-en-light.png" alt="Linux · Light · Instance page: requests in flight being retried" width="32%">
+
+**Dark**
+
+<img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/overview-en-dark.png" alt="Linux · Dark · Overview" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/log-detail-en-dark.png" alt="Linux · Dark · Request details: a 529 on the first attempt, success on the second" width="32%"> <img src="https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/screenshots/linux/instance-en-dark.png" alt="Linux · Dark · Instance page: requests in flight being retried" width="32%">
 
 </details>
 
-Every page in light and dark, in English and Chinese: see the [screenshot gallery](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots). The screenshots use the built-in demo data.
+Every page, in full: see the [screenshot gallery](https://github.com/MoYeRanqianzhi/aProxy/tree/screenshots). The screenshots use the built-in demo data.
 
 ## Features
 

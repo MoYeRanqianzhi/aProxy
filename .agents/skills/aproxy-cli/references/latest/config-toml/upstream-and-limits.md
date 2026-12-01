@@ -102,7 +102,8 @@ The largest upstream response aProxy buffers, in MB (default 256). A larger resp
 deterministic failure and is not retried: the client gets `502` `x-aproxy-error:
 response_too_large` (`details.limit_bytes`), or the same error as the SSE frame if heartbeat
 headers were already sent (behaviors.md, After the commit). Raise it for instances that relay large
-files. `0` is treated as 1 MB, not as unlimited. No effect with `delivery = "forward"`.
+files. `0` means no limit: the whole response is buffered however large it is, in memory or, with
+`disk_cache`, on disk. No effect with `delivery = "forward"`.
 
 ## timeouts
 

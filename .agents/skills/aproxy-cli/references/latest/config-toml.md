@@ -36,7 +36,7 @@ nesting in the `defaults` section of settings.json, whose built-in value is show
 | `proxy_username` | string | settings.json (`defaults.proxy_username`), unset | blank = unset |
 | `proxy_password` | string | settings.json (`defaults.proxy_password`), unset | blank = unset |
 | `max_request_mb` | integer | settings.json (`defaults.max_request_mb`), `128` | 0 = no limit |
-| `max_response_mb` | integer | settings.json (`defaults.max_response_mb`), `256` | 0 is treated as 1 |
+| `max_response_mb` | integer | settings.json (`defaults.max_response_mb`), `256` | 0 means no limit |
 | `[timeouts] connect_secs` | integer | settings.json (`defaults.timeouts.connect_secs`), `30` | 0 = no limit |
 | `[timeouts] first_byte_secs` | integer | settings.json (`defaults.timeouts.first_byte_secs`), `300` | 0 = no limit |
 | `[timeouts] read_idle_secs` | integer | settings.json (`defaults.timeouts.read_idle_secs`), `300` | 0 = no limit |

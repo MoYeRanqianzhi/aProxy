@@ -1564,6 +1564,29 @@ fn instance_survives_sigint_to_the_launchers_process_group() {
     );
 }
 
+/// 常驻父进程在子进程自行退出后也要收割它，不能只等看护者从注册表消失。
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_watchdog_exit_is_reaped_by_its_parent() {
+    let home = TestHome::new();
+    let pid = aproxy::watchdog::spawn_watchdog(Path::new("/bin/true"), home.path()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            // SAFETY: 信号 0 只查询这个测试刚拉起的 PID；僵尸仍在进程表里。
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("exited watchdog should not stay in the process table");
+}
+
 /// settings.json 里把看护者关掉：在任的看护者在下一个扫描周期退出，期望状态记录不动。
 #[test]
 fn watchdog_exits_once_it_is_disabled_in_settings() {

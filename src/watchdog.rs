@@ -268,6 +268,7 @@ fn may_spawn_watchdog(
 /// 用 `exe` 拉起 `home` 的看护者，返回它的 pid。命令行只有 `__watchdog --home <dir>`：
 /// 看护者要的一切都从 home 里读（settings.json、期望状态记录），启动者的参数与它无关，
 /// 其中的密钥更不该出现在一个常驻进程的命令行上。工作目录固定为 home。
+/// Unix 启动者在 Tokio 运行时中等待子进程退出，以免常驻实例留下僵尸。
 pub fn spawn_watchdog(exe: &Path, home: &Path) -> std::io::Result<u32> {
     let args = [
         "__watchdog".to_string(),
@@ -275,14 +276,26 @@ pub fn spawn_watchdog(exe: &Path, home: &Path) -> std::io::Result<u32> {
         home.display().to_string(),
     ];
     let env = [("APROXY_HOME".to_string(), Some(home.display().to_string()))];
-    crate::daemon::spawn_detached_with(
-        exe,
-        &args,
-        &crate::daemon::Launch {
-            env: &env,
-            cwd: Some(home),
-        },
-    )
+    let launch = crate::daemon::Launch {
+        env: &env,
+        cwd: Some(home),
+    };
+    #[cfg(windows)]
+    {
+        crate::daemon::spawn_detached_with(exe, &args, &launch)
+    }
+    #[cfg(unix)]
+    {
+        let mut child =
+            tokio::process::Command::from(crate::daemon::detached_command(exe, &args, &launch))
+                .spawn()?;
+        let pid = child.id().expect("刚拉起、尚未收割的子进程有 pid");
+        // 拉起者走自己的启动路径，不等看护者结束；运行时退出也不会杀掉分离的子进程。
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(pid)
+    }
 }
 
 /// 看护者的心跳续写间隔（读取 settings，可注入覆盖供测试）。

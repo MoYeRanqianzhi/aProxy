@@ -389,9 +389,16 @@ pub(super) async fn forward_only_proxy(
         // 缓冲），content-length 无从回填——这是本模式的代价之一，也是必然后果。
         builder = builder.body(reqwest::Body::wrap_stream(counted));
     }
-    let resp = match send_with_timeout(&state, builder.send(), &rec, attempt).await {
+    let sent =
+        send_with_timeout(&state, builder.send()).await.and_then(
+            |response| match unexpected_switch(&response, &rec, attempt) {
+                Some(failure) => Err(failure),
+                None => Ok(response),
+            },
+        );
+    let resp = match sent {
         Ok(r) => r,
-        Err((failure, _)) => {
+        Err(failure) => {
             // 错误文本与目标 URL 都会进日志 / 最近错误 / 502 正文，已在源头归类、脱敏
             let masked_target = state.history.redacted_url(target_url);
             // send() 的失败有三种来源：上游真的失败，或请求体适配器产出 Err 令

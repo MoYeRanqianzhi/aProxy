@@ -26,6 +26,11 @@ impl End {
             storage: None,
         }
     }
+    /// 线程创建失败来自本机，不经过格式交换。只区分日志归因，外层仍用原中断路径收尾。
+    fn decoder_spawn_failed() -> Self {
+        tracing::error!("cannot spawn the decoder thread: local resources exhausted");
+        Self::upstream()
+    }
     /// 转发期间的读空闲、断流等沿用尝试的失败码；程序不会把读超时误诊为传输中断。
     pub(super) fn attempt(f: AttemptFailure) -> Self {
         let mut reason = wire::Failure::new(f.code.into());
@@ -198,7 +203,7 @@ fn decode(input: Flow, encoding: String, limit: usize) -> Flow {
             })
             .is_err()
         {
-            let _ = tx.send(Err(End::upstream())).await;
+            let _ = tx.send(Err(End::decoder_spawn_failed())).await;
         }
     });
     receive(rx)
@@ -759,6 +764,21 @@ mod tests {
             pool.shutdown().await;
         }
     }
+    #[test]
+    fn decoder_spawn_failure_is_logged_as_local_without_changing_stream_end() {
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(logs.reopen().unwrap()))
+            .finish();
+        // 直接走创建失败分支，不消耗真实的进程或线程配额。
+        let end = tracing::subscriber::with_default(subscriber, End::decoder_spawn_failed);
+        assert_eq!(end.reason.code, "upstream_body_interrupted");
+        assert!(end.storage.is_none() && end.tail.is_none());
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(logs.contains("cannot spawn the decoder thread: local resources exhausted"));
+    }
+
     /// 回压中取消解码时，持有 HTTP 流的最后一张票会在专属线程析构；完成回调仍须能派发通知。
     #[tokio::test]
     async fn decoder_drops_backpressured_input_with_a_runtime_context() {

@@ -627,6 +627,14 @@ pub(super) async fn forward_response(
             }
         });
     }
+    // 尚未交付响应头时先确认上游交出了首块或正常结束。交出首块之后仍逐块转发，
+    // 后续读错只能截断，不能更改已经选定的状态码。首块留在 peekable 中，不重复读取。
+    let mut stream = Box::pin(stream.peekable());
+    if let Some(Err(failure)) = stream.as_mut().peek().await {
+        let terminal = Terminal::upstream_failed(failure);
+        terminal.record_in(&state.stats);
+        return Err(terminal);
+    }
     // 与 build_replay_response 同款收尾：header 逐条经 from_bytes 校验过、status
     // 已降级兜底，body() 的错误态不可能出现（框架保证，不做不可达分支）
     Ok(resp_builder

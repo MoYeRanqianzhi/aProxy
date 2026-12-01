@@ -692,7 +692,7 @@ pub(super) async fn run_attempts(
                         && (!retry::is_retryable_status(resp.status().as_u16())
                             || started.is_none()) =>
                 {
-                    // 只在可能升级的响应链上设交接点。不拉取首块来探测错误，否则会破坏实时转发。
+                    // 只在可能升级的响应链上设交接点。直通响应在交付前读错时直接返回终态。
                     let (tx, failure) = if started.is_some()
                         && resp.status().is_success()
                         && (state.has_format(Stage::Response) || state.has_format(Stage::Stream))

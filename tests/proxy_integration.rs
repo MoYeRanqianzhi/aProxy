@@ -3664,6 +3664,40 @@ async fn forward_only_applies_header_overrides() {
     );
 }
 
+#[tokio::test]
+async fn forward_only_returns_502_when_upstream_body_never_starts() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert!(read_http_request(&mut sock).await);
+        // 上游正常发出响应头，随后在发送实体前丢失连接。
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            .await
+            .unwrap();
+        sock.shutdown().await.unwrap();
+        // 只关闭写端，仍排空读端，免得未读的上传分帧令 Windows 丢掉上面的响应。
+        let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+    });
+    let mut config = proxy_config_for(&format!("http://{addr}"));
+    config.forward_only = Some(true);
+    let state = AppState::new(config);
+    let (url, _proxy) = bind_random_router(aproxy::proxy::router(state.clone())).await;
+    let response = local_client().get(url).send().await.unwrap();
+    let aproxy = expect_aproxy_error(response, 502, "upstream_failed").await;
+    assert_eq!(aproxy["details"]["last_code"], "upstream_body_interrupted");
+    assert_eq!(state.stats.retries_total.load(Ordering::Relaxed), 0);
+    assert!(
+        recorded_error(&state)
+            .unwrap()
+            .0
+            .starts_with("upstream_failed:")
+    );
+    upstream.await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 22e. 仅转发模式：上游响应流中断 → 直接截断（不注入上游未发出的字节）、
 //      不重试、不挂起。裸 TCP 上游：axum 无法模拟「响应中途掐断」。

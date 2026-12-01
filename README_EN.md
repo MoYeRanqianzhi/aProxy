@@ -1,23 +1,43 @@
+<div align="center">
+
 # aProxy
+
+**A local API proxy that makes sure no agent request ever fails.**
+
+Pure · Fast · Retries without limit
+
+[![CI](https://img.shields.io/github/actions/workflow/status/MoYeRanqianzhi/aProxy/ci.yml?branch=main&label=CI&logo=github)](https://github.com/MoYeRanqianzhi/aProxy/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MoYeRanqianzhi/aProxy?label=release&color=2ea44f)](https://github.com/MoYeRanqianzhi/aProxy/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/aproxy?logo=rust&color=e57324)](https://crates.io/crates/aproxy)
+[![npm](https://img.shields.io/npm/v/@meowo/aproxy?logo=npm&color=cb3837)](https://www.npmjs.com/package/@meowo/aproxy)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#platform-support)
+[![Rust](https://img.shields.io/badge/Rust-1.90%2B-b7410e?logo=rust)](https://www.rust-lang.org)
+[![License](https://img.shields.io/github/license/MoYeRanqianzhi/aProxy?color=blue)](LICENSE)
+
+English · [简体中文](README.md)
+
+</div>
 
 > "The impediment to action advances action. What stands in the way becomes the way."
 > — Marcus Aurelius, *Meditations*
 
-**A local API proxy that holds the line for every agent request.**
-
-Upstream rate limits, broken streams, timeouts, once-in-a-blue-moon glitches —
-aProxy catches the request locally: on failure it **retries without limit**
-(exponential backoff, capped and configurable), keeps streaming requests
-(`Accept: text/event-stream` or a body with `"stream": true`) alive with
-injected SSE heartbeats, and replays the successful response
-byte-for-byte. Your client never notices the storm upstream; it only notices
-that the request took a little longer. (Two explicit exceptions: `delivery =
-"forward"` gives up that retry guarantee for true streaming passthrough, and a
-`[[retry.rules]]` entry passes through the real response once its `max_attempts`
-is reached, except that a streaming request whose headers were already committed
-by keepalive ends with a terminal SSE error event; see Configuration.)
-
-[中文](README.md)
+- **Pure** — The core does one thing: forward the request upstream as it is,
+  and retry on failure until it succeeds. Paths, queries, headers and response
+  bytes pass through untouched; pointing a client at it means changing one
+  base URL. Protocol conversion, multiple keys and routing are not in the
+  core: they come from pluggable format programs, and what you don't
+  configure is never loaded and costs nothing.
+- **Fast** — Written in Rust, one executable, no runtime dependencies. An
+  idle instance takes about 8 MiB and is serving 24 ms after launch; each
+  request costs about 150 µs of CPU, one core completes over 6,000 requests
+  per second at a p99 of 1.6 ms, and on conversational requests the overhead
+  disappears inside the upstream's generation time. ([Measurements](docs/benchmark.md))
+- **Never fails** — Rate limits, 5xx, broken streams and timeouts are all
+  caught locally: unlimited retries with exponential backoff; streaming
+  requests are kept alive with heartbeats while they wait, and the successful
+  response is replayed byte for byte. With the upstream failing for 120
+  seconds straight, all 800 waiting clients got complete, correct responses.
+  To the client, the request just took a little longer.
 
 ![Overview: four instances, one of them retrying against a shaky upstream](https://raw.githubusercontent.com/MoYeRanqianzhi/aProxy/main/docs/images/en-overview-macos-dark.png)
 
@@ -32,52 +52,145 @@ Every page on Windows 11, macOS and Linux, light and dark, in English and Chines
 
 </details>
 
-## What it does
+## Features
 
-- **Infinite retries** — What stands in the way becomes the way. Network
-  errors, 4xx/5xx, error JSON (a 200 carrying an error) all trigger retries;
-  when the client disconnects, the upstream request is aborted immediately
-  (billing protection). Two **explicit ways out**: `delivery = "forward"` (an
-  explicit trade that drops retries for streamed request/response passthrough)
-  and `[[retry.rules]]` (for upstream endpoints that fail deterministically, the
-  real response is passed through once `max_attempts` is reached instead of
-  waiting forever; only a streaming request whose headers keepalive already
-  committed is told via a terminal SSE error event instead).
-- **Total passthrough** — Transparency as a principle. Paths, queries, and
-  headers forwarded untouched; control traffic rides a separate named pipe,
-  so the proxy port does exactly one thing.
-- **Format programs (optional)** — Requests, responses, retry decisions and
-  heartbeats can be handed to external format programs (one JSON line in, one
-  out; any program that reads stdin and writes stdout works), and several
-  programs form a chain in configuration order. The core only orchestrates;
-  all conversion logic lives outside it. The official `aproxy-format` works
-  out of the box: protocol conversion between OpenAI Chat, OpenAI Responses
-  and Anthropic Messages (**streaming and non-streaming**), key rotation with
-  cooldown, multi-channel routing and failover by model, retry policy, and a
-  per-request choice between true streaming and unlimited retries. A broken
-  program trips a circuit breaker: a judging program is skipped and requests
-  fall back to unlimited retries.
-- **Background daemon** — `aproxy start` launches detached from a launch spec (survives terminal close;
-  secrets stay in the spec file, not on the instance's command line); `status` / `stop` / `logs` /
-  `restore` for full instance management.
-- **Watchdog** — Nothing slips through. A global supervisor process
-  automatically revives crashed or hung instances (on by default; measured at
-  +2.4% binary size, +2.9MB resident, zero hot-path overhead). Process identity
-  is verified by PID + creation time, independent of the binary's file name.
-  After `watchdog.max_restarts` failed respawns it does not give up: it retries
-  every 300 s until the instance starts or `aproxy stop` deletes its record,
-  and a respawned instance must stay up 60 s before earlier failures are
-  forgotten. It re-reads settings every scan, so disabling it stops a running
-  watchdog.
-- **Multi-instance** — Every config.toml is its own instance, each on its own
-  port, coexisting without interference.
-- **Self-healing** — After a crash, power loss, or reboot, `aproxy restore`
-  brings everything back in one command. Nothing to restore? It prints one
-  line and exits successfully — safe for login autostart. An instance's desired-state record (its
-  launch spec: config file, override flags, pinned port, launch-time proxy
-  environment and PATH, log path) is deleted only by `stop`; a failed restart
-  leaves it in place, so `restore` or the watchdog can still bring the instance
-  back, and a temporarily missing config file does not delete it either.
+### Pure: the core only forwards and retries
+
+- **The proxy port only passes traffic through**: paths, queries and headers
+  are forwarded as they are, and the client gets the upstream's own response
+  bytes. Control commands such as `status` and `stop` use a separate channel
+  (a named pipe on Windows, a Unix socket on Linux and macOS) that takes no
+  port and speaks no HTTP.
+- **No conversion logic in the core**: protocol conversion, key rotation,
+  routing by model and retry policy all come from external format programs
+  (next section). A capability you don't configure is not loaded and uses no
+  resources.
+- **Less is more**: one executable, about 7.7 MB for the headless build; an
+  instance is one `config.toml`, and the whole home keeps its program state in
+  a single `settings.json`.
+
+### Programmable: everything else is a format program or an extension
+
+- **Seven programmable moments**: before a request goes upstream, before a
+  retry, after a failed attempt, before the response is delivered, as a
+  streamed response passes through, on every heartbeat, and after the request
+  ends, aProxy can hand the decision to an external format program. It can be
+  any executable in any language, speaking one JSON line in and one out.
+  Rewriting the request, switching keys or channels, deciding whether to
+  retry or stop and how long to wait: your program decides. Any forwarding or
+  retry policy you can write as code can be plugged in; in that sense,
+  aProxy's behaviour is Turing-complete.
+- **Chained, with circuit breakers**: programs run as a chain in configuration
+  order, official and your own mixed freely. A program that keeps failing
+  trips its breaker: a judging program is skipped and requests fall back to
+  unlimited retries.
+- **The official `aproxy-format` works out of the box**: protocol conversion
+  between OpenAI Chat, OpenAI Responses and Anthropic Messages (**streaming
+  and non-streaming**), key rotation with cooldown, multi-channel routing and
+  failover by model, retry policy by status code and response body, and an
+  automatic per-request choice between true streaming and unlimited retries.
+- **Desktop extensions and themes**: an extension is JavaScript running in the
+  window that can add pages and panels and read and write instances and
+  configuration; a theme changes colours, style sheets, images and fonts. See
+  [docs/extensions.md](docs/extensions.md) to write one.
+
+### Fast
+
+Written in Rust, with no garbage collector and no runtime dependencies.
+Measured on a Linux VM with 2 vCPUs and 1.7 GiB of memory (medians;
+[full report](docs/benchmark.md), in Chinese):
+
+| Metric | Measured |
+|---|---:|
+| Idle instance memory (PSS) | 8.2 MiB |
+| `aproxy --version`, cold | 14.7 ms |
+| Foreground launch to serving | 24.3 ms |
+| Background launch (watchdog on) | 110 ms |
+| 1 KiB requests completed per second, one core | 6,119 |
+| 1 KiB requests, p99 | 1.64 ms |
+| CPU per small request | about 150 µs |
+| Forward-only throughput, 32 concurrent | same as direct to upstream (21.2 vs 21.5 per second) |
+
+- Conversational requests are paced by the upstream's generation; aProxy's
+  overhead hides inside it, and throughput and latency match going without it.
+- Large request and response bodies can spill to disk (`disk_cache`) instead
+  of sitting in memory.
+- The watchdog costs +2.4% binary size and +2.9 MB resident, with zero
+  overhead on the forwarding hot path.
+- A known limit: buffers of requests in flight have no total cap yet, so on a
+  small machine under extreme concurrency memory runs out before throughput
+  does; see "高负载" (high load) in the report.
+
+### Secure
+
+- **Serves only this machine by default**: listens on loopback only; inbound
+  Host checks stop DNS rebinding, and Origin checks stop web pages from using
+  the proxy to call the upstream. A refused request gets a local 403: it is
+  not forwarded, gets no key injected and is never retried.
+- **Keys don't leak**: upstream requests do not follow redirects, so a key is
+  never carried to a host a 3xx points at; keys never appear on the instance's
+  or watchdog's command line; logs, `status` and the desktop window mask
+  credentials, so they are safe to paste and share.
+- **The control channel admits only you**: only the user who started the
+  instance (plus SYSTEM or root); on Unix the socket is 0600 and every
+  connection's uid is checked. The home directory is accessible to its owner
+  only, is tightened when its permissions are too wide, and `aproxy doctor`
+  reports problems.
+- **Billing protection**: when the client disconnects, the upstream request is
+  aborted at once, so you don't pay for a result nobody will read.
+- **Know what you install**: install scripts verify SHA256; before a
+  third-party extension is installed, each applicable risk is listed (closed
+  source, digest mismatch, very few stars, cannot be verified) and must be
+  confirmed, and bundled audit skills let your agent review it first.
+
+See [SECURITY.md](SECURITY.md) for the threat model and how to report a
+vulnerability, and "Security notes" below for safe use.
+
+### Never fails: retries, watchdog and self-healing
+
+- **Infinite retries**: network errors, 4xx/5xx and error JSON (a 200 carrying
+  an error) all trigger retries, with exponential backoff and a configurable
+  cap. Two exits you opt into explicitly: `delivery = "forward"` drops retries
+  in exchange for streamed request and response passthrough, and
+  `[[retry.rules]]` lets an endpoint that fails deterministically pass its
+  real response through once `max_attempts` is reached instead of waiting
+  forever (a streaming request whose headers a heartbeat already committed is
+  told through a terminal SSE error event instead).
+- **Background daemon**: `aproxy start` runs in the background and survives
+  closing the terminal; `status`, `stop`, `logs` and `restore` manage every
+  instance.
+- **Watchdog**: a global supervisor revives crashed or hung instances, on by
+  default. Process identity is checked by PID plus creation time,
+  independent of the executable's file name. After `watchdog.max_restarts`
+  failed respawns it does not give up: it retries every 300 s until the
+  instance starts or `aproxy stop` deletes its record, and a respawned
+  instance must stay up 60 s before earlier failures are forgotten. It
+  re-reads settings every scan, so turning off `watchdog.enabled` stops it.
+- **Self-healing**: after a crash, power loss or reboot, `aproxy restore`
+  brings every instance back in one command, and succeeds quietly when there
+  is nothing to restore, which makes it safe for login autostart. An
+  instance's desired-state record (config file, override flags, pinned port,
+  launch-time proxy environment and PATH, log path) is deleted only by
+  `stop`; a failed `restart` or a temporarily missing config file leaves it in
+  place, so the instance can be brought back once the cause is fixed.
+- **Multi-instance**: every `config.toml` is its own instance on its own port,
+  with no interference.
+- **Upgrades that can't strand you**: `aproxy install` restarts instances one
+  by one, and if one fails to start it is brought back on the old binary and
+  the rollout stops; if an install is broken beyond running, a forced install
+  is the fallback, and from 0.2.0 on any two releases can force-install each
+  other.
+
+### And also
+
+- **Desktop window**: an overview of every instance, why each attempt of each
+  request failed, configuration editing and updates. A headless build without
+  the window is there for servers.
+- **Built for agents**: one sentence gets an agent to install and configure
+  it; every release ships skills an agent reads to operate and troubleshoot
+  aProxy for you.
+- **Cross-platform**: Windows, Linux (glibc and musl) and macOS, on x86 and
+  ARM; install with a script, npm or cargo.
 
 ## Getting started
 

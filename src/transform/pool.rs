@@ -422,10 +422,16 @@ impl Worker {
         admission: Option<&Admission<'_>>,
         limit: usize,
     ) -> Result<Vec<u8>, Fault> {
+        let stream = matches!(&stage, Stage::Stream(_));
         let mut line = serde_json::to_vec(&Message::new(self.seq, stage))
             .expect("protocol messages serialize");
         line.push(b'\n');
         let io = async {
+            // 流的上一帧检查与本帧之间可能长时间没有输入；在派发前再看一次 stdout，
+            // 不把这段时间到达的未受请求的字节认作本帧回信。
+            if stream {
+                self.reusable()?;
+            }
             let stdin = self.stdin.as_mut().unwrap();
             let written = if let Some(a) = admission {
                 use tokio::io::AsyncWrite;

@@ -643,7 +643,9 @@ impl Output {
                             return Some((Err(std::io::Error::other(t.code())), output));
                         }
                         rec.stream_aborted();
-                        match end.tail {
+                        // 没有协议错误尾帧时，借由运输层报告中断；空字节会令 HTTP 正常收尾，
+                        // 把缺少后半段的实体误交付为完整响应。
+                        match end.tail.filter(|b| !b.is_empty()) {
                             Some(b) => b,
                             None => {
                                 return Some((Err(std::io::Error::other(end.reason.code)), output));

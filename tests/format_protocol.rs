@@ -6315,26 +6315,42 @@ async fn bodyless_responses_never_open_streams_and_suppressed_open_closes_immedi
     assert_eq!(frames(&home, "outer").len(), 1);
 }
 
-/// 中间层 abort 的字节只对它自己的协议有意义；外层健康却不回字节时也不得套用备用尾部。
+/// 只交付最外层的 abort 回信。若它为空，不能拿别层的字节或正常 EOF 掩盖失败。
 #[tokio::test]
 async fn only_the_outer_abort_reply_reaches_the_client_even_when_empty() {
     for ending in ["", "outer-end"] {
         let home = TestHome::new();
-        let (up, _) = upstream(&[200]).await;
+        let (up, last) = split_forward_upstream().await;
         let script = home.path().join("abort.json");
-        std::fs::write(&script,serde_json::json!({"stream:open":{"abort_tail":"unused"},"stream:abort":if ending.is_empty(){serde_json::json!({})}else{serde_json::json!({"data":ending})}}).to_string()).unwrap();
-        let cfg = layer(
-            &home,
-            "outer",
-            "'stream'",
-            &["reply-by-stage", script.to_str().unwrap()],
-        ) + &layer(&home, "middle", "'stream'", &["stream-echo"])
-            + &layer(&home, "break", "'stream'", &["stream-fault"]);
+        std::fs::write(
+            &script,
+            serde_json::json!({
+                "stream:open": {"data": "prefix", "abort_tail": "unused"},
+                "stream:close": {"fail": {"retry": false, "reason": "refused"}},
+                "stream:abort": {"data": ending},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = ["reply-by-stage", script.to_str().unwrap()];
+        let cfg = String::from("delivery='forward'\n")
+            + &layer(&home, "outer", "'stream'", &args)
+            + &layer(&home, "middle", "'stream'", &["stream-echo"])
+            + &layer(&home, "break", "'stream'", &args);
         let (c, url) = running(&home, up, &cfg);
-        assert_eq!(
-            c.get(url).send().await.unwrap().text().await.unwrap(),
-            ending
-        );
+        let mut response = c.get(url).send().await.unwrap();
+        let mut prefix = Vec::new();
+        while prefix.len() < b"prefix".len() {
+            prefix.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(prefix, b"prefix");
+        last.notify_one();
+        let result = response.text().await;
+        if ending.is_empty() {
+            assert!(result.is_err(), "aborted stream ended normally: {result:?}");
+        } else {
+            assert_eq!(result.unwrap(), ending);
+        }
         for n in ["middle", "outer"] {
             assert_eq!(frames(&home, n).last().unwrap()["event"], "abort");
         }

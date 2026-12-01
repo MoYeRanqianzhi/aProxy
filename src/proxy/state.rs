@@ -2,6 +2,12 @@
 
 use super::*;
 use axum::serve::{Listener, ListenerExt};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+    service::TowerToHyperService,
+};
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -72,6 +78,49 @@ fn client_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr 
             tracing::debug!(tcp_nodelay_error = %error);
         }
     })
+}
+
+const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn client_http() -> http1::Builder {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(CLIENT_HEADER_TIMEOUT);
+    http
+}
+
+/// 只给等待完整请求头的阶段计时，不能因客户端不再发送数据而掐断正在交付的长响应。
+async fn serve_clients(
+    listener: TcpListener,
+    app: Router,
+    stopping: impl std::future::Future<Output = ()>,
+) {
+    let mut listener = client_listener(listener);
+    let http = client_http();
+    let shutdown = GracefulShutdown::new();
+    tokio::pin!(stopping);
+    loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            () = &mut stopping => break,
+            accepted = listener.accept() => accepted,
+        };
+        let conn =
+            http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
+        // 先登记再派发，停机时即使任务还没开始轮询也不会漏掉这个连接。
+        let watched = shutdown.watch(conn);
+        tokio::spawn(async move {
+            if let Err(error) = watched.await {
+                if error.is_timeout() {
+                    tracing::warn!(%peer, %error);
+                } else {
+                    tracing::trace!(%peer, %error);
+                }
+            }
+        });
+    }
+    drop(listener);
+    shutdown.shutdown().await;
 }
 
 impl AppState {
@@ -229,7 +278,7 @@ impl AppState {
         app: Router,
         stopping: impl std::future::Future<Output = ()> + Clone + Send + 'static,
     ) -> bool {
-        // 优雅关闭 + 宽限强退：keepalive 后台重试任务不会主动结束，axum::serve 等待
+        // 优雅关闭 + 宽限强退：keepalive 后台重试任务不会主动结束，HTTP 服务等待
         // 在途连接完成时可能被其无限期挂起，收到停止信号后给 10 秒宽限窗口即强制退出。
         // 停止信号一到就告诉订阅事件的客户端「实例要退出了」：处在二进制更换阶段时原因是 swap
         // （随后会有新版本的实例起来），否则是 shutdown
@@ -249,10 +298,9 @@ impl AppState {
                     .announce_closing(if swapping { "swap" } else { "shutdown" });
             }
         };
-        let listener = client_listener(listener);
         tokio::select! {
             () = async {
-                axum::serve(listener, app).with_graceful_shutdown(graceful).await.unwrap();
+                serve_clients(listener, app, graceful).await;
                 self.retire_formats().await;
             } => false,
             _ = async {
@@ -345,6 +393,28 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn request_header_deadline_covers_silence_and_partial_headers() {
+        for partial in [false, true] {
+            let (mut client, server) = tokio::io::duplex(128);
+            let http = client_http();
+            let mut conn = std::pin::pin!(http.serve_connection(
+                TokioIo::new(server),
+                TowerToHyperService::new(Router::new()),
+            ));
+            assert!(futures_util::poll!(&mut conn).is_pending());
+            tokio::time::advance(CLIENT_HEADER_TIMEOUT - Duration::from_secs(1)).await;
+            if partial {
+                client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+            }
+            assert!(futures_util::poll!(&mut conn).is_pending());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(
+                matches!(futures_util::poll!(&mut conn), Poll::Ready(Err(e)) if e.is_timeout())
+            );
+        }
+    }
 
     #[tokio::test]
     async fn client_listener_sets_nodelay_on_accepted_stream() {

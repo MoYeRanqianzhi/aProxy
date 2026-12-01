@@ -159,7 +159,7 @@ pub(super) async fn drain_original(
     let mut tap = RequestTap::new(&upload, state, req.ctx.as_ref(), rec);
     let limit = state.config.body_limit_bytes();
     let mut input = upload.body.into_data_stream();
-    while let Some(part) = input.next().await {
+    while let Some(part) = next_client_chunk(&mut input).await {
         let part = part.map_err(|_| Terminal::client_body_aborted())?;
         tap.chunk(&part);
         if tap.seen > limit as u64 {
@@ -351,7 +351,7 @@ pub(super) async fn forward_only_proxy(
                 let gone_flag = gone_flag.clone();
                 async move {
                     // 流结束时 tap 随这个 future 一起被丢弃，请求体的记录就此收尾
-                    let Some(chunk) = stream.next().await else {
+                    let Some(chunk) = next_client_chunk(&mut stream).await else {
                         tap.finish();
                         return None;
                     };

@@ -70,6 +70,52 @@ pub(super) const REJECTED_BODY_DRAIN_TOTAL: Duration = Duration::from_secs(10);
 
 pub(super) const REJECTED_BODY_DRAIN_IDLE: Duration = Duration::from_secs(2);
 
+const CLIENT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 每次等待客户端发送下一块时重新计时，不把上游背压或落盘耗时算作上传空闲。
+pub(super) async fn next_client_chunk(
+    stream: &mut axum::body::BodyDataStream,
+) -> Option<Result<Bytes, axum::Error>> {
+    match tokio::time::timeout(CLIENT_BODY_IDLE_TIMEOUT, stream.next()).await {
+        Ok(chunk) => chunk,
+        Err(_) => {
+            let error = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            tracing::warn!(code = %"client_body_aborted", idle_secs = CLIENT_BODY_IDLE_TIMEOUT.as_secs(), %error);
+            Some(Err(axum::Error::new(error)))
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn client_body_timeout_restarts_after_each_chunk() {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let mut body =
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)).into_data_stream();
+    for data in [Bytes::from_static(b"a"), Bytes::from_static(b"b")] {
+        let mut wait = std::pin::pin!(next_client_chunk(&mut body));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(CLIENT_BODY_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tx.send(Ok(data.clone())).await.unwrap();
+        assert_eq!(wait.await.unwrap().unwrap(), data);
+    }
+    let mut wait = std::pin::pin!(next_client_chunk(&mut body));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    tokio::time::advance(CLIENT_BODY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    let Poll::Ready(Some(Err(error))) = futures_util::poll!(&mut wait) else {
+        panic!("expected a client upload timeout");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::TimedOut,
+    );
+}
+
 /// 把被拒请求体的剩余部分读掉丢弃，直到读完、出错或到了上限
 /// （见 [`REJECTED_BODY_DRAIN_TOTAL`]）。只读不存，内存占用与剩余大小无关。
 pub(super) async fn drain_rejected_body<S, E>(stream: &mut S)
@@ -140,7 +186,7 @@ pub(super) async fn read_request_body(
     // 溢写磁盘的请求体：溢写时从内存里的开头一段读到的 `model`
     let mut head_model: Option<String> = None;
     loop {
-        let chunk = match body.next().await {
+        let chunk = match next_client_chunk(&mut body).await {
             Some(Ok(c)) => c,
             Some(Err(e)) => return Err(ReadBodyError::ClientAborted(std::io::Error::other(e))),
             None => break,

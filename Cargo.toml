@@ -82,6 +82,9 @@ desktop = ["dep:aproxy-desktop", "dep:windows"]
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["macros"] }
+# Axum 的 serve 不开放 HTTP/1 请求头计时器；直接用同一套 Hyper 依赖承载 Router。
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order：settings.json 按键路径打补丁后写回，其余键的顺序要原样保留。

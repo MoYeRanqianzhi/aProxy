@@ -13,6 +13,21 @@ fn response_headers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Headers, D
     Ok(Option::<Headers>::deserialize(d)?.unwrap_or_default())
 }
 
+/// Keep the text spelling unless JSON escaping alone would exceed the body part of the
+/// frame budget (twice the decoded length). A control-heavy UTF-8 body can be cheaper to
+/// send as base64 without changing its bytes. The frame budget also has room for padding,
+/// quotes and metadata; normal JSON and SSE retain their text representation.
+fn exceeds_text_budget(text: &str) -> bool {
+    let escapes = text.bytes().fold(0usize, |total, byte| {
+        total.saturating_add(match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
+            0x00..=0x1f => 5,
+            _ => 0,
+        })
+    });
+    escapes > text.len()
+}
+
 /// Define the two spellings of the same bytes without ever emitting both keys.
 macro_rules! bytes_field {
     ($name:ident, $text:literal, $b64:literal, $doc:literal) => {
@@ -32,7 +47,8 @@ macro_rules! bytes_field {
             /// Choose the lossless wire representation without copying binary data.
             pub fn from_bytes(bytes: Vec<u8>) -> Self {
                 match String::from_utf8(bytes) {
-                    Ok(s) => Self::Text(s),
+                    Ok(s) if !exceeds_text_budget(&s) => Self::Text(s),
+                    Ok(s) => Self::Binary(s.into_bytes()),
                     Err(e) => Self::Binary(e.into_bytes()),
                 }
             }
@@ -306,5 +322,43 @@ impl ResponsePatch {
     /// An empty patch leaves all input fields untouched.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_heavy_utf8_uses_compact_lossless_frames() {
+        let bytes = b"\x00\x1f\t\n".repeat(16);
+        let text = Body::Text(String::from_utf8(bytes.clone()).unwrap());
+        assert!(serde_json::to_vec(&text).unwrap().len() > 2 * bytes.len());
+        let body = serde_json::to_vec(&Body::from_bytes(bytes.clone())).unwrap();
+        assert!(body.starts_with(br#"{"body_b64":"#));
+        assert!(body.len() < 2 * bytes.len());
+        let data = serde_json::to_vec(&Data::from_bytes(bytes.clone())).unwrap();
+        assert!(data.starts_with(br#"{"data_b64":"#));
+        assert_eq!(
+            serde_json::from_slice::<Body>(&body).unwrap().into_bytes(),
+            Some(bytes.clone())
+        );
+        assert_eq!(
+            serde_json::from_slice::<Data>(&data).unwrap().as_bytes(),
+            Some(bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn ordinary_text_preserves_its_wire_spelling() {
+        for text in [
+            "",
+            "你好",
+            "data: {\"url\":\"https://example.test\"}\n\n",
+            "\x00abcd",
+        ] {
+            let body = serde_json::to_value(Body::from_bytes(text.as_bytes().to_vec())).unwrap();
+            assert_eq!(body, serde_json::json!({ "body": text }));
+        }
     }
 }

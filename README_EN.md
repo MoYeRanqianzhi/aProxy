@@ -416,6 +416,8 @@ development package (see above).
 | Linux (x86_64 / aarch64, glibc and musl) | Full support; the headless gnu build requires glibc ≥ 2.28, the desktop gnu build glibc ≥ 2.34 and WebKitGTK ≥ 2.40 (glibc floors asserted at build time in the release pipeline); older glibc and musl systems use the statically linked musl build (headless only) |
 | macOS (Apple Silicon / Intel) | Full support; every commit runs the whole test suite on Apple Silicon macOS, where the watchdog, installs and upgrades, and the desktop window have also been tried by hand. The Intel build is cross-compiled and has not been run on an Intel Mac |
 
+Known issues in 0.2.0 that are not fixed yet, and how to work around them until they are: [docs/known-issues.md](docs/known-issues.md) (in Chinese).
+
 ## Quick start
 
 A fresh machine has no upstream configured, so running `aproxy start` right away
@@ -687,7 +689,7 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # proxy = "http://127.0.0.1:7890"        # forward via proxy (socks5 supported)
 # extra_headers / override_headers       # append/override request headers (tables, e.g. extra_headers = { "x-title" = "..." })
 # max_request_mb = 128                   # request body cap (MB; 0 = unlimited; defaults to settings.json defaults.max_request_mb)
-# max_response_mb = 256                  # upstream response buffer cap (MB; 0 is treated as 1)
+# max_response_mb = 256                  # upstream response buffer cap (MB; 0 = no limit)
 # disk_cache = true                      # spool large bodies/responses to disk
 # delivery = "retry"                     # the mode a request starts in: "retry" (default: buffer and retry) / "forward" (stream both ways, no retries, no heartbeats); format programs can change it per request
 # log_file = "D:/aproxy-logs/a.log"      # custom log file (~ expanded; relative paths resolve against APROXY_HOME; default is a random per-start name, resolved via IPC)

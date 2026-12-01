@@ -103,31 +103,35 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   就额外弹窗警告。信号清单从三个审查 skill 的 `references/signals.md`（`.agents/skills/aproxy-audit-*`）起步。
   只提醒、不拦截，与「不做沙箱与授权」一致（见记忆 desktop-extension-trust）。
 
-### 0.2.x 鲁棒性（2026-11-30 在 hw1 上对 v0.2.0 做暴力测试发现的问题；接续测试 2026-11-30 已做完，过程与全部数字见回执 `.agents/codex.local/p04-stress-hw1.receipt.md`、复现脚本在其 `repro/`，不阻塞主线）
-- [ ] **请求目标为 `*` 时重试模式无限重试、客户端永远等不到回应**（复现脚本 `repro/f1-star-target.sh`，3 次里 3 次）：
+### 0.2.x 鲁棒性（2026-11-30 在 hw1 上对 v0.2.0 做暴力测试发现的问题；接续测试 2026-11-30 已做完，过程与全部数字见回执 `.agents/codex.local/p04-stress-hw1.receipt.md`、复现脚本在其 `repro/`，不阻塞主线。每条都已建 issue；面向用户的汇总与绕开办法在 `docs/known-issues.md`，修好一条就从那里删掉一条）
+- [ ] **请求目标为 `*` 时重试模式无限重试、客户端永远等不到回应**（#26）（复现脚本 `repro/f1-star-target.sh`，3 次里 3 次）：
   `src/proxy/upstream.rs` 的 `upstream_url` 把 base_url 与 `*` 直接拼成没有斜杠的地址，reqwest 报 builder error，
   被当成可重试的网络错误。仅转发模式回 502。构造不出上游请求属于本地错误，应当直接回 4xx，不进重试。
-- [ ] **没有请求头与请求体的读超时**：4 万个空闲连接、2000 个慢速 header 连接、只发一半正文的连接挂 900 秒都不会被关；
+- [ ] **没有请求头与请求体的读超时**（#27）：4 万个空闲连接、2000 个慢速 header 连接、只发一半正文的连接挂 900 秒都不会被关；
   监听只在本机时影响小，但在服务器上绑外网地址时是现成的资源耗尽点。要不要加、默认多长，先定。
-- [ ] **仅转发模式下上游发完 200 响应头、正文第一个字节前断开时，客户端连一个响应都收不到**（复现脚本
+- [ ] **仅转发模式下上游发完 200 响应头、正文第一个字节前断开时，客户端连一个响应都收不到**（#28）（复现脚本
   `repro/f3-forward-prebody.sh`：坏 chunked 帧 badchunk:1/4/5 三次里三次、0 字节；连接级断开 cut:0/rst1:0 是竞态，
   复现三次里零次、六成走「头已透传再断开」的文档内路径）；文档说这种情况回 502 `upstream_failed`。
-- [ ] **required 的流阶段 format 程序坏在中途时，交付「看似完整实则短缺」的正文**（2026-11-30 G7，复现脚本
+- [ ] **required 的流阶段 format 程序坏在中途时，交付「看似完整实则短缺」的正文**（#29）（2026-11-30 G7，复现脚本
   `repro/g7-extraline.sh` p50 三次里两次；g7 全场垃圾回信/错 seq/多余一行/半帧/挂起五种模式全中，最高 23/160，
   签名一律 short by 1174）：required=false 同故障几乎全被吸收（仅多余一行模式 2/160）。文档失败表只写了 request 阶段
   与流开启，没写流中途；`src/proxy/streams.rs:337` 的 `Layer.required`（注释「层中途损坏时是否必须截断输入」）截断，
   与 config-toml 文档「跳过该层、上游响应原样交付」相抵触；behaviors 文档的输出纪律（换 worker 防串话）在
   「多余一行」上有配错窗口。修前先定语义：中途损坏该截断并注入错误帧，还是跳层透传。
-- [ ] **实例选举出的看门狗死后成僵尸，父实例不收割**（2026-11-30 G4，`repro/g4-zombie-watchdog.sh` 3/3）：
+- [ ] **实例选举出的看门狗死后成僵尸，父实例不收割**（#30）（2026-11-30 G4，`repro/g4-zombie-watchdog.sh` 3/3）：
   SIGTERM/SIGKILL 选举出的看门狗，僵尸一直挂到父实例死掉才被 init 收走（G4 loop 终局积了 5 个）；CLI start
   拉的看门狗因父进程即退由 init 正常收割。位置：`src/daemon.rs` `spawn_detached_with`——unix 上 std
   `Command::spawn()` 后即丢弃 Child，无人 wait。
-- [ ] **容器 pids 配额耗尽时 CLI 在 tokio 内部 panic**（2026-11-30 G5，`repro/g5-pids-panic.sh` 三处独立复现）：
+- [ ] **容器 pids 配额耗尽时 CLI 在 tokio 内部 panic**（#31）（2026-11-30 G5，`repro/g5-pids-panic.sh` 三处独立复现）：
   `--pids-limit 10` 下实例+看门狗照常在跑，之后任何 CLI 命令（start 已打印成功块、status）都在建多线程 runtime 时
   panic（`OS can't spawn worker thread: EAGAIN`，tokio worker.rs:515），容器内连 sh 都 Cannot fork；低一档
   （pids=8）同一 start 走「exited immediately after startup, Check the logs」的干净拒绝路径。资源耗尽应清晰报错。
-- [ ] 上游的 `Retry-After` 不被参考（429/500/529 带不带都按自己的退避）；文档没承诺，算改进项。
-- [ ] 上游对普通 POST 回 `101` 时原样转给客户端、不重试；文档只写了拒绝客户端发起的 WebSocket。可能无害，先确认。
+- [ ] 上游的 `Retry-After` 不被参考（#32）（429/500/529 带不带都按自己的退避）；文档没承诺，算改进项。
+- [ ] 上游对普通 POST 回 `101` 时原样转给客户端、不重试（#33）；文档只写了拒绝客户端发起的 WebSocket。可能无害，先确认。
+- [ ] **2026-12-01 代码审查与安全审计的发现**（只读审查，静态确认、未做运行时复现，过程在本地 `.agents/codex.local/code-audit-0.2.0.md`）：
+  response 整包转换全量驻留内存（#34）、信封转义放大超出帧预算（#35）、decide 预览解压无上限（#36）、
+  解码线程起不来被误报成上游中断（#37）、安装静默跳过卡死的实例（#38）、absolute-form 的主机名被丢掉（#39）、
+  桌面 CSP 放行任意 https 脚本（#40）、Windows 上 config.toml 写回的权限档（#41）。
 - 观察（2026-11-30 接续测试补充，暂不单列）：死进程的台账条目要等下一次实例启动才被 GC（设计如此；G6 用带 17 条
   死条目的台账做了 30 次强装，零问题）；强装降到 alpha.1 走 exit 12 降级路径——停实例、给精确手动命令、记录保留、
   下次安装自愈（契约内的设计路径）；format 回信可以注入远超客户端上限的请求体（5 MiB × 16 并发把 256 MiB 实例

@@ -221,6 +221,8 @@ cargo build --release
 | Linux（x86_64 / aarch64，glibc 与 musl） | 全功能；headless 的 gnu 产物要求 glibc ≥ 2.28，带界面的 gnu 产物要求 glibc ≥ 2.34 与 WebKitGTK ≥ 2.40（glibc 下限由发布流程构建时断言）；更低版本的 glibc 与 musl 系统使用静态链接的 musl 产物（只有 headless） |
 | macOS（Apple Silicon / Intel） | 全功能；每次提交都在 Apple Silicon 的 macOS 上跑全部测试，看门狗、安装升级与桌面窗口也在上面实测过。Intel 版交叉编译，没有在 Intel Mac 上运行过 |
 
+0.2.0 已知、还没修的问题，以及修好之前怎样绕开，见 [docs/known-issues.md](docs/known-issues.md)。
+
 ## 起手
 
 新装机没有上游地址，直接运行 `aproxy start` 会因 `base_url` 为空而启动失败——先配置再启动：
@@ -410,7 +412,7 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 # proxy = "http://127.0.0.1:7890"        # 上游经代理转发（支持 socks5，可配用户名密码）
 # extra_headers / override_headers       # 追加/覆盖请求头（表：extra_headers = { "x-title" = "..." }）
 # max_request_mb = 128                   # 请求体上限（MB；0 = 不设限。未设时取 settings.json 的 defaults.max_request_mb）
-# max_response_mb = 256                  # 上游响应缓冲上限（MB；0 按 1 处理）
+# max_response_mb = 256                  # 上游响应缓冲上限（MB；0 = 不设限）
 # disk_cache = true                      # 磁盘缓存：大请求体/响应溢写磁盘，内存与负载解耦
 # delivery = "retry"                     # 请求起始的投递方式："retry"（默认，缓冲并重试）/ "forward"（仅转发：流式直通，不重试、不发心跳）；format 程序可以按请求改
 # log_file = "D:/aproxy-logs/a.log"      # 自定义日志文件（~ 展开，相对路径相对 APROXY_HOME；缺省按启动随机命名，地址经 IPC 获取）

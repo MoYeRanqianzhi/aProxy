@@ -13,7 +13,7 @@ import sys
 ROOT, NOTE = sys.argv[1], sys.argv[2]
 
 PLATFORMS = [("windows", "Windows 11"), ("macos", "macOS"), ("linux", "Linux")]
-VARIANTS = [("en-light", "English · light"), ("en-dark", "English · dark"), ("zh-CN-light", "简体中文 · 浅色")]
+VARIANTS = [("en-light", "English · light"), ("en-dark", "English · dark"), ("zh-CN-light", "简体中文 · 浅色"), ("zh-CN-dark", "简体中文 · 深色")]
 # 场景名与 aproxy-desktop/ui/src/lib/backend/demo/scenes.ts 的表一致，顺序就是首页上的顺序
 SCENES = [
     ("overview", "Overview", "总览"),

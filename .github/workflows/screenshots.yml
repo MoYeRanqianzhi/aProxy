@@ -78,7 +78,7 @@ jobs:
           # 首次登录体验的向导可能在构建期间又弹出来：开拍前再清一次
           if [ "${{ matrix.name }}" = windows ]; then powershell -NoProfile -ExecutionPolicy Bypass -File .github/screenshots/clear-desktop.ps1; fi
           for scene in $SCENES; do
-            for v in "en light" "en dark" "zh-CN light"; do
+            for v in "en light" "en dark" "zh-CN light" "zh-CN dark"; do
               set -- $v
               python .github/screenshots/scene.py "${{ matrix.exe }}" "shots/${{ matrix.name }}/$scene-$1-$2" "$1" "$2" "$scene" || true
             done
@@ -92,7 +92,7 @@ jobs:
           openbox &
           sleep 1
           for scene in $SCENES; do
-            for v in "en light" "en dark" "zh-CN light"; do
+            for v in "en light" "en dark" "zh-CN light" "zh-CN dark"; do
               set -- $v
               dbus-run-session -- python .github/screenshots/scene.py "${{ matrix.exe }}" "shots/${{ matrix.name }}/$scene-$1-$2" "$1" "$2" "$scene" || true
             done

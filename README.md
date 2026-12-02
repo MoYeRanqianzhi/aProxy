@@ -614,3 +614,5 @@ cargo clippy --workspace --exclude aproxy-desktop --all-targets --no-default-fea
 ## License
 
 MIT
+
+感谢 [LinuxDo](https://linux.do/) 社区

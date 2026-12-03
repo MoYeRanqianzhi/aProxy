@@ -128,8 +128,10 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   （pids=8）同一 start 走「exited immediately after startup, Check the logs」的干净拒绝路径。资源耗尽应清晰报错。
 - [ ] 上游的 `Retry-After` 不被参考（#32）（429/500/529 带不带都按自己的退避）；文档没承诺，算改进项。
 - [ ] 上游对普通 POST 回 `101` 时原样转给客户端、不重试（#33）；文档只写了拒绝客户端发起的 WebSocket。可能无害，先确认。
+- [x] **response 输入准备的全量驻留（#34）**（2026-12-03）：`src/transform/response.rs` 按块解码、编码并溢写，
+  pool 按块发送协议 1 帧；保留编码选择与失败透传，本地 I/O 不记入熔断。补丁待发布；format 程序和回信解析仍有整包开销，见 `docs/architecture.md`。
 - [ ] **2026-12-01 代码审查与安全审计的发现**（只读审查，静态确认、未做运行时复现，过程在本地 `.agents/codex.local/code-audit-0.2.0.md`）：
-  response 整包转换全量驻留内存（#34）、信封转义放大超出帧预算（#35）、decide 预览解压无上限（#36）、
+  信封转义放大超出帧预算（#35）、decide 预览解压无上限（#36）、
   解码线程起不来被误报成上游中断（#37）、安装静默跳过卡死的实例（#38）、absolute-form 的主机名被丢掉（#39）、
   Windows 上 config.toml 写回的权限档（#41）。桌面 CSP 放行任意 HTTPS 脚本（#40）已于 2026-12-03 按设计行为结案，见记忆 desktop-extension-trust。
 - 观察（2026-11-30 接续测试补充，暂不单列）：死进程的台账条目要等下一次实例启动才被 GC（设计如此；G6 用带 17 条

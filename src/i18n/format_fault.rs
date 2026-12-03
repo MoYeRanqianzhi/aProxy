@@ -8,6 +8,8 @@ message!(spawn(), en: "could not start the program", zh: "无法启动程序");
 
 message!(io(), en: "worker pipe I/O failed", zh: "工作进程管道读写失败");
 
+message!(local_io(), en: "local format input I/O failed", zh: "格式程序的本地输入读写失败");
+
 message!(died(), en: "worker exited before replying", zh: "工作进程在应答前退出");
 
 message!(timeout(), en: "worker reply timed out", zh: "等待工作进程应答超时");

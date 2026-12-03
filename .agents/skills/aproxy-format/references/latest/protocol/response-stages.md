@@ -13,6 +13,9 @@ Part of [protocol.md](../protocol.md), which lists the other parts. Messages on 
   after retries were given up do not come here. For a forward request, only 2xx responses do.
 - The whole body is in one message, decoded; aProxy drops the upstream's `content-encoding` and
   recomputes `content-length` on the way out.
+- Budget for that whole message in your program. aProxy can prepare and send large inputs from
+  disk, but that does not bound your parser's memory or the memory needed to parse a large reply.
+  Prefer `stream` when both sides need to process the response in bounded chunks.
 - The reply's `response` is a patch (remember: `headers` replaces the table).
 - A program cannot declare both `response` and `stream`. A program that declares `response` in
   a chain whose requests are delivered forward makes that layer gather each response first, so

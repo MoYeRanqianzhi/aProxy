@@ -328,7 +328,7 @@ impl Stream for DiskSpoolStream {
 /// 同步溢写写入器（在阻塞线程里写解码结果）：先写内存，超 `RESIDENT_LIMIT` 且
 /// 有 spool 目录时整体迁到磁盘临时文件——与响应 spool 同一阈值与命名；中途
 /// 失败或被放弃时由 `SpoolPath` 删除半截文件。
-pub(super) enum SpillWriter {
+pub(crate) enum SpillWriter {
     Memory {
         buf: Vec<u8>,
         dir: Option<PathBuf>,
@@ -376,7 +376,7 @@ impl std::io::Write for SpillWriter {
 }
 
 impl SpillWriter {
-    pub(super) fn into_body(self) -> std::io::Result<SpooledBody> {
+    pub(crate) fn into_body(self) -> std::io::Result<SpooledBody> {
         use std::io::Write as _;
         Ok(match self {
             Self::Memory { buf, .. } => SpooledBody::Memory(Bytes::from(buf)),

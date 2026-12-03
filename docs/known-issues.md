@@ -29,7 +29,7 @@ home 里每个文件的各种损坏、约一万条并发的 CLI 命令、30 轮�
 | 问题 | 谁会遇到 | 绕开的办法 |
 |---|---|---|
 | **声明了 `stream` 阶段、`required = true` 的程序在流中途出错（崩溃、回信错乱、挂起）时，客户端可能收到缺了一段、看上去却完整的正文** [#29](https://github.com/MoYeRanqianzhi/aProxy/issues/29) | 程序本身出错时才会；测试里用的是故意出错的程序。这是目前最重的问题：数据缺失，客户端察觉不到 | 自己写的流阶段程序，确保每条消息只回一行；不需要它转换协议时可以设 `required = false`，测试里这样几乎全部被吸收 |
-| `response` 阶段的程序处理整个响应时，响应全部读进内存，落盘的大响应也会被拉回来 [#34](https://github.com/MoYeRanqianzhi/aProxy/issues/34) | 声明了 `response` 阶段的程序，遇到大响应且并发高时内存会涨 | 不要把 `max_response_mb` 设成 `0`（不设限）；流式请求用 `stream` 阶段的程序 |
+| 0.2.0 在准备 `response` 阶段输入时，把落盘正文、解码结果和消息整体放进内存 [#34](https://github.com/MoYeRanqianzhi/aProxy/issues/34)；主线已改为分块解码与落盘编码，待补丁版发布 | 声明了 `response` 阶段的程序，遇到大响应且并发高时内存会涨；format 程序及回信解析仍有各自的整包开销 | 正式版升级前限制 `max_response_mb`；需要端到端逐块处理时使用 `stream` 阶段 |
 | 发给程序的请求体里控制字节很多时，消息被转义放大到原来的最多 6 倍，超出声明的上限 [#35](https://github.com/MoYeRanqianzhi/aProxy/issues/35) | 挂了要请求体的程序、又收到这种请求体的实例；正常的 JSON 请求不会这样 | 内存紧张时调小 `max_request_mb` |
 | `decide` 阶段的程序要的响应预览，解压时没有上限：上游发来压缩炸弹时会长时间占住一个线程 [#36](https://github.com/MoYeRanqianzhi/aProxy/issues/36) | 声明了 `decide` 阶段的程序、上游不可信的实例 | 只对可信的上游挂 `decide` 阶段的程序 |
 | 线程耗尽、起不了解码线程时，报的是「上游正文中断」，而且不计入熔断 [#37](https://github.com/MoYeRanqianzhi/aProxy/issues/37) | 进程数或线程数到了系统上限的机器 | 见下一节，给 aProxy 留出进程数的余量 |

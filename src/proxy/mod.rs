@@ -121,6 +121,6 @@ pub use body::RequestBody;
 pub use handler::router;
 pub(crate) use headers::{is_hop_header, request_encoding};
 pub use spool::SpooledBody;
-pub(crate) use spool::{SpoolPath, unique_seq};
+pub(crate) use spool::{SpillWriter, SpoolPath, unique_seq};
 use state::first_matching_rule;
 pub use state::{AppState, CompiledRetryRule};

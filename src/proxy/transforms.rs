@@ -647,55 +647,50 @@ pub(super) async fn transform_response_layer(
         let result = match p.turn(fresh).await {
             Err(f) => Err(f),
             Ok(turn) => {
-                // 已拿到进程才展开当前响应；重发走同一入口，无故障时不准备第二帧。
-                let mut raw = match decoded_spool.as_ref().unwrap_or(&body) {
-                    SpooledBody::Memory(b) => b.to_vec(),
-                    SpooledBody::Disk { path, .. } => match tokio::fs::read(path).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::warn!(error=%e,"could not read response spool; format skipped");
-                            turn.unused().await;
-                            return (status, headers, body);
-                        }
-                    },
-                };
+                // 已拿到进程才准备当前响应；解码副本跨重发保留，原始体供失败透传。
                 if let Some(enc) = encoding
                     && decoded_spool.is_none()
                 {
-                    let mut decoded = Vec::new();
-                    if !format_encoding_depth_allowed(enc)
-                        || crate::decode::decode_strict(
-                            enc,
-                            raw.as_slice(),
-                            &mut decoded,
-                            spool_limit_bytes(&state.config) as u64,
-                        )
-                        .is_err()
-                    {
+                    if !format_encoding_depth_allowed(enc) {
                         tracing::warn!("could not decode response body; format skipped");
                         turn.unused().await;
                         return (status, headers, body);
                     }
-                    raw = decoded;
-                    decoded_spool = Some(
-                        transform::spool_response_body(&raw, state.spool_dir.as_deref()).await,
-                    );
+                    match transform::decode_response_body(
+                        &body,
+                        enc,
+                        state.spool_dir.as_deref(),
+                        spool_limit_bytes(&state.config),
+                    )
+                    .await
+                    {
+                        Ok(decoded) => decoded_spool = Some(decoded),
+                        Err(error) => {
+                            tracing::warn!(error=%error,"could not prepare decoded response body; format skipped");
+                            turn.unused().await;
+                            return (status, headers, body);
+                        }
+                    }
                 }
                 let mut current = wire::Response::new(status.as_u16());
                 current.headers = transform::headers_to_btreemap(&headers);
                 if decoded_spool.is_some() {
                     current.headers.remove("content-encoding");
                 }
-                current.body = wire::Body::from_bytes(raw);
                 let mut m = wire::ResponseMessage::new(ctx.context(name), meta.clone(), current);
                 m.client = Some(ctx.wire_client());
-                turn.send(wire::Stage::Response(m), p.entry.timeout_secs)
-                    .await
+                turn.send_response(
+                    m,
+                    decoded_spool.as_ref().unwrap_or(&body),
+                    state.spool_dir.as_deref(),
+                    p.entry.timeout_secs,
+                )
+                .await
             }
         };
         match result {
             Ok(r) => break Some(r),
-            Err(e) if !fresh && !matches!(e, Fault::Open { .. }) => fresh = true,
+            Err(e) if !fresh && !matches!(e, Fault::Open { .. } | Fault::LocalIo) => fresh = true,
             Err(e) => {
                 tracing::warn!(format=%state.history.secrets().replace(name),error=%e,"response format layer skipped");
                 break None;

@@ -390,6 +390,46 @@ async fn reply_limit_is_enforced_before_newline_or_eof() {
     ));
 }
 
+/// 本地输入失败不算进程失败：准备失败的 worker 可归还，已经交到写入路径的
+/// 会话则丢弃，以免部分帧污染下次请求；两种情况都不能打开熔断器。
+#[tokio::test]
+async fn response_spool_failures_do_not_trip_the_worker_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pool(Process::Persistent, "echo", |e| {
+        e.breaker_failures = 1;
+        e.stages = vec![crate::config::file::Stage::Response];
+    });
+    let message = || {
+        wire::ResponseMessage::new(
+            wire::Context::new("response".into()),
+            wire::RequestMeta::new("GET".into(), "http://localhost/test".into()),
+            wire::Response::new(200),
+        )
+    };
+    let absent = || crate::proxy::SpooledBody::Disk {
+        path: dir.path().join("missing"),
+        len: 10,
+    };
+    let turn = p.turn(false).await.unwrap();
+    assert!(matches!(
+        turn.send_response(message(), &absent(), Some(dir.path()), 5)
+            .await,
+        Err(Fault::LocalIo)
+    ));
+    assert_eq!(p.idle.lock().unwrap().len(), 1);
+    assert_eq!(p.snapshot().1["breaker"]["failures"], 0);
+    let turn = p.turn(false).await.unwrap();
+    assert!(matches!(
+        turn.send_with_frame(Stage::Response(message()), 5, None, Some(absent()))
+            .await,
+        Err(Fault::LocalIo)
+    ));
+    assert_eq!(p.idle.lock().unwrap().len(), 0);
+    assert_eq!(p.snapshot().1["breaker"]["failures"], 0);
+    assert_eq!(p.snapshot().1["breaker"]["state"], "closed");
+    p.shutdown().await;
+}
+
 /// 模拟 stderr 被其他进程继承：原进程被强制丢弃后，永不就绪的读取任务仍会随 worker 取消。
 #[tokio::test]
 async fn evicted_worker_aborts_even_a_stderr_reader_that_never_reaches_eof() {

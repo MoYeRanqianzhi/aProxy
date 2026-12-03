@@ -228,6 +228,8 @@ pub(crate) enum Fault {
     Spawn,
     /// 管道写入或读取失败。
     Io,
+    /// 本地准备或读取输入帧失败，不是程序故障，不进入熔断器。
+    LocalIo,
     /// 对方提前关闭 stdout。
     Died,
     /// 从开始写出起，往返没有按时完成。
@@ -249,6 +251,7 @@ impl Fault {
         match self {
             Self::Spawn => "spawn",
             Self::Io => "io",
+            Self::LocalIo => "local_io",
             Self::Died => "died",
             Self::Timeout => "timeout",
             Self::Protocol | Self::Stages(_) => "protocol",
@@ -268,6 +271,7 @@ impl Fault {
             Self::Open { .. } => super::fault_text::open(lang),
             Self::Spawn => super::fault_text::spawn(lang),
             Self::Io => super::fault_text::io(lang),
+            Self::LocalIo => super::fault_text::local_io(lang),
             Self::Died => super::fault_text::died(lang),
             Self::Timeout => super::fault_text::timeout(lang),
             Self::Protocol => super::fault_text::protocol(lang),
@@ -426,6 +430,43 @@ impl Worker {
         let mut line = serde_json::to_vec(&Message::new(self.seq, stage))
             .expect("protocol messages serialize");
         line.push(b'\n');
+        self.frame_body(
+            crate::proxy::SpooledBody::Memory(line.into()),
+            stream,
+            timeout,
+            admission,
+            limit,
+        )
+        .await
+    }
+    /// 大的 response 输入行也走同一套写入闸门、时限与回信检查；磁盘读取失败
+    /// 单独归因，半帧会话随 worker 丢弃，不能归池或惩罚 format 的熔断器。
+    async fn frame_body(
+        &mut self,
+        mut body: crate::proxy::SpooledBody,
+        stream: bool,
+        timeout: u64,
+        admission: Option<&Admission<'_>>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Fault> {
+        use futures_util::{StreamExt, TryStreamExt};
+        let local_error = |error: std::io::Error| {
+            tracing::warn!(error=%error,"could not read local format input frame");
+            Fault::LocalIo
+        };
+        let mut chunks = match &mut body {
+            crate::proxy::SpooledBody::Memory(bytes) => {
+                futures_util::stream::once(std::future::ready(Ok(std::mem::take(bytes)))).boxed()
+            }
+            crate::proxy::SpooledBody::Disk { .. } => {
+                body.into_stream().await.map_err(local_error)?
+            }
+        };
+        let first = chunks
+            .try_next()
+            .await
+            .map_err(local_error)?
+            .expect("serialized protocol frame is not empty");
         let io = async {
             // 流的上一帧检查与本帧之间可能长时间没有输入；在派发前再看一次 stdout，
             // 不把这段时间到达的未受请求的字节认作本帧回信。
@@ -441,7 +482,7 @@ impl Worker {
                         return std::task::Poll::Ready(Err(a.refusal()));
                     }
                     std::pin::Pin::new(&mut *stdin)
-                        .poll_write(cx, &line)
+                        .poll_write(cx, &first)
                         .map_err(|_| Fault::Io)
                 });
                 tokio::select! {biased; f=a.revoked()=>return Err(f), result=first=>result?}
@@ -456,9 +497,12 @@ impl Worker {
                 phase.store(OPEN_WRITTEN, std::sync::atomic::Ordering::Release);
             }
             stdin
-                .write_all(&line[written..])
+                .write_all(&first[written..])
                 .await
                 .map_err(|_| Fault::Io)?;
+            while let Some(chunk) = chunks.try_next().await.map_err(local_error)? {
+                stdin.write_all(&chunk).await.map_err(|_| Fault::Io)?;
+            }
             let reply = read_reply(&mut self.stdout, limit).await?;
             if self.stdout.buffer().is_empty() {
                 Ok(reply)
@@ -1298,6 +1342,17 @@ impl Pool {
         timeout: u64,
         a: Option<&Admission<'_>>,
     ) -> Result<PreparedReply, Fault> {
+        self.exchange_with_frame(w, stage, timeout, a, None).await
+    }
+    /// 预编码帧只来自 response 的溢写路径；回信校验仍由原始阶段类型决定。
+    async fn exchange_with_frame(
+        &self,
+        w: &mut Worker,
+        stage: Stage,
+        timeout: u64,
+        a: Option<&Admission<'_>>,
+        prepared: Option<crate::proxy::SpooledBody>,
+    ) -> Result<PreparedReply, Fault> {
         let limit = match &stage {
             Stage::Request(_) | Stage::Retry(_) => self.frame_limits[0],
             Stage::Response(_) | Stage::Stream(_) => self.frame_limits[1],
@@ -1305,7 +1360,11 @@ impl Pool {
         };
         let may_choose_delivery = matches!(&stage, Stage::Request(_));
         let request_stage = matches!(&stage, Stage::Request(_) | Stage::Retry(_));
-        let line = w.frame(stage, timeout, a, limit).await?;
+        let line = if let Some(body) = prepared {
+            w.frame_body(body, false, timeout, a, limit).await?
+        } else {
+            w.frame(stage, timeout, a, limit).await?
+        };
         /// 先核对回信的版本和序列再解释补丁，以免把其他请求的回信应用到本次。
         #[derive(serde::Deserialize)]
         struct Sequence {
@@ -1507,12 +1566,42 @@ impl Turn<'_> {
     pub(crate) async fn send(self, stage: Stage, timeout: u64) -> Result<PreparedReply, Fault> {
         self.send_until(stage, timeout, None).await
     }
+    /// 序号属于已借出的 worker。编码完成后才开始计管道时限；准备失败时归还
+    /// 健康进程，保留旧的正文透传语义，不用回信预算截断合法输入。
+    pub(crate) async fn send_response(
+        self,
+        message: aproxy_envelope::ResponseMessage,
+        body: &crate::proxy::SpooledBody,
+        dir: Option<&std::path::Path>,
+        timeout: u64,
+    ) -> Result<PreparedReply, Fault> {
+        let frame = match super::response::frame(self.worker.seq, message.clone(), body, dir).await
+        {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::warn!(error=%error,"could not prepare local format response frame");
+                self.unused().await;
+                return Err(Fault::LocalIo);
+            }
+        };
+        self.send_with_frame(Stage::Response(message), timeout, None, Some(frame))
+            .await
+    }
     /// 心跳还受下一拍的硬截止点约束；只处罚已写出却未及时得到回信的会话。普通取消直接丢票。
     pub(crate) async fn send_until(
+        self,
+        stage: Stage,
+        timeout: u64,
+        deadline: Option<(Instant, &Mutex<bool>)>,
+    ) -> Result<PreparedReply, Fault> {
+        self.send_with_frame(stage, timeout, deadline, None).await
+    }
+    async fn send_with_frame(
         mut self,
         stage: Stage,
         timeout: u64,
         deadline: Option<(Instant, &Mutex<bool>)>,
+        prepared: Option<crate::proxy::SpooledBody>,
     ) -> Result<PreparedReply, Fault> {
         let pool = self.pool;
         if deadline.is_some_and(|(d, _)| Instant::now() >= d) {
@@ -1523,7 +1612,13 @@ impl Turn<'_> {
         let mut retiring = None;
         let exchange = async {
             let reply = pool
-                .exchange(&mut self.worker, stage, timeout, Some(&self.ticket))
+                .exchange_with_frame(
+                    &mut self.worker,
+                    stage,
+                    timeout,
+                    Some(&self.ticket),
+                    prepared,
+                )
                 .await?;
             if pool.entry.process == Process::Spawn {
                 if deadline.is_some() {
@@ -1543,7 +1638,7 @@ impl Turn<'_> {
         } else {
             exchange.await
         };
-        if matches!(result, Err(Fault::Open { .. })) {
+        if matches!(result, Err(Fault::Open { .. } | Fault::LocalIo)) {
             return result;
         }
         let result = result.and_then(|r| {

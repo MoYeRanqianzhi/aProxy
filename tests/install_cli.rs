@@ -84,7 +84,7 @@ fn fish_hook_follows_absolute_xdg_config_home() {
             .env("HOME", &profile)
             .env("PATH", &tools)
             .env("XDG_CONFIG_HOME", config)
-            .output()
+            .output_ready()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
     };

@@ -46,7 +46,6 @@ home 里每个文件的各种损坏、约一万条并发的 CLI 命令、30 轮�
 
 | 问题 | 谁会遇到 | 绕开的办法 |
 |---|---|---|
-| 桌面窗口允许扩展从任何 HTTPS 地址加载并运行脚本，所以安装之后，扩展运行的代码可以和安装时审过的不一样 [#40](https://github.com/MoYeRanqianzhi/aProxy/issues/40) | 装了第三方扩展的用户 | 只装信任的扩展；审查 skill 只看得到包里的代码，看不到它运行时从网上拉的代码 |
 | Windows 上 `aproxy config set` 写回 home 里的 config.toml 时，沿用目录的权限，没有像 settings.json 那样只给当前用户 [#41](https://github.com/MoYeRanqianzhi/aProxy/issues/41) | home 的权限没能收紧的 Windows 机器；home 正常收紧时没有影响 | 运行 `aproxy doctor`，它会指出权限过宽的 home |
 
 全部问题的列表见 [GitHub issues](https://github.com/MoYeRanqianzhi/aProxy/issues)。发现了新的问题，请开 issue；涉及安全的，按 [SECURITY.md](../SECURITY.md) 私下报告。

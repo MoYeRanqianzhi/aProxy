@@ -67,10 +67,10 @@ use futures_util::{Stream, StreamExt as _};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering as AtomicOrdering},
-    task::{Poll, ready},
+    task::Poll,
     time::Duration,
 };
-use tokio::io::{AsyncRead as _, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::{config::Config, retry, transform::ExchangeCtx};

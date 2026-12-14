@@ -242,14 +242,22 @@ impl SpooledBody {
         match self {
             SpooledBody::Memory(b) => Ok(MemorySpoolStream(std::mem::take(b)).boxed()),
             SpooledBody::Disk { path, len } => {
-                // 两次 I/O 都可能失败或被取消。直到交给流之前，仍由 SpooledBody 删文件。
-                let file = tokio::fs::File::open(&*path).await?;
-                if file.metadata().await?.len() < *len {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
+                // 打开和检查同一只句柄，合在一次阻塞任务里。两次 I/O 都可能失败或被取消，
+                // 直到交给流之前仍由 SpooledBody 删文件，不能先把路径移入任务。
+                let name = path.clone();
+                let remaining = *len;
+                let file = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let file = std::fs::File::open(name)?;
+                    if file.metadata()?.len() < remaining {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    Ok(file)
+                })
+                .await??;
                 Ok(DiskSpoolStream {
-                    inner: Some((file, *len)),
-                    path: std::mem::take(path),
+                    read: DiskRead::Idle(file),
+                    path: SpoolPath(std::mem::take(path)),
+                    remaining,
                 }
                 .boxed())
             }
@@ -281,26 +289,40 @@ impl Stream for MemorySpoolStream {
     }
 }
 
-/// 磁盘 spool 的回放流：从临时文件流式读出（64 KiB 块）；EOF、提前丢弃
-/// （Drop）或读取错误时删除文件。Windows 语义要求先关句柄再删，故 finish
-/// 先 take 掉 File。
-pub(super) struct DiskSpoolStream {
-    /// Some((file, 剩余字节))；None = 已结束
-    pub(super) inner: Option<(tokio::fs::File, u64)>,
-    pub(super) path: PathBuf,
+/// 同一时刻只有一只文件句柄，或者在流上等下游要下一块，或者由读任务持有。
+/// 阻塞线程直接填最终交付的缓冲，Pending 和重复轮询既不分配块，也不提前读下一块。
+enum DiskRead {
+    Idle(std::fs::File),
+    Reading(tokio::task::JoinHandle<std::io::Result<(std::fs::File, Bytes)>>),
+    Done,
+}
+
+struct DiskSpoolStream {
+    // 按字段顺序先释放读端，再由 SpoolPath 清理临时文件。
+    read: DiskRead,
+    path: SpoolPath,
+    remaining: u64,
 }
 
 impl DiskSpoolStream {
-    pub(super) fn finish(&mut self) {
-        self.inner = None; // 关句柄
-        let _ = std::fs::remove_file(&self.path);
+    /// 读到结尾或错误就清理，不等流本身被丢弃。删除失败时 SpoolPath 还能再试一次；
+    /// 删除成功或原文件已不存在时，不能在 Drop 里再删除后来占用同一路径的文件。
+    fn finish(&mut self) {
+        self.read = DiskRead::Done;
+        match std::fs::remove_file(&self.path.0) {
+            Ok(()) => self.path.0.clear(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.path.0.clear(),
+            Err(_) => {}
+        }
     }
 }
 
 impl Drop for DiskSpoolStream {
     fn drop(&mut self) {
-        // EOF 后重复调用幂等（文件已删，remove 的 NotFound 忽略）
-        self.finish();
+        // 尚在队列中的读取可以取消。若已开始，句柄可能晚于流关闭，删除语义同 SpoolPath。
+        if let DiskRead::Reading(task) = &self.read {
+            task.abort();
+        }
     }
 }
 
@@ -311,30 +333,50 @@ impl Stream for DiskSpoolStream {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let Some((file, remaining)) = this.inner.as_mut() else {
-            return Poll::Ready(None);
-        };
-        if *remaining == 0 {
-            this.finish();
-            return Poll::Ready(None);
-        }
-        let want = (*remaining).min(64 * 1024) as usize;
-        let mut buf = vec![0u8; want];
-        let mut rb = tokio::io::ReadBuf::new(&mut buf);
-        match ready!(std::pin::Pin::new(file).poll_read(cx, &mut rb)) {
-            Err(e) => {
+        let mut task = match std::mem::replace(&mut this.read, DiskRead::Done) {
+            DiskRead::Idle(file) if this.remaining == 0 => {
+                drop(file);
                 this.finish();
-                Poll::Ready(Some(Err(e)))
+                return Poll::Ready(None);
             }
-            Ok(()) => {
-                let filled = rb.filled();
-                if filled.is_empty() {
-                    // 文件在检查长度之后仍可能被截短。它不是 HTTP 消息的正常结尾。
-                    this.finish();
-                    return Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())));
-                }
-                *remaining -= filled.len() as u64;
-                Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
+            DiskRead::Idle(mut file) => {
+                // 只读记录的长度，文件即使变长也不能把额外字节发给客户端。
+                let want = this.remaining.min(64 * 1024) as usize;
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Read as _;
+                    let mut buf = vec![0; want];
+                    let n = loop {
+                        match file.read(&mut buf) {
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            // 文件在检查长度之后仍可能被截短。它不是 HTTP 消息的正常结尾。
+                            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                            result => break result?,
+                        }
+                    };
+                    buf.truncate(n);
+                    Ok((file, Bytes::from(buf.into_boxed_slice())))
+                })
+            }
+            DiskRead::Reading(task) => task,
+            DiskRead::Done => return Poll::Ready(None),
+        };
+        let read = match std::pin::Pin::new(&mut task).poll(cx) {
+            Poll::Pending => {
+                this.read = DiskRead::Reading(task);
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(result)) => result,
+            Poll::Ready(Err(error)) => Err(error.into()),
+        };
+        match read {
+            Ok((file, part)) => {
+                this.remaining -= part.len() as u64;
+                this.read = DiskRead::Idle(file);
+                Poll::Ready(Some(Ok(part)))
+            }
+            Err(error) => {
+                this.finish();
+                Poll::Ready(Some(Err(error)))
             }
         }
     }

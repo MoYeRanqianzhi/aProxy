@@ -540,6 +540,84 @@ async fn hold_spool_worker() -> tokio::sync::oneshot::Sender<()> {
     release
 }
 
+#[tokio::test]
+async fn disk_replay_stops_at_recorded_length_and_relinquishes_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    let data: Vec<u8> = (0..131079).map(|i| (i % 251) as u8).collect();
+    for len in [0, 1, 65536, 65537, 131079] {
+        // 文件末尾即使还有字节，也不能越过已记录的消息边界。保留早先交付的块，
+        // 在读完后再逐字节检查，防止读下一块时改写上一块。
+        std::fs::write(&path, &data).unwrap();
+        let mut body = SpooledBody::Disk {
+            path: path.clone(),
+            len,
+        };
+        let mut stream = body.into_stream().await.unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let bytes = frame.unwrap();
+            assert!((1..=65536).contains(&bytes.len()));
+            frames.push(bytes);
+        }
+        assert_eq!(frames.concat(), &data[..len as usize]);
+        assert!(!path.try_exists().unwrap());
+        // EOF 已经删除原文件，此后同一路径若出现新文件，不再归旧流所有。
+        std::fs::write(&path, b"next").unwrap();
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        drop(body);
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    }
+}
+
+#[tokio::test]
+async fn disk_replay_reports_truncation_after_open_and_releases_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    std::fs::write(&path, b"abc").unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: 3,
+    };
+    let mut stream = body.into_stream().await.unwrap();
+    // 打开时长度正确，真正读取时只剩一部分。短读本身仍是数据，随后的 0 才是异常 EOF。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap(), &b"ab"[..]);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(!path.try_exists().unwrap());
+    assert!(stream.next().await.is_none());
+}
+
+#[test]
+fn disk_replay_cancelled_while_read_is_queued_releases_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    std::fs::write(&path, vec![0x5a; 65537]).unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: 65537,
+    };
+    spool_test_runtime().block_on(async {
+        let mut stream = body.into_stream().await.unwrap();
+        let hold = hold_spool_worker().await;
+        // 重复轮询同一次待决读取；丢弃流时不能要求调用方再来轮询一次才能释放文件。
+        for _ in 0..3 {
+            assert!(futures_util::poll!(stream.next()).is_pending());
+        }
+        drop(stream);
+        drop(hold);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert!(!path.try_exists().unwrap());
+}
+
 #[test]
 fn spool_chunk_dropped_before_disk_create_leaves_no_file() {
     let dir = tempfile::tempdir().unwrap();

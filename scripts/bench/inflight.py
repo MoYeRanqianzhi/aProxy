@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 
 HOST = "127.0.0.1"
@@ -56,21 +56,31 @@ def watchdog_pid(home):
     return pid
 
 
+def isolated_env(home):
+    env = {k: v for k, v in os.environ.items()
+           if not k.lower().endswith('_proxy') and k not in ('RUST_LOG', 'APROXY_RUN_DIR')}
+    env.update(APROXY_HOME=str(home), HOME=str(home), USERPROFILE=str(home), NO_PROXY='*')
+    return env
+
+
 @contextmanager
-def instance(binary, upstream, delivery):
+def instance(binary, upstream, delivery, *, timing=None):
     # 每轮独立进程、独立 home；让系统选端口，从本轮登记记录取回，绝不探测或停止其他 home。
     with tempfile.TemporaryDirectory(prefix='apb-') as tmp:
         home = Path(tmp).resolve()
-        env = {k: v for k, v in os.environ.items()
-               if not k.lower().endswith('_proxy') and k not in ('RUST_LOG', 'APROXY_RUN_DIR')}
-        env.update(APROXY_HOME=str(home), HOME=str(home), USERPROFILE=str(home), NO_PROXY='*')
+        env = isolated_env(home)
         config = home / 'config.toml'
         config.write_text(f'listen_addr = "{HOST}:0"\nbase_url = "http://{HOST}:{upstream}"\n'
                           f'delivery = "{delivery}"\n', encoding='utf-8')
-        with (home / 'console').open('wb') as log, subprocess.Popen(
-            [binary, 'start', '--foreground', '--config', config, '--note', 'isolated benchmark'],
-            env=env, stdout=log, stderr=subprocess.STDOUT,
-        ) as child:
+        with ExitStack() as stack:
+            log = stack.enter_context((home / 'console').open('wb'))
+            # 测启动时从创建进程前起算，不含临时目录、配置和日志文件的准备。
+            if timing is not None:
+                timing['start'] = time.perf_counter()
+            child = stack.enter_context(subprocess.Popen(
+                [binary, 'start', '--foreground', '--config', config, '--note', 'isolated benchmark'],
+                env=env, stdout=log, stderr=subprocess.STDOUT,
+            ))
             port = None
             try:
                 deadline = time.monotonic() + 10
@@ -81,8 +91,10 @@ def instance(binary, upstream, delivery):
                         if info['pid'] != child.pid or info['listen_addr'] != f'{HOST}:{record.name.split(".")[0]}':
                             raise RuntimeError('unexpected instance identity')
                         port = int(info['listen_addr'].split(':')[1])
+                        if timing is not None:
+                            timing['registry'] = time.perf_counter() - timing['start']
                         break
-                    time.sleep(.01)
+                    time.sleep(.0005 if timing is not None else .01)
                 if port is None:
                     raise RuntimeError((home / 'console').read_text(errors='replace')[-1024:])
                 yield child.pid, port, home
@@ -91,10 +103,15 @@ def instance(binary, upstream, delivery):
             finally:
                 try:
                     if port and child.poll() is None:
+                        if timing is not None:
+                            stopping = time.perf_counter()
+                        # 计时用管道的 EOF 等待 stop 命令，避免 Unix 上 wait(timeout) 的轮询退避。
                         subprocess.run([binary, 'stop', str(port)], env=env, timeout=15,
-                                       check=True, stdout=subprocess.DEVNULL)
+                                       check=True, stdout=subprocess.PIPE if timing is not None else subprocess.DEVNULL)
                         if child.wait(5) != 0:
                             raise RuntimeError(f'proxy exited {child.returncode}')
+                        if timing is not None:
+                            timing['stop'] = time.perf_counter() - stopping
                 finally:
                     # 只有启动没有完成或退出失败才需要兜底；句柄专属于刚才启动的前台子进程。
                     if child.poll() is None:

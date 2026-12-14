@@ -22,7 +22,13 @@ def read_pairs(args):
             raise ValueError(f"line {n}: {row['failure']}")
         count = row['count']
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
-        if 'streams' in row:
+        if 'startup' in row:
+            t = row['startup']
+            valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 1
+                     and 0 < t['registry'] <= t['first'] and min(t['version'], t['status'], t['stop']) > 0
+                     and (not row['cold'] or row['version_evicted_pages'] == row['foreground_evicted_pages'] > 0))
+            tool = ('startup', row['cold'], row['version'])
+        elif 'streams' in row:
             streams = row['streams']
             size = row['event_bytes'] * row['events'] + row['stop_bytes']
             valid = (row['sha256'] == expected and len(streams) == row['verified'] == count
@@ -104,7 +110,15 @@ def read_pairs(args):
 
 
 def metrics(sample):
-    if 'streams' in sample:
+    if 'startup' in sample:
+        for key in ('version', 'registry', 'first', 'status', 'stop'):
+            yield key + ' ms', lambda r, k=key: 1000 * r['startup'][k]
+        mem = 'pss' if 'pss' in sample['after_first'] else 'private_commit'
+        yield 'after first ' + mem + ' KiB', lambda r: r['after_first'][mem] / 1024
+        yield 'after first threads', lambda r: r['after_first']['threads']
+        if 'read_bytes' in sample:
+            yield 'foreground read KiB', lambda r: r['read_bytes'] / 1024
+    elif 'streams' in sample:
         # 候选与直连各取每轮中位数。单独列出轮内最慢一条，不拿小样本的最大值当 p99。
         for key in ('send_first', 'send_last', 'head', 'first', 'event', 'max_gap', 'last', 'tail'):
             yield key + ' median ms', lambda r, k=key: 1000 * median(s[k] for s in r['streams'])

@@ -22,7 +22,16 @@ def read_pairs(args):
             raise ValueError(f"line {n}: {row['failure']}")
         count = row['count']
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
-        if 'verified' in row:
+        if 'cycles' in row:
+            # 每轮每个成功请求必须恰好重放四次；另两个中途取消的请求只能各到上游一次。
+            cycles = row['cycles']
+            valid = (row['sha256'] == expected[row['arm']] and cycles and all(
+                c['verified'] == count and c['attempts'] == count * 5 + 2
+                and len(c['disconnect_s']) == 2
+                and all(len(c[k]) == count for k in ('retry_s', 'head_s', 'heartbeat_s'))
+                for c in cycles))
+            tool = ('recovery', len(cycles))
+        elif 'verified' in row:
             valid = row['verified'] == count and row['sha256'] == expected[row['arm']]
             tool = ('inflight', row['stream'], row.get('upload_prefix'), row.get('response_prefix'))
         else:
@@ -35,7 +44,8 @@ def read_pairs(args):
                     row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'])
         if not valid:
             raise ValueError(f'line {n}: wrong binary or incomplete delivery')
-        groups[row['os'], row['delivery'], count, tool].append(row)
+        delivery = 'retry' if 'cycles' in row else row['delivery']
+        groups[row['os'], delivery, count, tool].append(row)
     if not groups:
         raise ValueError('no samples')
     for (_, _, _, tool), rows in groups.items():
@@ -51,7 +61,14 @@ def read_pairs(args):
 
 
 def metrics(sample):
-    if 'verified' in sample:
+    if 'cycles' in sample:
+        # 独立样本是进程，不把同一个进程里同时起跑的请求当成多轮。另列最慢取消和排空。
+        for key in ('retry_s', 'head_s', 'heartbeat_s'):
+            yield key[:-2] + ' median ms', lambda r, k=key: 1000 * median(
+                v for c in r['cycles'] for v in c[k])
+        yield 'disconnect max ms', lambda r: 1000 * max(max(c['disconnect_s']) for c in r['cycles'])
+        yield 'drain max ms', lambda r: 1000 * max(c['drain_s'] for c in r['cycles'])
+    elif 'verified' in sample:
         mem = 'pss' if 'pss' in sample['idle'] else 'private_commit'
         fd = 'fds' if 'fds' in sample['idle'] else 'handles'
         if 'uploading' in sample:
@@ -59,6 +76,8 @@ def metrics(sample):
         if 'receiving' in sample:
             for k in ('receiving_early', 'receiving'):
                 yield f'{k} {mem} - idle KiB', lambda r, k=k: (r[k][mem] - r['idle'][mem]) / 1024
+            yield f'receiving - held {mem} KiB/req', lambda r: (
+                r['receiving'][mem] - r['held'][mem]) / (1024 * r['count'])
         yield f'held {mem} - idle KiB', lambda r: (r['held'][mem] - r['idle'][mem]) / 1024
         yield f'held {mem} MiB', lambda r: r['held'][mem] / 2**20
         yield f'settled {mem} MiB', lambda r: r['settled'][mem] / 2**20

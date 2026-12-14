@@ -36,13 +36,19 @@ def read_pairs(args):
         elif 'streams' in row:
             streams = row['streams']
             size = row['event_bytes'] * row['events'] + row['stop_bytes']
-            valid = (row['sha256'] == expected and len(streams) == row['verified'] == count
+            hashes = expected
+            if 'format-echo' in row['sha256']:
+                # 工具摘要与两臂一起分组；直连不经过 worker，不应多出开闭标记。
+                hashes = expected | {'format-echo': row['sha256']['format-echo']}
+                if row['arm'] != 'direct':
+                    size += 2
+            valid = (row['sha256'] == hashes and len(streams) == row['verified'] == count
                      and all(s['bytes'] == size and 0 <= s['send_first'] <= s['send_last'] <= s['last']
                              and 0 <= s['head'] <= s['first'] <= s['event'] <= s['last']
                              and 0 <= s['tail'] <= s['last'] and 0 <= s['max_gap'] <= s['last'] - s['event']
                              for s in streams))
             tool = ('streaming', row['ordinary'], row['events'], row['event_bytes'], row['stop_bytes'],
-                    row['interval_ms'])
+                    row['interval_ms'], hashes.get('format-echo'))
         elif 'waves' in row:
             waves = row['waves']
             direct = row['arm'] == 'direct'

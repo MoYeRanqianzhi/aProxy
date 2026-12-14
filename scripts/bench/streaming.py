@@ -2,6 +2,7 @@
 
 python streaming.py BASE [CANDIDATE] --rounds 6 -c 4 [--ordinary | --delivery forward]
 默认每 3 ms 一条，先发一个字节。另跑 --events 128 --interval-ms 0 测接近 1 MiB 的内存回放。
+--format-echo 指定编译好的 format-echo，逐流验证 open 和 close 的标记，以及中间每个事件。
 直连、代理共用同一对回环读写端。时间是测试客户端的观测，不是抓包或服务端 CPU 时间。
 """
 
@@ -10,6 +11,7 @@ import asyncio
 from contextlib import nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 from time import perf_counter, sleep
@@ -30,7 +32,16 @@ async def measure(binary, args, row):
         return b''.join((b'data: {"id":%d,"seq":%d,"text":"' % (i, j)).ljust(EVENT - 4, b'x')
                         + b'"}\n\n' for j in range(args.events)) + STOP
 
-    replies = [memoryview(payload(i)) for i in range(args.c)]
+    # stream-echo 的 open 和 close 分别补一对方括号。上游只发里面的原文；即便出错时
+    # 代理透传的每个事件都正确，少任一标记仍算失败。预先准备切片，计时中不复制整条流。
+    config = ''
+    if binary and args.format_echo:
+        program = json.dumps(str(args.format_echo), ensure_ascii=False)
+        config = (f'[[format]]\nname="bench"\ncommand={program}\nargs=["stream-echo"]\n'
+                  'stages=["stream"]\nprocess="persistent"\n')
+    prefix = int(bool(config))
+    expected = [memoryview(b'[' + payload(i) + b']' if config else payload(i)) for i in range(args.c)]
+    replies = [view[1:-1] for view in expected] if config else expected
     seen, upstream, timings = set(), {}, {}
 
     async def mock(reader, writer):
@@ -87,17 +98,17 @@ async def measure(binary, args, row):
                 while length:
                     part = await reader.read(length)
                     arrived = perf_counter()
-                    if not part or part != replies[i][offset:offset + len(part)]:
+                    if not part or part != expected[i][offset:offset + len(part)]:
                         raise ValueError(f'wrong response {i} at byte {offset}')
                     if not offset:
                         first = arrived
                     offset += len(part)
                     length -= len(part)
-                    while len(events) < offset // EVENT:
+                    while len(events) < (offset - prefix) // EVENT:
                         events.append(arrived)
                 if await reader.readexactly(2) != b'\r\n':
                     raise ValueError('bad chunk boundary')
-            if (offset != len(replies[i]) or len(events) != args.events
+            if (offset != len(expected[i]) or len(events) != args.events
                     or await reader.readline() != b'\r\n' or await reader.read(1)):
                 raise ValueError(f'incomplete stream {i}')
             start, first_sent, end = upstream[i]
@@ -117,7 +128,7 @@ async def measure(binary, args, row):
 
     async with await asyncio.start_server(accept, HOST, 0, start_serving=False) as server:
         upstream_port = server.sockets[0].getsockname()[1]
-        with instance(binary, upstream_port, args.delivery) if binary else nullcontext() as proxy:
+        with instance(binary, upstream_port, args.delivery, format_config=config) if binary else nullcontext() as proxy:
             port = proxy[1] if proxy else upstream_port
             await asyncio.sleep(.15)
             async with asyncio.timeout(12), asyncio.TaskGroup() as tasks:
@@ -136,6 +147,7 @@ def main():
     p.add_argument('candidate', type=Path, nargs='?')
     p.add_argument('--delivery', choices=['retry', 'forward'], default='retry')
     p.add_argument('--ordinary', action='store_true', help='不声明要流，响应仍为 SSE')
+    p.add_argument('--format-echo', type=Path, help='用 stream-echo 核验逐块转换与收尾')
     p.add_argument('--events', type=int, default=32)
     p.add_argument('--interval-ms', type=int, default=3)
     p.add_argument('--rounds', type=int, default=6)
@@ -147,6 +159,11 @@ def main():
     if args.candidate:
         arms.append(('candidate', args.candidate.resolve()))
     hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in arms}
+    if args.format_echo:
+        if any(k.startswith('ECHO_') for k in os.environ):
+            p.error('unset format-echo fixture environment variables before measuring')
+        args.format_echo = args.format_echo.resolve()
+        hashes['format-echo'] = hashlib.sha256(args.format_echo.read_bytes()).hexdigest()
     for pair in range(1, args.rounds + 1):
         for name, binary in [('direct', None), *arms]:
             row = dict(arm=name, sha256=hashes, pair=pair, os=platform.platform(), count=args.c,

@@ -4,6 +4,7 @@
 //! 每行一个独立的历史，输出整批向 Rust 分配器申请的次数、字节与两个时点的净增量。
 //! 不含记录本身、输入和事后逐字节核验；不把申请量当驻留量，也不用插桩程序量吞吐。
 //! 追加 `-- --replay` 改量内存回放流，分开未读、首块后取消与读完三种情况。
+//! `-- --disk-replay` 则量临时文件打开之后的读取，计入 Tokio 阻塞线程的分配。
 
 use aproxy::history::{History, Part, Phase, Start};
 use base64::Engine as _;
@@ -175,8 +176,72 @@ fn replay(len: usize, capacity: usize, take: Option<usize>) {
     );
 }
 
+/// 同时只有一个读者。文件已写好并打开，测量窗口包括首次读取、Pending 后的重新轮询和
+/// 关闭清理；阻塞线程是否抢先完成会影响 Pending 次数，所以保留每轮计数，不推算固定值。
+async fn disk_replay(len: usize, cancel: bool) {
+    use aproxy::proxy::SpooledBody;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: len as u64,
+    };
+    let mut stream = body.into_stream().await.unwrap();
+    let (mut pending, mut frames, mut read) = (0usize, 0usize, 0usize);
+    let allocations = ALLOCS.load(Relaxed);
+    let reallocations = REALLOCS.load(Relaxed);
+    let requested = REQUESTED.load(Relaxed);
+    while let Some(frame) = std::future::poll_fn(|cx| {
+        let next = stream.as_mut().poll_next(cx);
+        pending += usize::from(next.is_pending());
+        next
+    })
+    .await
+    {
+        let part = frame.unwrap();
+        assert!(!part.is_empty() && part.len() <= 64 * 1024);
+        assert_eq!(part, &data[read..read + part.len()]);
+        read += part.len();
+        frames += 1;
+        if cancel {
+            break;
+        }
+    }
+    drop(stream);
+    let allocations = ALLOCS.load(Relaxed) - allocations;
+    let reallocations = REALLOCS.load(Relaxed) - reallocations;
+    let requested = REQUESTED.load(Relaxed) - requested;
+    assert!(!path.try_exists().unwrap());
+    if cancel {
+        assert!(frames == 1 && read < len);
+    } else {
+        assert_eq!(read, len);
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "bytes": len, "cancel": cancel, "verified_bytes": read, "frames": frames,
+            "pending": pending, "alloc": allocations, "realloc": reallocations, "requested": requested,
+        })
+    );
+}
+
 fn main() {
     if let Some(mode) = std::env::args().nth(1) {
+        if mode == "--disk-replay" {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            for len in [65536, 1024 * 1024 + 1, 4 * 1024 * 1024 + 8193] {
+                rt.block_on(disk_replay(len, false));
+            }
+            rt.block_on(disk_replay(1024 * 1024 + 1, true));
+            return;
+        }
         assert_eq!(mode, "--replay");
         for len in [0, 1, 8192, 8193, 315443, 1024 * 1024] {
             replay(len, len, None);

@@ -3,6 +3,8 @@
   cargo build --release --locked --no-default-features --example loadgen --example mock_upstream
   python3 scripts/bench/small.py BASE CANDIDATE --tools target/release/examples -c 4 -n 30000
 省略 CANDIDATE 可以单测基线。另加 --rate 3000 可按固定速率发出这批请求。
+另构建 --example format-echo，追加 --format response 等，测一个与代理同核的持久 worker。
+request 和 decide 只取请求摘要，response 接收完整响应。压测端与模拟上游仍共用另一个核。
 先在有内存与进程数上限的测试环境中跑低档，再逐档提高负载；不要在生产环境压测。
 """
 
@@ -64,13 +66,33 @@ def load(tool, target, count, concurrency, rate=None):
     return result
 
 
+def worker(pid, binary):
+    # 只取本轮代理直接拉起的唯一子进程。按线程读 children，检查程序、参数和进程创建时间，
+    # 中途换代不能拿新进程的低计数作差；也不通过系统进程名找测试目标。
+    children = [int(x) for file in Path(f'/proc/{pid}/task').glob('*/children')
+                for x in file.read_text().split()]
+    child, = children
+    proc = Path(f'/proc/{child}')
+    if (not (proc / 'exe').samefile(binary)
+            or (proc / 'cmdline').read_bytes().split(b'\0')[1:] != [b'digest-only', b'']):
+        raise RuntimeError('unexpected format child')
+    return child, int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[19])
+
+
 def measure(binary, args, cpus):
     proxy_cpu, tools_cpu = cpus
     os.sched_setaffinity(0, {tools_cpu})
     with mock(args.tools / 'mock_upstream') as (upstream, mock_pid):
         # 在拉起进程之前绑核，使它的运行时和子线程一开始就看到相同的 CPU 额度。
         os.sched_setaffinity(0, {proxy_cpu})
-        with instance(binary, upstream, args.delivery) if binary else nullcontext() as proxy:
+        config = ''
+        if args.format:
+            program = args.tools / 'format-echo'
+            stages = args.format.split('-')
+            config = (f'[[format]]\nname="bench"\ncommand={json.dumps(str(program), ensure_ascii=False)}\n'
+                      f'args=["digest-only"]\nstages={json.dumps(stages)}\nprocess="persistent"\n'
+                      'pool_max=1\nenv={ ECHO_DECIDE_SUCCESS="1" }\n')
+        with instance(binary, upstream, args.delivery, format_config=config) if binary else nullcontext() as proxy:
             os.sched_setaffinity(0, {tools_cpu})
             target = proxy[1] if proxy else upstream
             tool = args.tools / 'loadgen'
@@ -78,6 +100,9 @@ def measure(binary, args, cpus):
             load(tool, target, warmup, 4)
             if proxy:
                 pid = proxy[0]
+                if args.format:
+                    identity = worker(pid, program)
+                    prior_worker = counters(identity[0])
                 before = snapshot(pid)
                 first = counters(pid)
             # 两个长驻进程还活着；这段时间唯一退出并被回收的子进程是压测端。
@@ -99,6 +124,20 @@ def measure(binary, args, cpus):
                 status = Path(f'/proc/{pid}/status').read_text().splitlines()
                 result['peak_rss'] = next(int(line.split()[1]) * 1024 for line in status
                                           if line.startswith('VmHWM:'))
+                if args.format:
+                    if worker(pid, program) != identity:
+                        raise RuntimeError('format worker replaced during measurement')
+                    cost = {k: v - prior_worker[k] for k, v in counters(identity[0]).items()}
+                    # digest-only 每帧只回一行 {"v":1,"seq":N}。核对预热之后整个序号区间的
+                    # 输出量，能发现跳过响应层等静默旁路；不用每帧写观测文件干扰计时。
+                    start = warmup * len(stages) + 1
+                    frames = result['ok'] * len(stages)
+                    reply_bytes = sum(len(str(i)) + len(b'{"v":1,"seq":}\n') for i in range(start, start + frames))
+                    if cost['wchar'] != reply_bytes or cost['rchar'] <= 0:
+                        raise RuntimeError(f'expected {reply_bytes} reply bytes for {frames} frames, got {cost}')
+                    cpu = (cost['user_ticks'] + cost['system_ticks']) * 1e6 / os.sysconf('SC_CLK_TCK')
+                    result.update(worker=dict(after=snapshot(identity[0]), delta=cost, frames=frames,
+                                              cpu_us=cpu / result['ok']))
             # 计数从模拟上游直读，不给代理多加一次请求。预热跟正式负载都不应有重发。
             check = HTTPConnection(HOST, upstream, timeout=5)
             try:
@@ -121,6 +160,7 @@ def main():
     p.add_argument('-c', '--concurrency', type=int, default=4)
     p.add_argument('-n', '--requests', type=int, default=30000)
     p.add_argument('--rate', type=int)
+    p.add_argument('--format', choices=['request', 'response', 'request-decide-response'])
     p.add_argument('--rounds', type=int, default=6)
     args = p.parse_args()
     cpus = sorted(os.sched_getaffinity(0))[:2]
@@ -128,6 +168,8 @@ def main():
         p.error('requires two CPUs and positive counts')
     if args.rate is not None and args.rate < 1:
         p.error('rate must be positive')
+    if args.format and any(k.startswith('ECHO_') for k in os.environ):
+        p.error('unset format-echo fixture environment variables before measuring')
     args.tools = args.tools.resolve()
     arms = [('base', args.base.resolve())]
     if args.candidate:
@@ -135,6 +177,8 @@ def main():
     digests = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in arms}
     for tool in ('loadgen', 'mock_upstream'):
         digests[tool] = hashlib.sha256((args.tools / tool).read_bytes()).hexdigest()
+    if args.format:
+        digests['format-echo'] = hashlib.sha256((args.tools / 'format-echo').read_bytes()).hexdigest()
 
     # 直连用于判断压测端是否到顶，不是把它的耗时从每个百分位上直接相减。
     for n in range(args.rounds):
@@ -142,6 +186,8 @@ def main():
             row = dict(arm=name, pair=n+1, sha256=digests, os=platform.platform(), cpus=cpus,
                        delivery=args.delivery, count=args.requests, concurrency=args.concurrency,
                        rate=args.rate, ticks_per_sec=os.sysconf('SC_CLK_TCK'))
+            if args.format:
+                row['format'] = args.format
             try:
                 row.update(measure(binary, args, cpus))
             except Exception as e:

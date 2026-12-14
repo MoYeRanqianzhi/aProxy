@@ -91,6 +91,15 @@ def read_pairs(args):
             tool = ('small', row['concurrency'], row['rate'], row['warmup'], tuple(row['cpus']),
                     row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'],
                     'timeline' in row, 'peaks' in row)
+            if 'format' in row:
+                stages = row['format'].split('-')
+                tool += (tuple(stages), hashes['format-echo'])
+                if row['arm'] == 'direct':
+                    valid = valid and 'worker' not in row
+                else:
+                    w = row['worker']
+                    valid = (valid and w['frames'] == count * len(stages) and w['cpu_us'] >= 0
+                             and min(w['delta']['rchar'], w['delta']['wchar'], w['after']['pss']) > 0)
         if not valid:
             raise ValueError(f'line {n}: wrong binary or incomplete delivery')
         delivery = 'retry' if tool[0] in ('recovery', 'connections') else row['delivery']
@@ -159,6 +168,13 @@ def metrics(sample):
         yield 'complete/s', lambda r: r['rps']
         for key in ('cpu_us', 'loadgen_cpu_us', 'mock_cpu_us'):
             yield key + '/req', lambda r, k=key: r[k]
+        if 'format' in sample:
+            yield 'worker CPU us/req', lambda r: r['worker']['cpu_us']
+            yield 'proxy + worker CPU us/req', lambda r: r['cpu_us'] + r['worker']['cpu_us']
+            yield 'worker PSS MiB', lambda r: r['worker']['after']['pss'] / 2**20
+            yield 'proxy + worker PSS MiB', lambda r: (r['after']['pss'] + r['worker']['after']['pss']) / 2**20
+            for key in ('rchar', 'wchar', 'syscr', 'syscw'):
+                yield 'worker ' + key + '/req', lambda r, k=key: r['worker']['delta'][k] / r['ok']
         for key in ('p50', 'p95', 'p99', 'p999', 'max'):
             yield key + ' us', lambda r, k=key: r['latency_s'][k] * 1e6
         if sample['rate']:

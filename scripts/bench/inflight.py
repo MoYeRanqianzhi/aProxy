@@ -64,14 +64,14 @@ def isolated_env(home):
 
 
 @contextmanager
-def instance(binary, upstream, delivery, *, timing=None):
+def instance(binary, upstream, delivery, *, timing=None, format_config=''):
     # 每轮独立进程、独立 home；让系统选端口，从本轮登记记录取回，绝不探测或停止其他 home。
     with tempfile.TemporaryDirectory(prefix='apb-') as tmp:
         home = Path(tmp).resolve()
         env = isolated_env(home)
         config = home / 'config.toml'
         config.write_text(f'listen_addr = "{HOST}:0"\nbase_url = "http://{HOST}:{upstream}"\n'
-                          f'delivery = "{delivery}"\n', encoding='utf-8')
+                          f'delivery = "{delivery}"\n{format_config}', encoding='utf-8')
         with ExitStack() as stack:
             log = stack.enter_context((home / 'console').open('wb'))
             # 测启动时从创建进程前起算，不含临时目录、配置和日志文件的准备。

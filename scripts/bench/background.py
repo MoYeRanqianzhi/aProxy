@@ -6,10 +6,12 @@ python background.py BASE [CANDIDATE] --rounds 30
 另跑 --adopted：看护者每秒扫描，重启前先等日志确认收养了这个 PID。Linux 可另加
 --adoption-delay-ms 875，让重启靠近下一次进程退出检查，不把这段等待算进重启。若命令报旧进程
 未退而实测换代成功，保留失败行并继续核对后续轮次，整组仍以非零退出，不算提速。
+--drain-ms 1500 在 stop 时再保留一份上游请求。确认实例删除期望记录后才开始等待，
+另计上游放行到 stop 返回的间隔，以及发起 stop 到放行前服务进程的 CPU 和写入。
 """
 
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -22,9 +24,10 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 from time import perf_counter, sleep
 
+from connections import idle_counters
 from inflight import HOST, isolated_env, watchdog_pid, snapshot
 
 
@@ -32,6 +35,20 @@ class Echo(BaseHTTPRequestHandler):
     def do_POST(self):
         data = self.rfile.read(int(self.headers['content-length']))
         self.server.received.append((self.path, data))
+        if self.path == '/drain':
+            # 先收全上传才允许发 stop。实例处理非保留式 shutdown 时先删期望记录再应答，
+            # 用这个信号排除 CLI 启动耗时，也不会为确认状态另起一个干扰 CPU 计量的命令。
+            self.server.arrived.set()
+            deadline = perf_counter() + 5
+            while self.server.desired.exists():
+                if perf_counter() >= deadline:
+                    raise TimeoutError('stop did not retire the desired state')
+                sleep(.002)
+            start = perf_counter()
+            while (remaining := self.server.drain_ms / 1000 - (perf_counter() - start)) > 0:
+                sleep(remaining)
+            after, _ = idle_counters(self.server.pid)
+            self.server.drained = start, after, perf_counter()
         self.send_response_only(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
@@ -210,6 +227,17 @@ def measure(binary, workspace, server, row):
                 row['adopted_pid'] = pid
                 if row['adoption_delay_ms']:
                     sleep(row['adoption_delay_ms'] / 1000)
+        if row['drain_ms']:
+            server.desired = home / 'run' / f'{port}.restore.json'
+            if not server.desired.is_file():
+                raise RuntimeError('missing desired state before stop')
+            server.pid, server.arrived, server.drained = pid, Event(), None
+            payload = b'{"drain":"' + b'x' * 1012 + b'"}'
+            tail = stack.enter_context(closing(HTTPConnection(HOST, port, timeout=15)))
+            tail.request('POST', '/drain', payload, {'Content-Type': 'application/json', 'Connection': 'close'})
+            if not server.arrived.wait(5):
+                raise TimeoutError('upstream did not receive the last request')
+            before, _ = idle_counters(pid)
         begin = perf_counter()
         doc, end = command(binary, env, 'stop', str(port), row=row)
         timing['stop'] = end - begin
@@ -221,6 +249,20 @@ def measure(binary, workspace, server, row):
         if any((home / 'run' / f'{port}.{kind}.json').exists() for kind in ('instance', 'restore')):
             raise RuntimeError('stale instance or restore record')
         row['verified'] = 2
+        if row['drain_ms']:
+            # 连接只收 1 KiB。等进程退出再读回显，既核对完整交付，又不把读者调度延迟
+            # 加到命令耗时上。CPU 只涵盖放行之前，不能当作服务整个退出阶段的成本。
+            reply = tail.getresponse()
+            if (reply.status != 200 or reply.read() != payload or server.received != [('/drain', payload)]
+                    or server.drained is None):
+                raise ValueError('wrong, repeated or incomplete final request')
+            server.received.clear()
+            start, after, release = server.drained
+            if not begin < start < release <= end:
+                raise ValueError('stop returned before drain')
+            timing.update(retired=start - begin, released=release - begin)
+            row['draining'] = {k: after[k] - v for k, v in before.items()}
+            row['verified'] += 1
 
 
 def main():
@@ -230,7 +272,10 @@ def main():
     parser.add_argument('--rounds', type=int, default=30)
     parser.add_argument('--adopted', action='store_true')
     parser.add_argument('--adoption-delay-ms', type=int, default=0)
+    parser.add_argument('--drain-ms', type=int, default=0)
     args = parser.parse_args()
+    if not 0 <= args.drain_ms <= 8000:
+        parser.error('--drain-ms must leave time within the 10 s grace period (0..8000)')
     if args.adoption_delay_ms < 0 or (args.adoption_delay_ms and not args.adopted):
         parser.error('--adoption-delay-ms requires --adopted and a nonnegative delay')
     if args.rounds < 1 or sys.platform not in ('linux', 'win32'):
@@ -240,6 +285,7 @@ def main():
         arms.append(('candidate', args.candidate.resolve()))
     with HTTPServer((HOST, 0), Echo) as server, ExitStack() as stack:
         server.received = []
+        server.drain_ms = args.drain_ms
         thread = Thread(target=server.serve_forever)
         thread.start()
         stack.callback(thread.join)
@@ -251,7 +297,8 @@ def main():
             work[key] = stack.enter_context(workspace(binary, server, args.adopted))
         for pair in range(args.rounds + 1):
             for key, binary in arms:
-                row = dict(arm=key, sha256=hashes[key], pair=pair, os=platform.platform(), count=2,
+                row = dict(arm=key, sha256=hashes[key], pair=pair, os=platform.platform(),
+                           count=3 if args.drain_ms else 2, drain_ms=args.drain_ms,
                            delivery='retry', warmup=1, adopted=args.adopted,
                            adoption_delay_ms=args.adoption_delay_ms)
                 try:

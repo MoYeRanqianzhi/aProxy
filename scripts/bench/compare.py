@@ -37,8 +37,10 @@ def read_pairs(args, *, restart_outcomes=False):
             adopted = row['adopted']
             # 早期收养组确认后立即重启。等待不同时间会改变重启和看护者各自抢先的比例。
             delay = row.get('adoption_delay_ms', 0)
+            drain = row.get('drain_ms', 0)
             mem = 'pss' if 'pss' in row['start_memory'] else 'private_commit'
-            valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 2
+            valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == (3 if drain else 2)
+                     and type(drain) is int and 0 <= drain <= 8000
                      and row['delivery'] == 'retry' and row['warmup'] == 1
                      and row['replacement'] in ('restart', 'watchdog') and isinstance(adopted, bool)
                      and type(delay) is int and delay >= 0 and (adopted or delay == 0)
@@ -52,7 +54,15 @@ def read_pairs(args, *, restart_outcomes=False):
                 cpu = row['cli_cpu']
                 valid = (valid and set(cpu) == {'start', 'restart', 'stop'}
                          and all(isfinite(x) and x >= 0 for x in cpu.values()))
-            tool = ('background', mem, adopted, delay)
+            if drain:
+                costs = row['draining']
+                valid = (valid and 0 < t['retired'] < t['released'] <= t['stop']
+                         and t['released'] - t['retired'] >= drain / 1000
+                         and set(costs) == {'cpu_ns', 'writes', 'written'}
+                         and all(type(v) is int and v >= 0 for v in costs.values()))
+            else:
+                valid = valid and 'draining' not in row and not {'retired', 'released'}.intersection(t)
+            tool = ('background', mem, adopted, delay, drain)
         elif 'startup' in row:
             t = row['startup']
             valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 1
@@ -191,6 +201,11 @@ def metrics(sample):
         if 'cli_cpu' in sample:
             for op in ('start', 'restart', 'stop'):
                 yield op + ' CLI CPU ms', lambda r, k=op: 1000 * r['cli_cpu'][k]
+        if sample.get('drain_ms'):
+            yield 'release to stop ms', lambda r: 1000 * (r['background']['stop'] - r['background']['released'])
+            yield 'draining service CPU ms', lambda r: r['draining']['cpu_ns'] / 1e6
+            for key in ('writes', 'written'):
+                yield 'draining service ' + key, lambda r, k=key: r['draining'][k]
     elif 'startup' in sample:
         for key in ('version', 'registry', 'first', 'status', 'stop'):
             yield key + ' ms', lambda r, k=key: 1000 * r['startup'][k]

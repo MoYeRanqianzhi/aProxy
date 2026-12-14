@@ -240,16 +240,7 @@ impl SpooledBody {
         &mut self,
     ) -> std::io::Result<futures_util::stream::BoxStream<'static, std::io::Result<Bytes>>> {
         match self {
-            SpooledBody::Memory(b) => {
-                const CHUNK_SIZE: usize = 8 * 1024;
-                let b = std::mem::take(b);
-                Ok(futures_util::stream::iter(
-                    b.chunks(CHUNK_SIZE)
-                        .map(|c| Ok(b.slice_ref(c)))
-                        .collect::<Vec<_>>(),
-                )
-                .boxed())
-            }
+            SpooledBody::Memory(b) => Ok(MemorySpoolStream(std::mem::take(b)).boxed()),
             SpooledBody::Disk { path, len } => {
                 // 两次 I/O 都可能失败或被取消。直到交给流之前，仍由 SpooledBody 删文件。
                 let file = tokio::fs::File::open(&*path).await?;
@@ -263,6 +254,30 @@ impl SpooledBody {
                 .boxed())
             }
         }
+    }
+}
+
+/// 内存回放流只持有尚未发出的部分。下游要下一块时才切，不为每个 8 KiB 预先分配一个
+/// 切片描述符。切片共享整份 spool 的底层分配，最后一块直接接手剩余字节的所有权。
+pub(super) struct MemorySpoolStream(pub(super) Bytes);
+
+const MEMORY_CHUNK: usize = 8 * 1024;
+
+impl Stream for MemorySpoolStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let n = self.0.len().min(MEMORY_CHUNK);
+        Poll::Ready((n != 0).then(|| Ok(self.0.split_to(n))))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        // Stream 报的是剩余块数，不是字节数；部分消费后仍能算出精确值。
+        let frames = self.0.len().div_ceil(MEMORY_CHUNK);
+        (frames, Some(frames))
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-// ---- 流式回放零拷贝：切块必须共享原 body 的底层分配（slice_ref 引用
+// ---- 流式回放零拷贝：切块必须共享原 body 的底层分配（split_to 引用
 // 计数切片），而非 copy_from_slice 深拷贝——深拷贝会让峰值内存瞬时
 // 翻倍（50MB SSE 实测曾达 64MB）。指针区间断言：任何拷贝都会落到
 // 原分配之外的新地址 ----
@@ -36,6 +36,33 @@ async fn replay_chunks_are_zero_copy_views_of_source() {
     // 各块按序还原 == 原 body（切块只分不变）
     let reassembled: Vec<u8> = frames.into_iter().flatten().collect();
     assert_eq!(reassembled, body.as_ref());
+}
+
+/// 已经交出去的切片不能受下一次轮询影响。空流、恰好整除和多一字节的流都要在
+/// 最后一块之后直接结束，不多发一个空块；剩余块数也要随每次消费递减。
+#[tokio::test]
+async fn memory_replay_preserves_boundaries_and_remaining_count() {
+    for len in [0, 1, 8192, 8193, 16384, 16385] {
+        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let mut body = SpooledBody::Memory(data.clone());
+        let mut stream = body.into_stream().await.unwrap();
+        assert!(body.is_empty());
+        let want = data.chunks(8192);
+        let count = want.len();
+        let mut got = Vec::new();
+        for (i, original) in want.enumerate() {
+            assert_eq!(stream.size_hint(), (count - i, Some(count - i)));
+            let part = stream.next().await.unwrap().unwrap();
+            assert_eq!(part.as_ptr(), original.as_ptr());
+            assert_eq!(part.len(), original.len());
+            got.push(part);
+        }
+        assert_eq!(stream.size_hint(), (0, Some(0)));
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        assert_eq!(got.concat(), data.as_ref());
+    }
 }
 
 // ---- 保活触发：请求体顶层 "stream": true 的流式判定（只看顶层、只认字面

@@ -117,11 +117,12 @@ described in [start](start.md#options-for-start), "Reason and note".
   and keeps running. Stop it in its terminal and start it in the background to give it a record.
 - `--force` terminates the old instance immediately but keeps the record, so the watchdog and
   `restore` can still bring the instance back if the new one fails.
-- **Another process took over.** With or without `--force`, a replacement the watchdog started can
-  count as success once the old process has exited and the new one is serving at the expected
-  address with the expected launch spec. The same config path alone is not enough. If `restart`
-  reports that it found another instance after shutdown (`command_failed`, reason
-  `generation_changed`), it left that instance alone. Check `aproxy status --json` for the current
+- **Another process took over.** If the child reports that the intended address is already in use,
+  `restart` allows up to one extra second for a replacement to register. With or without `--force`,
+  the watchdog's replacement counts as success only once the old process has exited and the new one
+  is serving at the expected address with the expected launch spec. The same config path alone is
+  not enough. If `restart` reports that it found another instance after shutdown (`command_failed`,
+  reason `generation_changed`), it left that instance alone. Check `aproxy status --json` for the current
   port, instance ID and config before deciding what to do; do not retry with `--force` blindly.
 
 ### Restarting only the format programs

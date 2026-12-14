@@ -559,6 +559,93 @@ fn restart_during_upload(
     (conn, restart)
 }
 
+/// TCP 已经被按原规格拉起的进程占用，但它的登记还不可见。等竞争者确实遇到
+/// 绑定失败才发布登记，不靠两个进程的调度先后撞上这个窗口。
+#[test]
+fn restart_waits_for_registration_after_losing_the_bind_race() {
+    let h = TestHome::new();
+    let home = h.path();
+    let run = home.join("run");
+    let exe = built_exe();
+    let rt = runtime();
+    let (a, b) = (free_port(), free_port());
+    let cfg = home.join("move.toml");
+    write_cfg(&cfg, &format!("127.0.0.1:{a}"));
+    let _old = spawn_daemon_with(&h, &exe, &cfg);
+    h.stop_on_drop(a);
+    assert!(wait_daemon_ready(&rt, a, home));
+    let saved = aproxy::spec::read_restore_in(&run, &a.to_string())
+        .unwrap()
+        .unwrap();
+    let addr = format!("127.0.0.1:{b}");
+    write_cfg(&cfg, &addr);
+    let (conn, restart) = restart_during_upload(&h, a, &rt);
+
+    // 旧实例还在排空，预检已经通过。在隔离的 home 内让真正的接管者先就绪，
+    // 暂时收起它的记录，控制端点、进程身份和期望规格都由实际实例提供。
+    h.stop_on_drop(b);
+    let live = rt
+        .block_on(aproxy::spawn::spawn_from_spec(
+            home,
+            &exe,
+            &saved.spec,
+            &aproxy::spec::Launch::new("watchdog"),
+            aproxy::spawn::READY_TIMEOUT,
+        ))
+        .unwrap();
+    assert_eq!(live.instance.listen_addr, addr);
+    std::fs::remove_file(aproxy::daemon::instance_file_path_in(&run, &addr)).unwrap();
+    drop(conn);
+    let log = home.join("logs/startup.log");
+    let conflicted = wait_for(Duration::from_secs(10), || {
+        log_has(&log, &["Another program is using", &addr])
+    });
+    aproxy::daemon::write_instance_file_in(&run, &live.instance).unwrap();
+    let out = restart.join().unwrap();
+    assert!(conflicted, "{}", read_text(&log));
+    assert!(out.status.success(), "{out:?}");
+    let doc = common::output_document(&out);
+    assert_eq!(doc["results"][0]["outcome"], "restarted");
+    assert_eq!(doc["results"][0]["port"], b);
+    assert_eq!(
+        ipc_ping_in_dir(&rt, b, home).unwrap().instance,
+        live.instance
+    );
+}
+
+/// 同样是预检之后绑定失败，普通 TCP 监听器不会在本 home 发布登记。不得把端口
+/// 被占当作接管成功，也不能丢掉竞争失败的子进程留下的诊断。
+#[test]
+fn restart_keeps_the_bind_error_without_a_registered_replacement() {
+    let h = TestHome::new();
+    let home = h.path();
+    let rt = runtime();
+    let (a, b) = (free_port(), free_port());
+    let cfg = home.join("move.toml");
+    write_cfg(&cfg, &format!("127.0.0.1:{a}"));
+    let _old = spawn_daemon_with(&h, &built_exe(), &cfg);
+    h.stop_on_drop(a);
+    assert!(wait_daemon_ready(&rt, a, home));
+    let addr = format!("127.0.0.1:{b}");
+    write_cfg(&cfg, &addr);
+    let (conn, restart) = restart_during_upload(&h, a, &rt);
+    let _other = std::net::TcpListener::bind(&addr).unwrap();
+    drop(conn);
+    let out = restart.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = common::output_document(&out);
+    let error = &doc["results"][0]["error"];
+    assert_eq!(error["code"], "start_failed");
+    assert!(
+        error["details"]["startup_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().is_some_and(|s| s.contains(&addr)))
+    );
+    assert_eq!(restore_ports(home), [a.to_string()]);
+}
+
 /// 停机期间另一位启动者用同一个配置文件抢先占了新端口。它有独立生成的日志去向，
 /// 不是延续原规格的接管者。既不能报重启成功，也不能碰这个实例和它的期望记录。
 #[test]

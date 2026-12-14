@@ -14,6 +14,8 @@
 //! 就绪时，按成功处理；仅仅同端口或同配置文件不代表它就是要重启的实例。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::daemon::{self, InstanceRecord, InstanceStatus};
 use crate::spawn::{self, SpawnError};
@@ -83,8 +85,8 @@ pub enum PrecheckError {
 ///
 /// 就绪的判定按新 pid 在注册表里定位（见 [`crate::spawn`]）：restart 的用途之一就是「改了
 /// config.toml（含换端口）后让新配置生效」，新实例监听哪个端口由它读到的配置决定（实测
-/// 踩坑：改端口重启误报「未就绪」而实例已在新端口运行）。新实例提前退出时立即报告，不空等
-/// 到时限。
+/// 踩坑：改端口重启误报「未就绪」而实例已在新端口运行）。子进程提前退出时不空等到时限；
+/// 只有目标地址被抢先绑定时，才短暂等候接管者登记。
 pub async fn restart_instance(
     info: &InstanceRecord,
     mode: StopMode,
@@ -159,13 +161,31 @@ pub async fn restart_in(
                 daemon::retire_moved_port_records_in(&run_dir, &port, new_port);
                 live
             }
-            Err(error) => replacement(None)
-                .await?
-                .ok_or_else(|| RestartFailure::Start {
-                    stopped,
-                    error,
-                    config_path: spec.config_file(),
-                })?,
+            Err(error) => {
+                // 看护者拉起的实例先绑定 TCP，再建立控制端点、发布登记。竞争失败的
+                // 子进程可能先退出；只在它确认目标地址被占用时给登记留一秒窗口。
+                // 不重试启动，也不把端口被占当作接管证据。看到登记后仍须完整核验。
+                let conflict = daemon::port_of(&new_addr) != "0"
+                    && matches!(&error, SpawnError::Exited { report: Some(r), .. }
+                        if r.address_in_use(&new_addr));
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let mut interval = Duration::from_millis(4);
+                loop {
+                    if let Some(live) = replacement(None).await? {
+                        break live;
+                    }
+                    let now = Instant::now();
+                    if !conflict || now >= deadline {
+                        return Err(RestartFailure::Start {
+                            stopped,
+                            error,
+                            config_path: spec.config_file(),
+                        });
+                    }
+                    tokio::time::sleep_until((now + interval).min(deadline)).await;
+                    interval = (interval * 2).min(Duration::from_millis(100));
+                }
+            }
         }
     };
     Ok(Restarted {

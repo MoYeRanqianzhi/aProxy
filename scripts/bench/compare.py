@@ -22,7 +22,17 @@ def read_pairs(args):
             raise ValueError(f"line {n}: {row['failure']}")
         count = row['count']
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
-        if 'waves' in row:
+        if 'streams' in row:
+            streams = row['streams']
+            size = row['event_bytes'] * row['events'] + row['stop_bytes']
+            valid = (row['sha256'] == expected and len(streams) == row['verified'] == count
+                     and all(s['bytes'] == size and 0 <= s['send_first'] <= s['send_last'] <= s['last']
+                             and 0 <= s['head'] <= s['first'] <= s['event'] <= s['last']
+                             and 0 <= s['tail'] <= s['last'] and 0 <= s['max_gap'] <= s['last'] - s['event']
+                             for s in streams))
+            tool = ('streaming', row['ordinary'], row['events'], row['event_bytes'], row['stop_bytes'],
+                    row['interval_ms'])
+        elif 'waves' in row:
             waves = row['waves']
             direct = row['arm'] == 'direct'
             delay = 1 if direct else row['cooldown_s']
@@ -63,7 +73,7 @@ def read_pairs(args):
     for (_, _, _, tool), rows in groups.items():
         order = []
         for i in range(1, args.rounds + 1):
-            if tool[0] in ('small', 'connections'):
+            if tool[0] in ('small', 'connections', 'streaming'):
                 order.append((i, 'direct'))
             arms = ['base', 'candidate'] if i % 2 else ['candidate', 'base']
             order.extend((i, arm) for arm in arms)
@@ -73,7 +83,12 @@ def read_pairs(args):
 
 
 def metrics(sample):
-    if 'waves' in sample:
+    if 'streams' in sample:
+        # 候选与直连各取每轮中位数。单独列出轮内最慢一条，不拿小样本的最大值当 p99。
+        for key in ('send_first', 'send_last', 'head', 'first', 'event', 'max_gap', 'last', 'tail'):
+            yield key + ' median ms', lambda r, k=key: 1000 * median(s[k] for s in r['streams'])
+        yield 'last max ms', lambda r: 1000 * max(s['last'] for s in r['streams'])
+    elif 'waves' in sample:
         mem = 'pss' if 'pss' in sample['idle']['tools'] else 'private_commit'
         fd = 'fds' if 'fds' in sample['idle']['tools'] else 'handles'
         yield 'second wave reused', lambda r: r['waves'][1]['reused']
@@ -133,7 +148,10 @@ def main():
     for label, rows in read_pairs(args).items():
         print(*label, 'pairs:', args.rounds)
         direct = [r for r in rows if r['arm'] == 'direct']
-        if direct and 'waves' in direct[0]:
+        if direct and 'streams' in direct[0]:
+            for name, get in metrics(direct[0]):
+                print(f'direct {name}:', span([get(r) for r in direct]))
+        elif direct and 'waves' in direct[0]:
             print('direct second wave total ms:', span([1000 * r['waves'][1]['total_s'] for r in direct]))
         elif direct:
             print('direct/s:', span([r['rps'] for r in direct]), 'direct p99 us:',

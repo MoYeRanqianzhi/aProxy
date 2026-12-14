@@ -53,7 +53,19 @@ def read_pairs(args):
                      and (not direct or not any(w['reused'] for w in waves))
                      and row['cooldown'] and row['cooldown'][-1]['at_s'] >= delay
                      and (not direct or not row['cooldown'][-1]['upstream_open']))
-            tool = ('connections', row['cooldown_s'])
+            duration = row.get('idle_secs', 0)
+            for key in ('before_idle', 'after_idle'):
+                if direct or not duration:
+                    valid = valid and key not in row
+                    continue
+                window = row.get(key, {})
+                valid = (valid and window.get('seconds', 0) >= duration > 0
+                         and min(window[k] for k in ('cpu_ns', 'writes', 'written')) >= 0
+                         and window['end']['threads'] > 0)
+                if 'pss' in row['idle']['tools']:
+                    valid = (valid and window['matched'] > 0 and window['voluntary'] >= 0
+                             and min(window['retired'], window['added']) >= 0)
+            tool = ('connections', row['cooldown_s'], duration)
         elif 'cycles' in row:
             # 每轮每个成功请求必须恰好重放四次；另两个中途取消的请求只能各到上游一次。
             cycles = row['cycles']
@@ -151,6 +163,18 @@ def metrics(sample):
         for role in ('proxy', 'tools'):
             yield f'after {role} {fd}', lambda r, k=role: r['cooldown'][-1][k][fd]
             yield f'after {role} {mem} MiB', lambda r, k=role: r['cooldown'][-1][k][mem] / 2**20
+        if sample.get('idle_secs'):
+            for phase in ('before_idle', 'after_idle'):
+                yield phase + ' CPU us/s', lambda r, p=phase: r[p]['cpu_ns'] / 1000 / r[p]['seconds']
+                yield phase + ' writes', lambda r, p=phase: r[p]['writes']
+                yield phase + ' logical B written', lambda r, p=phase: r[p]['written']
+                yield f'{phase} {mem} KiB', lambda r, p=phase: r[p]['end'][mem] / 1024
+                for key in (fd, 'threads'):
+                    yield f'{phase} {key}', lambda r, p=phase, k=key: r[p]['end'][k]
+                if mem == 'pss':
+                    for key in ('matched', 'retired', 'added', 'voluntary'):
+                        yield f'{phase} {key}', lambda r, p=phase, k=key: r[p][k]
+            yield 'after idle upstream open', lambda r: r['after_idle']['upstream_open']
     elif 'cycles' in sample:
         # 独立样本是进程，不把同一个进程里同时起跑的请求当成多轮。另列最慢取消和排空。
         for key in ('retry_s', 'head_s', 'heartbeat_s'):

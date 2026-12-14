@@ -39,6 +39,23 @@ def snapshot(pid):
     return dict(private_commit=p.memory_info().private, handles=p.num_handles(), threads=p.num_threads())
 
 
+def watchdog_pid(home):
+    # 前台实例的自检也会补种看护者。只看自己这一轮的登记记录；取样前核对启动参数。
+    record = home / 'run' / 'watchdog.json'
+    if not record.exists():
+        return None
+    pid = json.loads(record.read_bytes())['pid']
+    if sys.platform == 'linux':
+        args = Path(f'/proc/{pid}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+        args = [os.fsdecode(arg) for arg in args]
+    else:
+        import psutil
+        args = psutil.Process(pid).cmdline()
+    if args[1:] != ['__watchdog', '--home', str(home)]:
+        raise RuntimeError('unexpected watchdog identity')
+    return pid
+
+
 @contextmanager
 def instance(binary, upstream, delivery):
     # 每轮独立进程、独立 home；让系统选端口，从本轮登记记录取回，绝不探测或停止其他 home。
@@ -83,6 +100,21 @@ def instance(binary, upstream, delivery):
                     if child.poll() is None:
                         child.terminate()
                         child.wait(5)
+                    # 看护者的工作目录就是 home，在 Windows 上不能趁它存活时删。只有测量结束、
+                    # 实例已退出才缩短本轮看护者的空闲期；不改测量期间的默认设置，也不按 PID 杀进程。
+                    if pid := watchdog_pid(home):
+                        if sys.platform == 'win32':
+                            import psutil
+                            guard = psutil.Process(pid)
+                        with (home / 'settings.json').open('x', encoding='utf-8') as settings:
+                            json.dump({'watchdog': {'idle_exit_secs': 1}}, settings)
+                        deadline = time.monotonic() + 75  # 下一轮 30 秒扫描确认空闲，再下一轮退出
+                        while (home / 'run' / 'watchdog.json').exists():
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError('watchdog did not retire')
+                            time.sleep(.1)
+                        if sys.platform == 'win32':
+                            guard.wait(5)
 
 
 async def message(reader):

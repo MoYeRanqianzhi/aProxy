@@ -14,13 +14,13 @@ from pathlib import Path
 import platform
 from time import perf_counter
 
-from inflight import HOST, instance, message, snapshot
+from inflight import HOST, instance, message, snapshot, watchdog_pid
 
 
 BEAT = b': keepalive\n\n'
 
 
-async def measure(binary, count, cycles):
+async def measure(binary, count, cycles, row):
     # 路径与正文都带序号。重放的每一份都核对，不能只检查最后传回客户端的结果。
     def payload(i):
         return (b'{"id":%d,"padding":"' % i).ljust(1024 * 1024, b'a') + b'"}'
@@ -111,8 +111,8 @@ async def measure(binary, count, cycles):
 
     async with await asyncio.start_server(accept, HOST, 0) as server:
         with instance(binary, server.sockets[0].getsockname()[1], 'retry') as (pid, port, home):
-            idle = snapshot(pid)
-            samples = []
+            # 末轮出错或退出失败也留下此前各轮数据做诊断；整行有 failure，不参与成功对照。
+            row.update(idle=snapshot(pid), cycles=[])
             for _ in range(cycles):
                 sent, cancelled, heads, beats, done = {}, {}, {}, {}, {}
                 attempts, waiting, closed = Counter(), {}, {}
@@ -125,14 +125,14 @@ async def measure(binary, count, cycles):
                     raise ValueError('spool or upstream connection left after disconnect')
                 if attempts != Counter({i: 5 if i < count else 1 for i in range(count + 2)}):
                     raise ValueError(f'wrong upstream counts {attempts}')
-                samples.append(dict(
+                guard = watchdog_pid(home)
+                row['cycles'].append(dict(
                     verified=count, attempts=sum(attempts.values()), head_s=list(heads.values()),
                     retry_s=[waiting[i] - sent[i] for i in range(count)],
                     heartbeat_s=[beats[i] - sent[i] for i in range(count)],
                     drain_s=max(done.values()) - max(beats.values()),
                     disconnect_s=[closed[i] - cancelled[i] for i in (count, count + 1)],
-                    settled=snapshot(pid)))
-            return dict(idle=idle, cycles=samples)
+                    settled=snapshot(pid), watchdog=snapshot(guard) if guard else None))
 
 
 def main():
@@ -153,7 +153,7 @@ def main():
         for name, path in arms:
             row = dict(arm=name, sha256=digests[name], pair=n+1, os=platform.platform(), count=args.c)
             try:
-                row.update(asyncio.run(measure(path.resolve(), args.c, args.cycles)))
+                asyncio.run(measure(path.resolve(), args.c, args.cycles, row))
             except Exception as e:
                 print(json.dumps(row | {'failure': repr(e)}), flush=True)
                 raise

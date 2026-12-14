@@ -3,7 +3,8 @@
 Python 3.11+；Linux 读 /proc，Windows 另需 psutil。两个程序均用相同参数构建：
   cargo build --release --locked --no-default-features --bin aproxy
   python scripts/bench/inflight.py BASE [CANDIDATE] -c 256 --rounds 6 > samples.jsonl
-另跑 --stream 和 --delivery forward。每行一轮的原始值；失败立即停止，不丢弃该轮。
+另跑 --stream 和 --delivery forward。--upload-prefix N 改发 1 MiB 请求，在 100 Continue 后
+只发前 N 字节再拍一次照（N 可为 0），随后仍完整上传。每行一轮；失败立即停止，不丢弃该轮。
 """
 
 import argparse
@@ -102,17 +103,20 @@ async def message(reader):
     return first, body
 
 
-async def measure(binary, count, stream, delivery):
+async def measure(binary, count, stream, delivery, upload_prefix):
     arrived, release = asyncio.Event(), asyncio.Event()
+    uploading, proceed = asyncio.Event(), asyncio.Event()
+    ready = 0
+    size = 1024 if upload_prefix is None else 1024 * 1024
     seen = set()
     kind = 'text/event-stream' if stream else 'application/json'
 
-    # 双向正文均为 1 KiB，每个连接有独立标识，错配也判失败。只切换 Accept 与响应类型。
+    # 每个连接有独立标识，错配也判失败。响应恒为 1 KiB，避免放大上行时同时改变下行。
     def payload(i, response):
         start = b'data: ' if stream and response else b''
         start += b'{"id":%d,"padding":"' % i
         end = b'"}\n\n' if stream and response else b'"}'
-        return start.ljust(1024 - len(end), b'x' if response else b'a') + end
+        return start.ljust((1024 if response else size) - len(end), b'x' if response else b'a') + end
 
     async def mock(reader, writer):
         try:
@@ -121,6 +125,7 @@ async def measure(binary, count, stream, delivery):
             if (line != f'POST /bench/{i} HTTP/1.1\r\n'.encode() or not 0 <= i < count
                     or i in seen or body != payload(i, False)):
                 raise ValueError(f'wrong or repeated request {i}')
+            del body
             seen.add(i)
             if len(seen) == count:
                 arrived.set()
@@ -132,11 +137,28 @@ async def measure(binary, count, stream, delivery):
             writer.close()
 
     async def client(i, port):
+        nonlocal ready
         reader, writer = await asyncio.open_connection(HOST, port)
         try:
-            writer.write(f'POST /bench/{i} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: {kind}\r\n'
-                         'Content-Type: application/json\r\nContent-Length: 1024\r\n'
-                         'Connection: close\r\n\r\n'.encode() + payload(i, False))
+            head = (f'POST /bench/{i} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: {kind}\r\n'
+                    f'Content-Type: application/json\r\nContent-Length: {size}\r\n'
+                    'Connection: close\r\n').encode()
+            if upload_prefix is None:
+                writer.write(head + b'\r\n' + payload(i, False))
+            else:
+                # 不靠 sleep 猜测请求是否已受理。收到 100 才算代理开始读体，这时暂停发送。
+                writer.write(head + b'Expect: 100-continue\r\n\r\n')
+                await writer.drain()
+                if (await reader.readuntil(b'\r\n\r\n')).split()[1] != b'100':
+                    raise ValueError(f'expected continue for request {i}')
+                if upload_prefix:
+                    writer.write(payload(i, False)[:upload_prefix])
+                    await writer.drain()
+                ready += 1
+                if ready == count:
+                    uploading.set()
+                await proceed.wait()
+                writer.write(payload(i, False)[upload_prefix:])
             await writer.drain()
             line, body = await message(reader)
             if line.split()[1] != b'200' or body != payload(i, True) or await reader.read(1):
@@ -153,11 +175,17 @@ async def measure(binary, count, stream, delivery):
         with instance(binary, upstream, delivery) as (pid, port, home):
             await asyncio.sleep(.15)
             idle = snapshot(pid)
+            extra = {}
             # 所有请求都到达模拟上游之后才拍照；不要把正在上传或已经完成的算作等待者。
             async with asyncio.timeout(12), asyncio.TaskGroup() as tasks:
                 await server.start_serving()
                 for i in range(count):
                     tasks.create_task(client(i, port))
+                if upload_prefix is not None:
+                    await uploading.wait()
+                    await asyncio.sleep(.15)
+                    extra['uploading'] = snapshot(pid)
+                    proceed.set()
                 await arrived.wait()
                 await asyncio.sleep(.15)
                 held = snapshot(pid)
@@ -167,7 +195,7 @@ async def measure(binary, count, stream, delivery):
             settled = snapshot(pid)
             if any(home.rglob('*.spooltmp')):
                 raise RuntimeError('leftover spool file')
-            return dict(idle=idle, held=held, settled=settled, verified=len(seen))
+            return dict(idle=idle, held=held, settled=settled, verified=len(seen), **extra)
 
 
 def main():
@@ -177,10 +205,13 @@ def main():
     parser.add_argument('-c', '--concurrency', type=int, default=128)
     parser.add_argument('--rounds', type=int, default=6)
     parser.add_argument('--stream', action='store_true')
+    parser.add_argument('--upload-prefix', type=int)
     parser.add_argument('--delivery', choices=['retry', 'forward'], default='retry')
     args = parser.parse_args()
     if args.rounds < 1 or args.concurrency < 1:
         parser.error('rounds and concurrency must be positive')
+    if args.upload_prefix is not None and not 0 <= args.upload_prefix < 1024 * 1024:
+        parser.error('upload prefix must be in [0, 1 MiB)')
     if sys.platform not in ('linux', 'win32'):
         parser.error('requires Linux /proc or Windows psutil')
     arms = [('base', args.base)]
@@ -190,9 +221,11 @@ def main():
     for n in range(args.rounds):
         for name, path in arms:
             row = dict(arm=name, sha256=digests[name], pair=n+1, os=platform.platform(),
-                       delivery=args.delivery, stream=args.stream, count=args.concurrency)
+                       delivery=args.delivery, stream=args.stream, count=args.concurrency,
+                       upload_prefix=args.upload_prefix)
             try:
-                row.update(asyncio.run(measure(path.resolve(), args.concurrency, args.stream, args.delivery)))
+                row.update(asyncio.run(measure(path.resolve(), args.concurrency, args.stream,
+                                               args.delivery, args.upload_prefix)))
             except Exception as e:
                 print(json.dumps(row | {'failure': repr(e)}), flush=True)
                 raise

@@ -6,6 +6,7 @@ use crate::{
 };
 use aproxy_envelope as wire;
 use serde_json::json;
+use std::pin::pin;
 
 /// 发往上游的最终请求。无格式程序时不创建会话状态，也不为重试复制请求体。
 pub(super) struct OutboundRequest {
@@ -364,11 +365,12 @@ impl RequestChain {
                     };
                     Ok(turn.send(frame, pool.entry.timeout_secs).await)
                 };
-                match responder
-                    .wait(exchange, None, "request format")
+                // 先结束等待并释放操作对请求的借用，再按回信更新请求。
+                let reply = responder
+                    .wait(pin!(exchange), None, "request format")
                     .await
-                    .ok_or(ChainError::Disconnected)??
-                {
+                    .ok_or(ChainError::Disconnected)??;
+                match reply {
                     Ok((reply, headers)) => {
                         let ctx = req.ctx.as_ref().expect("format context");
                         if self.stage == Stage::Request
@@ -470,10 +472,10 @@ impl RequestChain {
                                 self.body = Some(Arc::new(
                                     responder
                                         .wait(
-                                            transform::spool_request_body(
+                                            pin!(transform::spool_request_body(
                                                 bytes,
                                                 state.spool_dir.as_deref(),
-                                            ),
+                                            )),
                                             None,
                                             "format request spool",
                                         )

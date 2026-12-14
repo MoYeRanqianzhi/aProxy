@@ -389,7 +389,10 @@ pub(super) async fn committed_terminal(
             PREVIEW_BYTES
         };
         let decode = decode_for_committed_replay(raw, enc, state.spool_dir.clone(), limit);
-        match r.wait(decode, None, "decode terminal response").await {
+        match r
+            .wait(std::pin::pin!(decode), None, "decode terminal response")
+            .await
+        {
             Some(Ok(body)) => body,
             Some(Err(ReplayDecodeError::Read(error))) => {
                 replay.abort(r, &ReplayFailure::terminal(&error)).await;

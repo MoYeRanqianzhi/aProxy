@@ -168,18 +168,19 @@ pub(super) async fn read_request_body(
     mut history: Option<crate::history::BodyWriter>,
     mut digest: Option<&mut sha2::Sha256>,
 ) -> Result<(RequestBody, Option<String>), ReadBodyError> {
-    // 客户端声明了长度时按它预留（封顶到内存驻留阈值）：缓冲不必一次次翻倍搬家，读完时
-    // 容量正好等于长度——这份内存接着要与请求历史共用，多出来的容量会白白算在历史头上。
-    // 预留不超过 1 MiB，声明一个很大的长度却什么都不发的客户端占不到更多
+    // 长度声明只决定最终预留多少，不在等正文之前就分配。尤其在 Windows 上，未写入的
+    // 容量也占私有提交量；等 100 Continue 的连接不应仅凭一行头就各占去 1 MiB。
     let declared = axum::body::HttpBody::size_hint(&body).upper();
     let reserve = declared.map_or(0, |len| len.min(RESIDENT_LIMIT as u64) as usize);
     let mut body = body.into_data_stream();
     let reserve = reserve.min(limit);
-    // 进历史的请求体向历史要缓冲：大请求体溢写之前的这一段，历史那边是循环使用的
-    let mut mem: Vec<u8> = match history.as_ref() {
-        Some(history) => history.buffer(reserve),
-        None => Vec::with_capacity(reserve),
-    };
+    // Windows 即使没写满也要为整块付提交量，32 位进程的虚拟地址空间同样紧张。先收齐
+    // 目标容量的 1/16，换到大缓冲时最多搬不足 64 KiB。64 位 Linux 上未触碰的页不占
+    // 同等驻留量，反倒是攒下再拷贝的前缀会额外驻留，收到 4 KiB 就不再另攒一份。
+    let threshold = reserve.div_ceil(16);
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    let threshold = threshold.min(4096);
+    let mut mem = Vec::new();
     // 落盘状态：写句柄 + 删除责任守卫 + 已写字节数。各出错分支直接 return，
     // 守卫随之 drop 删除文件
     let mut disk: Option<(tokio::fs::File, SpoolPath, u64)> = None;
@@ -214,6 +215,18 @@ pub(super) async fn read_request_body(
                 }
             }
             None => {
+                // 首块就够大的请求仍只分配一次；短前缀和未知长度（reserve = 0）随实收量增长。
+                if mem.capacity() < reserve && mem.len() + chunk.len() >= threshold {
+                    if reserve == RESIDENT_LIMIT
+                        && let Some(writer) = history.as_ref()
+                    {
+                        let mut full = writer.buffer(reserve);
+                        full.extend_from_slice(&mem);
+                        mem = full;
+                    } else {
+                        mem.reserve_exact(reserve - mem.len());
+                    }
+                }
                 if mem.len() + chunk.len() > RESIDENT_LIMIT {
                     // 溢写决策：有目录才落盘；无目录（disk_cache 关闭/目录不可用）
                     // 继续内存缓冲（limit 语义不受影响）

@@ -552,6 +552,67 @@ fn spool_chunk_dropped_mid_disk_transition_leaves_no_file() {
     assert_eq!(count(), 0, "迁移中途被丢弃的 spool 文件必须删除");
 }
 
+/// 用确定的帧边界覆盖短前缀、取足大缓冲和溢写；真实 TCP 会合并小块，不能靠分次发送保证。
+#[tokio::test]
+async fn fragmented_upload_preserves_prefix_digest_and_history_at_the_spill_boundary() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    for (len, hinted) in [
+        (RESIDENT_LIMIT, true),
+        (RESIDENT_LIMIT + 1, true),
+        (RESIDENT_LIMIT + 1, false),
+    ] {
+        let state = AppState::new(Config {
+            spool_dir_override: Some(dir.path().into()),
+            ..Config::default()
+        });
+        let rec = state.history.begin(
+            1,
+            format!("{}-1", state.instance_id).into(),
+            crate::history::Start {
+                method: "POST",
+                path_and_query: "/",
+                headers: &HeaderMap::new(),
+                delivery: "retry",
+                phase: crate::history::Phase::ReadingBody,
+            },
+        );
+        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        // 第一块仅一字节，接着停在 64 KiB 前一字节，再跨过去。最后一块决定是否落盘。
+        let parts = [0..1, 1..65535, 65535..65537, 65537..len]
+            .map(|range| Ok::<_, std::io::Error>(data.slice(range)));
+        let body = Body::from_stream(futures_util::stream::iter(parts));
+        let body = if hinted {
+            Body::new(http_body_util::Limited::new(body, len))
+        } else {
+            body
+        };
+        let mut digest = Sha256::new();
+        let Ok((body, _)) = read_request_body(
+            body,
+            len,
+            Some(dir.path()),
+            rec.request_body(None),
+            Some(&mut digest),
+        )
+        .await
+        else {
+            panic!("a body at the configured limit must be accepted")
+        };
+        assert_eq!(digest.finalize(), Sha256::digest(&data));
+        assert_eq!(state.history.body_bytes(), len as u64);
+        match &body {
+            RequestBody::Memory(bytes) if len == RESIDENT_LIMIT => assert_eq!(bytes, &data),
+            RequestBody::Disk { path, .. } if len > RESIDENT_LIMIT => {
+                assert!(std::fs::read(path).unwrap() == data);
+            }
+            _ => panic!("wrong storage for {len} bytes"),
+        }
+        drop(body);
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+}
+
 #[test]
 fn request_body_dropped_mid_upload_leaves_no_file() {
     // 客户端上传到一半断开：hyper 直接 drop handler future，read_request_body

@@ -18,6 +18,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager, ExitStack
 
@@ -104,14 +105,27 @@ def instance(binary, upstream, delivery, *, timing=None, format_config=''):
                 try:
                     if port and child.poll() is None:
                         if timing is not None:
+                            # 不能等 stop 命令返回才查进程：那样会把客户端确认退出的延迟算成服务排空。
+                            # 另一个线程阻塞等本轮前台进程，不轮询控制端点，也不干扰它的关闭顺序。
+                            def observe_exit():
+                                child.wait()
+                                timing['exit_at'] = time.perf_counter()
+
+                            observer = threading.Thread(target=observe_exit)
+                            observer.start()
                             stopping = time.perf_counter()
                         # 计时用管道的 EOF 等待 stop 命令，避免 Unix 上 wait(timeout) 的轮询退避。
                         subprocess.run([binary, 'stop', str(port)], env=env, timeout=15,
                                        check=True, stdout=subprocess.PIPE if timing is not None else subprocess.DEVNULL)
+                        if timing is not None:
+                            timing['stop_cli'] = time.perf_counter() - stopping
+                            observer.join(5)
+                            if observer.is_alive():
+                                raise TimeoutError('foreground process still running after stop')
+                            timing['server_exit'] = timing.pop('exit_at') - stopping
+                            timing['stop'] = max(timing['stop_cli'], timing['server_exit'])
                         if child.wait(5) != 0:
                             raise RuntimeError(f'proxy exited {child.returncode}')
-                        if timing is not None:
-                            timing['stop'] = time.perf_counter() - stopping
                 finally:
                     # 只有启动没有完成或退出失败才需要兜底；句柄专属于刚才启动的前台子进程。
                     if child.poll() is None:

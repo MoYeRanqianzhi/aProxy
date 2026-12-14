@@ -27,7 +27,11 @@ def read_pairs(args):
             valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 1
                      and 0 < t['registry'] <= t['first'] and min(t['version'], t['status'], t['stop']) > 0
                      and (not row['cold'] or row['version_evicted_pages'] == row['foreground_evicted_pages'] > 0))
-            tool = ('startup', row['cold'], row['version'])
+            split = 'server_exit' in t or 'stop_cli' in t
+            if split:
+                valid = (valid and min(t.get('server_exit', 0), t.get('stop_cli', 0)) > 0
+                         and t['stop'] == max(t['server_exit'], t['stop_cli']))
+            tool = ('startup', row['cold'], row['version'], split)
         elif 'streams' in row:
             streams = row['streams']
             size = row['event_bytes'] * row['events'] + row['stop_bytes']
@@ -122,6 +126,10 @@ def metrics(sample):
     if 'startup' in sample:
         for key in ('version', 'registry', 'first', 'status', 'stop'):
             yield key + ' ms', lambda r, k=key: 1000 * r['startup'][k]
+        if 'server_exit' in sample['startup']:
+            yield 'server exit ms', lambda r: 1000 * r['startup']['server_exit']
+            yield 'stop CLI ms', lambda r: 1000 * r['startup']['stop_cli']
+            yield 'CLI after server ms', lambda r: 1000 * max(0, r['startup']['stop_cli'] - r['startup']['server_exit'])
         mem = 'pss' if 'pss' in sample['after_first'] else 'private_commit'
         yield 'after first ' + mem + ' KiB', lambda r: r['after_first'][mem] / 1024
         yield 'after first threads', lambda r: r['after_first']['threads']

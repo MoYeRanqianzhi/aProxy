@@ -4,6 +4,7 @@ python startup.py BASE [CANDIDATE] --rounds 30 [--cold] > startup.jsonl
 默认每轮先读完整个可执行文件。Linux --cold 只驱逐私有副本的文件页，分别在 --version
 和前台启动前核对；不清系统缓存，不代表系统刚开机。status 和 stop 始终是热命令。
 登记时间是轮询观测值；能服务以第一条回环请求双向核对成功为准，不重试探测。
+从发起 stop 分别测到命令返回、前台进程退出，二者都完成才算本轮停止。
 """
 
 import argparse

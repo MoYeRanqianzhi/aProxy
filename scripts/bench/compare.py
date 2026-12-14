@@ -62,8 +62,17 @@ def read_pairs(args):
                      and row['failed'] == 0 and row['ok'] == row['requests'] == count
                      and row['upstream_requests'] == count + row['warmup']
                      and row['bytes_rx_mb'] == count / 1024)
+            if 'timeline' in row:
+                points = row['timeline'] or []
+                steps = min(10, count) if row['rate'] else 0
+                valid = (valid and len(points) == steps and all(
+                    p['due'] == (i * count + steps - 1) // steps
+                    and 0 <= p['completed'] <= p['started'] <= p['due']
+                    and p['started'] - p['completed'] <= row['concurrency']
+                    for i, p in enumerate(points, 1)) and all(
+                    a[k] <= b[k] for a, b in zip(points, points[1:]) for k in ('started', 'completed')))
             tool = ('small', row['concurrency'], row['rate'], row['warmup'], tuple(row['cpus']),
-                    row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'])
+                    row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'], 'timeline' in row)
         if not valid:
             raise ValueError(f'line {n}: wrong binary or incomplete delivery')
         delivery = 'retry' if tool[0] in ('recovery', 'connections') else row['delivery']
@@ -128,6 +137,13 @@ def metrics(sample):
             yield key + ' us', lambda r, k=key: r['latency_s'][k] * 1e6
         if sample['rate']:
             yield 'dispatch lag p99 us', lambda r: r['dispatch_lag_s']['p99'] * 1e6
+        if sample.get('timeline'):
+            # 含未拿到槽的请求。各观察点的最大值不是连续时间内的精确峰值。
+            yield 'sampled max backlog', lambda r: max(p['due'] - p['completed'] for p in r['timeline'])
+            yield 'sampled max in flight', lambda r: max(p['started'] - p['completed'] for p in r['timeline'])
+            yield 'end backlog', lambda r: r['count'] - r['timeline'][-1]['completed']
+            yield 'end not started', lambda r: r['count'] - r['timeline'][-1]['started']
+            yield 'drain ms', lambda r: 1000 * max(0, r['elapsed_s'] - r['count'] / r['rate'])
         yield 'peak RSS MiB', lambda r: r['peak_rss'] / 2**20
         yield 'after PSS MiB', lambda r: r['after']['pss'] / 2**20
         for key in ('syscw', 'wchar', 'write_bytes'):

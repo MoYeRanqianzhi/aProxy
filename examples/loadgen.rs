@@ -4,7 +4,8 @@
 //! 大请求体用 Bytes 共享，流式响应逐块丢弃。客户端保留的是每次测量的时间和错误，
 //! 不随收发的正文总量增长。逐请求计时并统计延迟分位数与总吞吐。
 //! `--small` 改用 mock_upstream 的 1 KiB 回显，核对每份正文和序号；`--rate` 按固定到达率
-//! 发出 `-n` 个请求，把未能按时发出的排队时间也记入延迟，不拿降载后的低延迟当收益。
+//! 发出 `-n` 个请求，把未能按时发出的排队时间也记入延迟，并按计划窗口报告已开始和已
+//! 完成的数量，不拿降载后的低延迟或停发之后的排空当作能跟上到达率的证据。
 
 use bytes::Bytes;
 use std::{
@@ -85,6 +86,29 @@ fn build_body() -> Vec<u8> {
     b
 }
 
+/// 在计划窗口的十等分点重建进度，端点本身的到达与完成归入下段。每槽的顺序不同，
+/// 不能用汇总数组的下标当请求编号。统计在计时结束后做，不给热路径加锁或定时器。
+fn progress(
+    rate: std::num::NonZeroU32,
+    starts: &[(Duration, Duration)],
+    latency: &[Duration],
+) -> Vec<serde_json::Value> {
+    assert_eq!(starts.len(), latency.len());
+    let steps = starts.len().min(10);
+    (1..=steps)
+        .map(|i| {
+            let due = (i * starts.len()).div_ceil(steps);
+            let at = Duration::from_secs_f64(due as f64 / f64::from(rate.get()));
+            let (mut started, mut completed) = (0usize, 0usize);
+            for (&(planned, lag), &elapsed) in starts.iter().zip(latency) {
+                started += usize::from(planned + lag < at);
+                completed += usize::from(planned + elapsed < at);
+            }
+            serde_json::json!({"due": due, "started": started, "completed": completed})
+        })
+        .collect()
+}
+
 #[tokio::main]
 async fn main() {
     let args = Arc::new(parse_args());
@@ -135,7 +159,7 @@ async fn main() {
             let mut latencies = Vec::new();
             let mut bytes_rx = 0u64;
             let mut errors = Vec::new();
-            let mut dispatch_lag = Vec::new();
+            let mut starts = Vec::new();
             let mut i = slot;
             loop {
                 let t0 = if let Some(rate) = args.rate {
@@ -148,7 +172,7 @@ async fn main() {
                     if planned > Instant::now() {
                         tokio::time::sleep_until(planned.into()).await;
                     }
-                    dispatch_lag.push(planned.elapsed());
+                    starts.push((planned - t_start, planned.elapsed()));
                     planned
                 } else if deadline.map_or(i < args.requests, |end| Instant::now() < end) {
                     Instant::now()
@@ -209,23 +233,29 @@ async fn main() {
                 }
                 i += args.concurrency;
             }
-            (latencies, bytes_rx, errors, dispatch_lag)
+            (latencies, bytes_rx, errors, starts)
         }));
     }
 
     let mut all_lat = Vec::new();
     let mut total_rx = 0u64;
     let mut all_err = Vec::new();
-    let mut all_lag = Vec::new();
+    let mut starts = Vec::new();
     for h in handles {
-        let (lat, rx, err, lag) = h.await.expect("worker panic");
+        let (lat, rx, err, times) = h.await.expect("worker panic");
         all_lat.extend(lat);
         total_rx += rx;
         all_err.extend(err);
-        all_lag.extend(lag);
+        starts.extend(times);
     }
     let elapsed = t_start.elapsed();
 
+    // 失败请求没有完成耗时，不再能和计划时间一一配对。该轮保留错误，不生成虚假的进度。
+    let timeline = args
+        .rate
+        .filter(|_| all_err.is_empty())
+        .map(|rate| progress(rate, &starts, &all_lat));
+    let mut all_lag: Vec<_> = starts.into_iter().map(|(_, lag)| lag).collect();
     all_lat.sort();
     all_lag.sort_unstable();
     let pick = |samples: &[Duration], p: f64| -> f64 {
@@ -248,6 +278,7 @@ async fn main() {
             "p999": pick(&all_lat, 0.999), "max": pick(&all_lat, 1.0),
         },
         "rate": args.rate,
+        "timeline": timeline,
         "dispatch_lag_s": { "p99": pick(&all_lag, 0.99), "max": pick(&all_lag, 1.0) },
     });
     println!("{stats}");
@@ -257,4 +288,20 @@ async fn main() {
             eprintln!("  {e}");
         }
     }
+}
+
+#[test]
+fn progress_distinguishes_late_starts_from_slow_completions() {
+    // 汇总时第 3 条在第 2 条之前。第 1 条到 2 ms 整才结束，第 2 条到 3 ms 整才启动。
+    let ms = Duration::from_millis;
+    let starts = [(ms(0), ms(0)), (ms(2), ms(0)), (ms(1), ms(2))];
+    let points = progress(1000.try_into().unwrap(), &starts, &[ms(2), ms(0), ms(3)]);
+    assert_eq!(
+        points,
+        [
+            serde_json::json!({"due": 1, "started": 1, "completed": 0}),
+            serde_json::json!({"due": 2, "started": 1, "completed": 0}),
+            serde_json::json!({"due": 3, "started": 2, "completed": 2}),
+        ]
+    );
 }

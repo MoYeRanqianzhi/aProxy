@@ -598,9 +598,13 @@ pub(crate) async fn wait_for_shutdown_in(
     timeout: Duration,
     restarting: Option<&InstanceRecord>,
 ) -> ShutdownWait {
+    const DRAIN_INTERVAL: Duration = Duration::from_millis(200);
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut interval = Duration::from_millis(2);
     loop {
-        match ipc_ping_in(run_dir, port).await {
+        // shutdown 先应答再通知服务退出。紧跟着的 ping 可能碰到连接刚好断开；这里已有
+        // 整段等待的重试，单次探测不再套用普通 ping 的三次重试和固定间隔。
+        match ipc_request_in(run_dir, port, IpcOp::Ping).await {
             Err(IpcError::Unreachable(_)) => return ShutdownWait::Gone,
             Ok(live)
                 if restarting.is_some_and(|old| {
@@ -611,12 +615,16 @@ pub(crate) async fn wait_for_shutdown_in(
             {
                 return ShutdownWait::Replaced(Box::new(live));
             }
+            // 有请求在排空时维持低频探测。活动计数只决定下一次何时问，绝不证明已退出。
+            Ok(live) if live.activity.in_flight > 0 => interval = DRAIN_INTERVAL,
             _ => {}
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return ShutdownWait::TimedOut;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep_until((now + interval).min(deadline)).await;
+        interval = (interval * 4).min(DRAIN_INTERVAL);
     }
 }
 
@@ -2683,6 +2691,21 @@ mod tests {
             aproxy_ipc::client::subscribe_for_run_in(dir.path(), "busy-peer", Some(&expected))
                 .await;
         assert!(matches!(result, Err(IpcError::RunChanged)));
+        server.abort();
+    }
+
+    /// 不可信的应答也证明端点还在。经过多次探测后仍然不能报告已停止。
+    #[tokio::test]
+    async fn shutdown_wait_does_not_credit_a_wrong_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "wrong-peer";
+        assert!(wait_until_gone_in(dir.path(), port, Duration::ZERO).await);
+        let listener = imp::bind(&endpoint_for_in(dir.path(), port)).await.unwrap();
+        let mut record = sample_info(port);
+        record.pid = std::process::id() + 1;
+        let (state, _rx) = control(record);
+        let server = tokio::spawn(imp::accept_loop(listener, state));
+        assert!(!wait_until_gone_in(dir.path(), port, Duration::from_millis(25)).await);
         server.abort();
     }
 

@@ -3,6 +3,7 @@
 //! 单线程隔离历史的借入块路径：先备好 128 份记录与写者，一起喂入，再一起结束。
 //! 每行一个独立的历史，输出整批向 Rust 分配器申请的次数、字节与两个时点的净增量。
 //! 不含记录本身、输入和事后逐字节核验；不把申请量当驻留量，也不用插桩程序量吞吐。
+//! 追加 `-- --replay` 改量内存回放流，分开未读、首块后取消与读完三种情况。
 
 use aproxy::history::{History, Part, Phase, Start};
 use base64::Engine as _;
@@ -121,7 +122,75 @@ fn measure(len: usize, frame: usize) {
     );
 }
 
+/// 只测已收齐的内存体。从创建流到丢弃都在同一线程，内存流无需启动异步运行时。
+/// 不保留输入的第二个引用，否则会把第一次切片需要的共享计数提前算到测量窗口以外。
+fn replay(len: usize, capacity: usize, take: Option<usize>) {
+    use aproxy::proxy::SpooledBody;
+    use futures_util::{FutureExt as _, StreamExt as _};
+
+    let empty = live();
+    let mut data = Vec::with_capacity(capacity);
+    data.extend((0..len).map(|i| (i % 251) as u8));
+    let mut body = SpooledBody::Memory(data.into());
+    let base = body.memory_bytes().as_ptr();
+    let initial = live();
+    let allocations = ALLOCS.load(Relaxed);
+    let reallocations = REALLOCS.load(Relaxed);
+    let requested = REQUESTED.load(Relaxed);
+    let mut stream = body.into_stream().now_or_never().unwrap().unwrap();
+    let built = live() - initial;
+    assert!(body.is_empty());
+    let frames = len.div_ceil(8192);
+    let mut read = 0;
+    for i in 0..take.unwrap_or(frames) {
+        assert_eq!(stream.size_hint(), (frames - i, Some(frames - i)));
+        let part = stream.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(part.len(), (len - read).min(8192));
+        assert_eq!(part.as_ptr(), base.wrapping_add(read));
+        assert!(
+            part.iter()
+                .copied()
+                .eq((read..read + part.len()).map(|j| (j % 251) as u8))
+        );
+        read += part.len();
+    }
+    if take.is_none() {
+        assert_eq!(read, len);
+        assert_eq!(stream.size_hint(), (0, Some(0)));
+        assert!(stream.next().now_or_never().unwrap().is_none());
+    }
+    drop(stream);
+    drop(body);
+    // 取消时也要归还输入、流和所有还没发出的切片，包括尚未开始读的情况。
+    assert_eq!(live(), empty);
+    let allocations = ALLOCS.load(Relaxed) - allocations;
+    let reallocations = REALLOCS.load(Relaxed) - reallocations;
+    let requested = REQUESTED.load(Relaxed) - requested;
+    println!(
+        "{}",
+        serde_json::json!({
+            "bytes": len, "capacity": capacity, "take": take, "verified_bytes": read,
+            "alloc": allocations, "realloc": reallocations, "requested": requested, "built": built,
+        })
+    );
+}
+
 fn main() {
+    if let Some(mode) = std::env::args().nth(1) {
+        assert_eq!(mode, "--replay");
+        for len in [0, 1, 8192, 8193, 315443, 1024 * 1024] {
+            replay(len, len, None);
+        }
+        // 既测容量正好的输入，也测追加时容量长到下一档、有尾部空闲的缓冲。
+        for (len, capacity) in [(315443, 524288), (1024 * 1024, 1024 * 1024)] {
+            replay(len, capacity, Some(0));
+            replay(len, capacity, Some(1));
+            if capacity != len {
+                replay(len, capacity, None);
+            }
+        }
+        return;
+    }
     for (len, frame) in [
         (1, 1),
         (1024, 1024),

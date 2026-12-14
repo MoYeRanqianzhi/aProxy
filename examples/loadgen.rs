@@ -86,27 +86,54 @@ fn build_body() -> Vec<u8> {
     b
 }
 
-/// 在计划窗口的十等分点重建进度，端点本身的到达与完成归入下段。每槽的顺序不同，
-/// 不能用汇总数组的下标当请求编号。统计在计时结束后做，不给热路径加锁或定时器。
+/// 对已排序的进入、离开时间做一次归并。按左闭右开的占用区间计数，同一时刻释放的槽
+/// 可以立刻给下一条使用；时间分辨率内的零时长不占槽。两批事件不需要按请求一一对应。
+fn peak(entered: impl Iterator<Item = Duration>, left: &[Duration]) -> usize {
+    let (mut released, mut high) = (0, 0);
+    for (i, at) in entered.enumerate() {
+        while released < left.len() && left[released] <= at {
+            released += 1;
+        }
+        high = high.max((i + 1).saturating_sub(released));
+    }
+    high
+}
+
+/// 在计划窗口的十等分点重建进度，端点本身的到达与完成归入下段。分段之间可能积压又
+/// 排空，所以另按所有请求的时间点算峰值。统计在计时结束后做，不给热路径加锁或定时器。
 fn progress(
     rate: std::num::NonZeroU32,
     starts: &[(Duration, Duration)],
     latency: &[Duration],
-) -> Vec<serde_json::Value> {
+) -> (Vec<serde_json::Value>, serde_json::Value) {
     assert_eq!(starts.len(), latency.len());
+    // 汇总顺序是按槽，不是计划顺序。必须先用各自的计划时刻还原绝对时间，再分别排序。
+    let mut dispatch = Vec::with_capacity(starts.len());
+    let mut finish = Vec::with_capacity(starts.len());
+    for (&(planned, lag), &elapsed) in starts.iter().zip(latency) {
+        dispatch.push(planned + lag);
+        finish.push(planned + elapsed);
+    }
+    dispatch.sort_unstable();
+    finish.sort_unstable();
+    let planned = |i: usize| Duration::from_secs_f64(i as f64 / f64::from(rate.get()));
     let steps = starts.len().min(10);
-    (1..=steps)
+    let timeline = (1..=steps)
         .map(|i| {
             let due = (i * starts.len()).div_ceil(steps);
-            let at = Duration::from_secs_f64(due as f64 / f64::from(rate.get()));
-            let (mut started, mut completed) = (0usize, 0usize);
-            for (&(planned, lag), &elapsed) in starts.iter().zip(latency) {
-                started += usize::from(planned + lag < at);
-                completed += usize::from(planned + elapsed < at);
-            }
+            let at = planned(due);
+            let started = dispatch.partition_point(|&t| t < at);
+            let completed = finish.partition_point(|&t| t < at);
             serde_json::json!({"due": due, "started": started, "completed": completed})
         })
-        .collect()
+        .collect();
+    let due = (0..starts.len()).map(planned);
+    let peaks = serde_json::json!({
+        "backlog": peak(due.clone(), &finish),
+        "not_started": peak(due, &dispatch),
+        "in_flight": peak(dispatch.iter().copied(), &finish),
+    });
+    (timeline, peaks)
 }
 
 #[tokio::main]
@@ -251,10 +278,11 @@ async fn main() {
     let elapsed = t_start.elapsed();
 
     // 失败请求没有完成耗时，不再能和计划时间一一配对。该轮保留错误，不生成虚假的进度。
-    let timeline = args
+    let (timeline, peaks) = args
         .rate
         .filter(|_| all_err.is_empty())
-        .map(|rate| progress(rate, &starts, &all_lat));
+        .map(|rate| progress(rate, &starts, &all_lat))
+        .unzip();
     let mut all_lag: Vec<_> = starts.into_iter().map(|(_, lag)| lag).collect();
     all_lat.sort();
     all_lag.sort_unstable();
@@ -279,6 +307,7 @@ async fn main() {
         },
         "rate": args.rate,
         "timeline": timeline,
+        "peaks": peaks,
         "dispatch_lag_s": { "p99": pick(&all_lag, 0.99), "max": pick(&all_lag, 1.0) },
     });
     println!("{stats}");
@@ -295,7 +324,11 @@ fn progress_distinguishes_late_starts_from_slow_completions() {
     // 汇总时第 3 条在第 2 条之前。第 1 条到 2 ms 整才结束，第 2 条到 3 ms 整才启动。
     let ms = Duration::from_millis;
     let starts = [(ms(0), ms(0)), (ms(2), ms(0)), (ms(1), ms(2))];
-    let points = progress(1000.try_into().unwrap(), &starts, &[ms(2), ms(0), ms(3)]);
+    let (points, peaks) = progress(1000.try_into().unwrap(), &starts, &[ms(2), ms(0), ms(3)]);
+    assert_eq!(
+        peaks,
+        serde_json::json!({"backlog":2, "not_started":1, "in_flight":1})
+    );
     assert_eq!(
         points,
         [
@@ -303,5 +336,31 @@ fn progress_distinguishes_late_starts_from_slow_completions() {
             serde_json::json!({"due": 2, "started": 1, "completed": 0}),
             serde_json::json!({"due": 3, "started": 2, "completed": 2}),
         ]
+    );
+}
+
+#[test]
+fn progress_counts_a_burst_between_samples_without_double_counting_reused_slots() {
+    // 每十条的前四条一起拖到第 5 ms 才结束。下一批在同一刻接手这些槽。
+    let ms = Duration::from_millis;
+    let starts: Vec<_> = (0..100).map(|i| (ms(i), ms(0))).collect();
+    let latency: Vec<_> = (0..100)
+        .map(|i| {
+            ms(match i % 10 {
+                n @ 0..=3 => 5 - n,
+                4 => 0,
+                _ => 1,
+            })
+        })
+        .collect();
+    let (points, peaks) = progress(1000.try_into().unwrap(), &starts, &latency);
+    assert!(
+        points
+            .iter()
+            .all(|p| p["due"].as_u64().unwrap() - p["completed"].as_u64().unwrap() == 1)
+    );
+    assert_eq!(
+        peaks,
+        serde_json::json!({"backlog":4, "not_started":0, "in_flight":4})
     );
 }

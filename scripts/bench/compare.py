@@ -71,8 +71,20 @@ def read_pairs(args):
                     and p['started'] - p['completed'] <= row['concurrency']
                     for i, p in enumerate(points, 1)) and all(
                     a[k] <= b[k] for a, b in zip(points, points[1:]) for k in ('started', 'completed')))
+            if 'peaks' in row:
+                peaks = row['peaks']
+                if row['rate']:
+                    valid = (valid and row.get('timeline') and peaks
+                             and max(p['due'] - p['completed'] for p in points) <= peaks['backlog'] <= count
+                             and max(p['due'] - p['started'] for p in points) <= peaks['not_started'] <= peaks['backlog']
+                             and max(p['started'] - p['completed'] for p in points) <= peaks['in_flight']
+                             <= min(row['concurrency'], peaks['backlog'])
+                             and peaks['backlog'] <= peaks['not_started'] + peaks['in_flight'])
+                else:
+                    valid = valid and peaks is None
             tool = ('small', row['concurrency'], row['rate'], row['warmup'], tuple(row['cpus']),
-                    row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'], 'timeline' in row)
+                    row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'],
+                    'timeline' in row, 'peaks' in row)
         if not valid:
             raise ValueError(f'line {n}: wrong binary or incomplete delivery')
         delivery = 'retry' if tool[0] in ('recovery', 'connections') else row['delivery']
@@ -137,6 +149,9 @@ def metrics(sample):
             yield key + ' us', lambda r, k=key: r['latency_s'][k] * 1e6
         if sample['rate']:
             yield 'dispatch lag p99 us', lambda r: r['dispatch_lag_s']['p99'] * 1e6
+        if sample.get('peaks'):
+            for key in ('backlog', 'not_started', 'in_flight'):
+                yield 'peak ' + key, lambda r, k=key: r['peaks'][k]
         if sample.get('timeline'):
             # 含未拿到槽的请求。各观察点的最大值不是连续时间内的精确峰值。
             yield 'sampled max backlog', lambda r: max(p['due'] - p['completed'] for p in r['timeline'])

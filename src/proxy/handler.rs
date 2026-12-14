@@ -213,29 +213,29 @@ async fn handle(
         let join = delivery.join.get_or_insert_with(Default::default).clone();
         trace.upstream_join = Arc::downgrade(&join);
         let task_trace = trace.clone();
-        tokio::spawn(
-            async move {
-                let _join = join;
-                let mut r = Responder::keepalive(
-                    &state,
-                    resp_tx,
-                    task_trace.rec.clone(),
-                    keepalive_applies,
-                );
-                run_attempts(
-                    &state,
-                    req,
-                    pending,
-                    &path_and_query,
-                    max_spool_bytes,
-                    &mut r,
-                    task_trace,
-                )
-                .await;
-            }
-            // 后台任务的日志也挂在这个请求的 span 下，带同一个 request_id
-            .instrument(tracing::Span::current()),
-        );
+        let task = async move {
+            let _join = join;
+            let mut r =
+                Responder::keepalive(&state, resp_tx, task_trace.rec.clone(), keepalive_applies);
+            run_attempts(
+                &state,
+                req,
+                pending,
+                &path_and_query,
+                max_spool_bytes,
+                &mut r,
+                task_trace,
+            )
+            .await;
+        }
+        // 后台任务的日志也挂在这个请求的 span 下，带同一个 request_id
+        .instrument(tracing::Span::current());
+        // 当前 release 的重试任务略小于 Tokio 自动装箱的界线。64 位 Linux GNU 上，
+        // 把它和调度节点分开分配能降低并发转换后的驻留。Windows 实测多了约一次
+        // 申请，未见稳定的内存收益；其他目标也沿用运行时自己的分配策略。
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+        let task = Box::pin(task);
+        tokio::spawn(task);
         // 客户端在提交前断开时 hyper 会 drop 本 future（连同 resp_rx），后台任务经
         // resp_tx.closed() 感知并中止上游请求。Err 只在后台任务未交出响应就结束时
         // 出现（panic）——给客户端一个明确的 500 而不是让连接悬空

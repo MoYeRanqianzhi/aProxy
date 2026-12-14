@@ -22,7 +22,19 @@ def read_pairs(args):
             raise ValueError(f"line {n}: {row['failure']}")
         count = row['count']
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
-        if 'cycles' in row:
+        if 'waves' in row:
+            waves = row['waves']
+            direct = row['arm'] == 'direct'
+            delay = 1 if direct else row['cooldown_s']
+            valid = (row['sha256'] == expected
+                     and [w['verified'] for w in waves] == [count, count, min(count, 4)]
+                     and all(w['held']['upstream_open'] >= w['verified']
+                             and 0 <= w['reused'] <= w['verified'] for w in waves)
+                     and (not direct or not any(w['reused'] for w in waves))
+                     and row['cooldown'] and row['cooldown'][-1]['at_s'] >= delay
+                     and (not direct or not row['cooldown'][-1]['upstream_open']))
+            tool = ('connections', row['cooldown_s'])
+        elif 'cycles' in row:
             # 每轮每个成功请求必须恰好重放四次；另两个中途取消的请求只能各到上游一次。
             cycles = row['cycles']
             valid = (row['sha256'] == expected[row['arm']] and cycles and all(
@@ -44,14 +56,14 @@ def read_pairs(args):
                     row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'])
         if not valid:
             raise ValueError(f'line {n}: wrong binary or incomplete delivery')
-        delivery = 'retry' if 'cycles' in row else row['delivery']
+        delivery = 'retry' if tool[0] in ('recovery', 'connections') else row['delivery']
         groups[row['os'], delivery, count, tool].append(row)
     if not groups:
         raise ValueError('no samples')
     for (_, _, _, tool), rows in groups.items():
         order = []
         for i in range(1, args.rounds + 1):
-            if tool[0] == 'small':
+            if tool[0] in ('small', 'connections'):
                 order.append((i, 'direct'))
             arms = ['base', 'candidate'] if i % 2 else ['candidate', 'base']
             order.extend((i, arm) for arm in arms)
@@ -61,7 +73,18 @@ def read_pairs(args):
 
 
 def metrics(sample):
-    if 'cycles' in sample:
+    if 'waves' in sample:
+        mem = 'pss' if 'pss' in sample['idle']['tools'] else 'private_commit'
+        fd = 'fds' if 'fds' in sample['idle']['tools'] else 'handles'
+        yield 'second wave reused', lambda r: r['waves'][1]['reused']
+        yield 'second wave arrival ms', lambda r: 1000 * r['waves'][1]['arrive_s']
+        yield 'second wave total ms', lambda r: 1000 * r['waves'][1]['total_s']
+        yield 'upstream connections created', lambda r: r['cooldown'][-1]['accepted']
+        yield 'upstream still open', lambda r: r['cooldown'][-1]['upstream_open']
+        for role in ('proxy', 'tools'):
+            yield f'after {role} {fd}', lambda r, k=role: r['cooldown'][-1][k][fd]
+            yield f'after {role} {mem} MiB', lambda r, k=role: r['cooldown'][-1][k][mem] / 2**20
+    elif 'cycles' in sample:
         # 独立样本是进程，不把同一个进程里同时起跑的请求当成多轮。另列最慢取消和排空。
         for key in ('retry_s', 'head_s', 'heartbeat_s'):
             yield key[:-2] + ' median ms', lambda r, k=key: 1000 * median(
@@ -110,7 +133,9 @@ def main():
     for label, rows in read_pairs(args).items():
         print(*label, 'pairs:', args.rounds)
         direct = [r for r in rows if r['arm'] == 'direct']
-        if direct:
+        if direct and 'waves' in direct[0]:
+            print('direct second wave total ms:', span([1000 * r['waves'][1]['total_s'] for r in direct]))
+        elif direct:
             print('direct/s:', span([r['rps'] for r in direct]), 'direct p99 us:',
                   span([r['latency_s']['p99'] * 1e6 for r in direct]))
         for name, get in metrics(rows[0]):

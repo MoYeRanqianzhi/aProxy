@@ -1,0 +1,105 @@
+"""核对交替测量的 JSONL 并按负载分组。例：python compare.py samples.jsonl BASE CANDIDATE
+
+--rounds 指预定的对数，包括第一次和最后一次；测量中断、失败、交付数不符或版本混杂都不能
+只取成功的部分。输出各版本中位数和范围，以及每对先算变化率、再取中位数和范围的结果。
+"""
+
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+from pathlib import Path
+from statistics import median
+
+
+def read_pairs(args):
+    expected = {name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()
+                for name in ('base', 'candidate')}
+    groups = defaultdict(list)
+    for n, line in enumerate(args.samples.read_text(encoding='utf-8-sig').splitlines(), 1):
+        row = json.loads(line)
+        if 'failure' in row:
+            raise ValueError(f"line {n}: {row['failure']}")
+        count = row['count']
+        # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
+        if 'verified' in row:
+            valid = row['verified'] == count and row['sha256'] == expected[row['arm']]
+            tool = ('inflight', row['stream'], row.get('upload_prefix'))
+        else:
+            hashes = row['sha256']
+            valid = (all(hashes[k] == v for k, v in expected.items())
+                     and row['failed'] == 0 and row['ok'] == row['requests'] == count
+                     and row['upstream_requests'] == count + row['warmup']
+                     and row['bytes_rx_mb'] == count / 1024)
+            tool = ('small', row['concurrency'], row['rate'], row['warmup'], tuple(row['cpus']),
+                    row['ticks_per_sec'], hashes['mock_upstream'], hashes['loadgen'])
+        if not valid:
+            raise ValueError(f'line {n}: wrong binary or incomplete delivery')
+        groups[row['os'], row['delivery'], count, tool].append(row)
+    if not groups:
+        raise ValueError('no samples')
+    for (_, _, _, tool), rows in groups.items():
+        order = []
+        for i in range(1, args.rounds + 1):
+            if tool[0] == 'small':
+                order.append((i, 'direct'))
+            arms = ['base', 'candidate'] if i % 2 else ['candidate', 'base']
+            order.extend((i, arm) for arm in arms)
+        if [(r['pair'], r['arm']) for r in rows] != order:
+            raise ValueError(f'expected {args.rounds} alternating pairs for {tool}, check order and gaps')
+    return groups
+
+
+def metrics(sample):
+    if 'verified' in sample:
+        mem = 'pss' if 'pss' in sample['idle'] else 'private_commit'
+        fd = 'fds' if 'fds' in sample['idle'] else 'handles'
+        if 'uploading' in sample:
+            yield f'upload {mem} - idle KiB', lambda r: (r['uploading'][mem] - r['idle'][mem]) / 1024
+        yield f'held {mem} - idle KiB', lambda r: (r['held'][mem] - r['idle'][mem]) / 1024
+        yield f'held {mem} MiB', lambda r: r['held'][mem] / 2**20
+        yield f'settled {mem} MiB', lambda r: r['settled'][mem] / 2**20
+        yield f'settled {fd} - idle', lambda r: r['settled'][fd] - r['idle'][fd]
+    else:
+        yield 'complete/s', lambda r: r['rps']
+        for key in ('cpu_us', 'loadgen_cpu_us', 'mock_cpu_us'):
+            yield key + '/req', lambda r, k=key: r[k]
+        for key in ('p50', 'p95', 'p99', 'p999', 'max'):
+            yield key + ' us', lambda r, k=key: r['latency_s'][k] * 1e6
+        if sample['rate']:
+            yield 'dispatch lag p99 us', lambda r: r['dispatch_lag_s']['p99'] * 1e6
+        yield 'peak RSS MiB', lambda r: r['peak_rss'] / 2**20
+        yield 'after PSS MiB', lambda r: r['after']['pss'] / 2**20
+        for key in ('syscw', 'wchar', 'write_bytes'):
+            yield key + '/req', lambda r, k=key: r['delta'][k] / r['ok']
+
+
+def span(values):
+    return f'{median(values):.2f} [{min(values):.2f}, {max(values):.2f}]'
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('samples', type=Path)
+    p.add_argument('base', type=Path)
+    p.add_argument('candidate', type=Path)
+    p.add_argument('--rounds', type=int, default=6)
+    args = p.parse_args()
+    for label, rows in read_pairs(args).items():
+        print(*label, 'pairs:', args.rounds)
+        direct = [r for r in rows if r['arm'] == 'direct']
+        if direct:
+            print('direct/s:', span([r['rps'] for r in direct]), 'direct p99 us:',
+                  span([r['latency_s']['p99'] * 1e6 for r in direct]))
+        for name, get in metrics(rows[0]):
+            a, b = ([get(r) for r in rows if r['arm'] == arm] for arm in ('base', 'candidate'))
+            # 基数含零或负数时百分比无意义，报告原单位的配对差值，不跳过这样的样本。
+            if min(a) > 0:
+                change = span([100 * (y / x - 1) for x, y in zip(a, b)]) + '%'
+            else:
+                change = span([y - x for x, y in zip(a, b)])
+            print(f'{name}: {span(a)} -> {span(b)}; delta {change}')
+
+
+if __name__ == '__main__':
+    main()

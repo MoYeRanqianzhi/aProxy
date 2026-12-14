@@ -23,7 +23,25 @@ def read_pairs(args):
             raise ValueError(f"line {n}: {row['failure']}")
         count = row['count']
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
-        if 'startup' in row:
+        if 'background' in row:
+            t = row['background']
+            old, new = row['runs']
+            adopted = row['adopted']
+            mem = 'pss' if 'pss' in row['start_memory'] else 'private_commit'
+            valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 2
+                     and row['delivery'] == 'retry' and row['warmup'] == 1
+                     and row['replacement'] in ('restart', 'watchdog') and isinstance(adopted, bool)
+                     and old[1] != new[1] and all(pid > 0 and run for pid, run in (old, new))
+                     and (row.get('adopted_pid') == old[0] if adopted else 'adopted_pid' not in row)
+                     and all(0 < t[op] <= t[op + '_first'] and 0 < row[op + '_memory'][mem] < float('inf')
+                             for op in ('start', 'restart'))
+                     and 0 < t['stop'] <= t['stopped'] and all(map(isfinite, t.values())))
+            if mem == 'pss':
+                cpu = row['cli_cpu']
+                valid = (valid and set(cpu) == {'start', 'restart', 'stop'}
+                         and all(isfinite(x) and x >= 0 for x in cpu.values()))
+            tool = ('background', mem, adopted)
+        elif 'startup' in row:
             t = row['startup']
             valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 1
                      and 0 < t['registry'] <= t['first'] and min(t['version'], t['status'], t['stop']) > 0
@@ -147,7 +165,16 @@ def read_pairs(args):
 
 
 def metrics(sample):
-    if 'startup' in sample:
+    if 'background' in sample:
+        for key in ('start', 'start_first', 'restart', 'restart_first', 'stop', 'stopped'):
+            yield key + ' ms', lambda r, k=key: 1000 * r['background'][k]
+        mem = 'pss' if 'pss' in sample['start_memory'] else 'private_commit'
+        for op in ('start', 'restart'):
+            yield op + ' ' + mem + ' KiB', lambda r, k=op: r[k + '_memory'][mem] / 1024
+        if 'cli_cpu' in sample:
+            for op in ('start', 'restart', 'stop'):
+                yield op + ' CLI CPU ms', lambda r, k=op: 1000 * r['cli_cpu'][k]
+    elif 'startup' in sample:
         for key in ('version', 'registry', 'first', 'status', 'stop'):
             yield key + ' ms', lambda r, k=key: 1000 * r['startup'][k]
         if 'server_exit' in sample['startup']:

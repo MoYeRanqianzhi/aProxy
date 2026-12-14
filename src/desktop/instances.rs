@@ -472,6 +472,7 @@ impl InstanceOps for DesktopHome {
             .await
             .map_err(|err| match err {
                 restart::RestartFailure::Stop(e) => stop_error(r.port, e),
+                restart::RestartFailure::UnconfirmedReplacement => Fault::DesktopChanged {},
                 restart::RestartFailure::Start { error, .. } => start_error(error, true),
                 restart::RestartFailure::Starting => Fault::DesktopBusy {},
                 restart::RestartFailure::Unsupported => Fault::DesktopNoSpec { port: r.port },

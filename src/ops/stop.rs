@@ -109,6 +109,20 @@ pub async fn stop_in(
     intent: Intent,
     authority: Authority,
 ) -> Result<Stopped, StopFailure> {
+    stop_and_observe_in(home, info, mode, intent, authority)
+        .await
+        .map(|(stopped, _)| stopped)
+}
+
+/// 等旧实例停止时，只有已送达的重启请求才可能同时看到接管者。把它与停机结果一起
+/// 返回，避免丢掉已经确认的对端身份后，又凭端口认领别的实例或重复启动。
+pub(super) async fn stop_and_observe_in(
+    home: &std::path::Path,
+    info: &InstanceRecord,
+    mode: StopMode,
+    intent: Intent,
+    authority: Authority,
+) -> Result<(Stopped, Option<Box<daemon::InstanceStatus>>), StopFailure> {
     let port = daemon::port_of(&info.listen_addr).to_string();
     let run_dir = home.join("run");
     match mode {
@@ -151,7 +165,7 @@ pub async fn stop_in(
         // 删掉记录——看护者被死亡事件即时唤醒，终止之后再删必然与它赛跑。终止失败（身份
         // 核验不过、无权限）时原样放回，实例照旧受崩溃恢复保护。
         // restart 的强制终止不删：调用方接着用这份记录拉起新实例；看护者抢先拉起的话，
-        // 两边拉的是同一份规格，由调用方按「端口已被同一配置的实例占着」收敛。
+        // 由重启方核验接管者是否按原规格就绪。
         StopMode::Force => {
             if authority == Authority::Observed {
                 match daemon::ipc_probe_in(&run_dir, &port).await {
@@ -188,7 +202,7 @@ pub async fn stop_in(
                             std::fs::remove_file(daemon::instance_file_path_in(&run_dir, &port));
                         crate::watchdog::remove_heartbeat_file(&run_dir, &port);
                     }
-                    Ok(Stopped::Forced)
+                    Ok((Stopped::Forced, None))
                 }
                 Err(error) => {
                     let restore_error = saved
@@ -219,13 +233,14 @@ async fn settle_graceful(
     port: &str,
     intent: Intent,
     sent: Result<(), daemon::IpcError>,
-) -> Result<Stopped, StopFailure> {
+) -> Result<(Stopped, Option<Box<daemon::InstanceStatus>>), StopFailure> {
     match sent {
         Ok(()) => {
-            if daemon::wait_until_gone_in(run_dir, port, GRACEFUL_WAIT).await {
-                Ok(Stopped::Graceful)
-            } else {
-                Err(StopFailure::StillRunning)
+            let restarting = (intent == Intent::Restart).then_some(info);
+            match daemon::wait_for_shutdown_in(run_dir, port, GRACEFUL_WAIT, restarting).await {
+                daemon::ShutdownWait::Gone => Ok((Stopped::Graceful, None)),
+                daemon::ShutdownWait::Replaced(live) => Ok((Stopped::Graceful, Some(live))),
+                daemon::ShutdownWait::TimedOut => Err(StopFailure::StillRunning),
             }
         }
         Err(e) => match record_identity(info.pid, &info.start) {
@@ -234,7 +249,7 @@ async fn settle_graceful(
                 if intent == Intent::Stop {
                     crate::spec::remove_restore_in(run_dir, port);
                 }
-                Ok(Stopped::AlreadyGone)
+                Ok((Stopped::AlreadyGone, None))
             }
             RecordIdentity::Alive => Err(StopFailure::Unresponsive { error: e }),
         },
@@ -286,7 +301,7 @@ pub async fn stop_if_idle(info: &InstanceRecord, idle_secs: u64) -> Result<IdleS
     };
     settle_graceful(info, &run_dir, &port, Intent::Stop, sent)
         .await
-        .map(IdleStop::Stopped)
+        .map(|(stopped, _)| IdleStop::Stopped(stopped))
 }
 
 /// 发 shutdown。要留着期望状态记录（[`Intent::Restart`]）时先看实例认不认 `keep_restore`：

@@ -107,8 +107,8 @@ described in [start](start.md#options-for-start), "Reason and note".
 - With several targets (`all`, `idle`) a failing instance is skipped, the rest are restarted, and a
   summary follows; the exit code is 5 when some were restarted, and the failure's own code (usually
   1) when none were. Hung instances that `all` cannot reach without `--force` count as failed.
-- The new instance runs the binary you invoked `aproxy` from, so `restart` also moves an instance
-  to that binary's version.
+- When `restart` launches the replacement itself, it uses the binary you invoked. The watchdog can
+  get there first, so check `aproxy status --json` for the running version if the version matters.
 - The config path (or the absence of one), the override flags, the pinned port, the launch-time
   proxy environment and `PATH`, and the log path all come from the instance's desired-state record.
   An instance without a record cannot be restarted this way: a `--foreground` instance is refused
@@ -116,9 +116,13 @@ described in [start](start.md#options-for-start), "Reason and note".
   `Port <port> was not restarted: there is no desired-state record for this instance, so aProxy cannot restart it automatically. To restart a foreground instance, stop it and start it again yourself. The old instance is still running.`
   and keeps running. Stop it in its terminal and start it in the background to give it a record.
 - `--force` terminates the old instance immediately but keeps the record, so the watchdog and
-  `restore` can still bring the instance back if the new one fails. The watchdog may respawn it
-  first; both use the same launch spec, and a new instance that finds the port already taken by the
-  same config is treated as a success.
+  `restore` can still bring the instance back if the new one fails.
+- **Another process took over.** With or without `--force`, a replacement the watchdog started can
+  count as success once the old process has exited and the new one is serving at the expected
+  address with the expected launch spec. The same config path alone is not enough. If `restart`
+  reports that it found another instance after shutdown (`command_failed`, reason
+  `generation_changed`), it left that instance alone. Check `aproxy status --json` for the current
+  port, instance ID and config before deciding what to do; do not retry with `--force` blindly.
 
 ### Restarting only the format programs
 

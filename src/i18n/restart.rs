@@ -17,6 +17,10 @@ message!(precheck_state(), en: "preflight failed; the old instance is still runn
 
 message!(changed_state(), en: "The current instance was not stopped.", zh: "当前实例未停止。");
 
+message!(unconfirmed_state(), en: "Could not confirm the replacement; the other instance was left alone.", zh: "无法确认接管者，未操作其他实例。");
+
+message!(unconfirmed(port: &str), en: "Restart of port {port} could not be confirmed: another instance was found after shutdown. It was left alone. Check aproxy status.", zh: "端口 {port} 停机后发现了其他实例，无法确认重启成功。未操作其他实例，请用 aproxy status 查看。");
+
 message!(stop_state(), en: "stop not confirmed; no new instance was started", zh: "停止未确认，未启动新实例");
 
 message!(start_state(), en: "the old instance stopped and its replacement is not ready; service is interrupted", zh: "旧实例已停止、新实例未就绪，服务已中断");

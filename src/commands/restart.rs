@@ -160,6 +160,9 @@ pub(crate) async fn handle_restart_cmd(
                         restart_text::changed_state(current())
                     }
                     RestartFailure::Stop(_) => restart_text::stop_state(current()),
+                    RestartFailure::UnconfirmedReplacement => {
+                        restart_text::unconfirmed_state(current())
+                    }
                     RestartFailure::Start { .. } => restart_text::start_state(current()),
                 };
                 let failure = restart_failure(info, &port, failure, json);
@@ -301,6 +304,11 @@ fn restart_failure(
         RestartFailure::Stop(stop @ StopFailure::GenerationChanged) => stop_failure(info, &stop),
         RestartFailure::Stop(stop) => stop_failure(info, &stop)
             .context(|lang, cause| restart_text::stop_failed(lang, port, cause)),
+        RestartFailure::UnconfirmedReplacement => Failure::rendered(
+            "command_failed",
+            |lang| restart_text::unconfirmed(lang, port),
+            json!({"port": port_value(port), "reason": "generation_changed"}),
+        ),
         RestartFailure::Start {
             stopped,
             error,

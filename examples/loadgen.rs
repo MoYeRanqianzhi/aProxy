@@ -1,9 +1,10 @@
 //! 压测客户端：向 aproxy 打 N 路并发流式请求，全部接收至结束（流式丢弃），
 //! 输出吞吐/延迟/错误统计。
 //!
-//! 设计要点：请求体一份（Arc<Vec<u8>>，reqwest body 用 Bytes 零拷贝共享），
-//! N 个并发共享同一份——压测中内存研究对象只有 aproxy，客户端自身内存
-//! 恒定。逐请求计时并统计 P50/P99 与总吞吐。
+//! 大请求体用 Bytes 共享，流式响应逐块丢弃。客户端保留的是每次测量的时间和错误，
+//! 不随收发的正文总量增长。逐请求计时并统计延迟分位数与总吞吐。
+//! `--small` 改用 mock_upstream 的 1 KiB 回显，核对每份正文和序号；`--rate` 按固定到达率
+//! 发出 `-n` 个请求，把未能按时发出的排队时间也记入延迟，不拿降载后的低延迟当收益。
 
 use bytes::Bytes;
 use std::{
@@ -20,6 +21,8 @@ struct Args {
     duration: Option<Duration>,
     timeout: Duration,
     query: String,
+    small: bool,
+    rate: Option<std::num::NonZeroU32>,
 }
 
 fn parse_args() -> Args {
@@ -30,6 +33,8 @@ fn parse_args() -> Args {
         duration: None,
         timeout: Duration::from_secs(600),
         query: String::new(),
+        small: false,
+        rate: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -47,9 +52,20 @@ fn parse_args() -> Args {
                 a.timeout = Duration::from_secs(val().parse().expect("expected integer seconds"))
             }
             "--query" => a.query = val(),
+            "--small" => a.small = true,
+            "--rate" => a.rate = Some(val().parse().expect("--rate 需正整数")),
             other => panic!("未知参数: {other}"),
         }
     }
+    assert!(a.concurrency > 0, "-c 需正整数");
+    assert!(
+        a.rate.is_none() || a.duration.is_none(),
+        "--rate 配合 -n 使用，不能同时指定 --duration-secs"
+    );
+    assert!(
+        !a.small || a.query.is_empty(),
+        "--small 是固定负载，不接受 --query"
+    );
     a
 }
 
@@ -72,7 +88,14 @@ fn build_body() -> Vec<u8> {
 #[tokio::main]
 async fn main() {
     let args = Arc::new(parse_args());
-    let body = Arc::new(Bytes::from(build_body()));
+    let body = Arc::new(if args.small {
+        let mut json = b"{\"padding\":\"".to_vec();
+        json.resize(1022, b'a');
+        json.extend_from_slice(b"\"}");
+        Bytes::from(json)
+    } else {
+        Bytes::from(build_body())
+    });
     eprintln!(
         "loadgen: target={} c={} {} body={} KiB query='{}'",
         args.target,
@@ -91,15 +114,19 @@ async fn main() {
         .expect("构建 client");
 
     // 每槽串行领请求，直到领完
-    let url = format!(
-        "{}/v1/messages?stream=true{}",
-        args.target.trim_end_matches('/'),
-        args.query
-    );
+    let target = args.target.trim_end_matches('/');
+    let url = if args.small {
+        format!("{target}/bench/echo")
+    } else {
+        format!("{target}/v1/messages?stream=true{}", args.query)
+    };
     let mut handles = Vec::with_capacity(args.concurrency);
     let t_start = Instant::now();
     let deadline = args.duration.map(|d| t_start + d);
+    // 固定到达率时，空下来的槽领取下一个计划时间；不能让某一条慢连接卡住分给它的后续请求。
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for slot in 0..args.concurrency {
+        let next = next.clone();
         let client = client.clone();
         let url = url.clone();
         let body = body.clone();
@@ -108,14 +135,35 @@ async fn main() {
             let mut latencies = Vec::new();
             let mut bytes_rx = 0u64;
             let mut errors = Vec::new();
+            let mut dispatch_lag = Vec::new();
             let mut i = slot;
-            while deadline.map_or(i < args.requests, |end| Instant::now() < end) {
-                let t0 = Instant::now();
+            loop {
+                let t0 = if let Some(rate) = args.rate {
+                    i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= args.requests {
+                        break;
+                    }
+                    let planned =
+                        t_start + Duration::from_secs_f64(i as f64 / f64::from(rate.get()));
+                    if planned > Instant::now() {
+                        tokio::time::sleep_until(planned.into()).await;
+                    }
+                    dispatch_lag.push(planned.elapsed());
+                    planned
+                } else if deadline.map_or(i < args.requests, |end| Instant::now() < end) {
+                    Instant::now()
+                } else {
+                    break;
+                };
                 let req = client
                     .post(&url)
                     .header("content-type", "application/json")
-                    .header("accept", "text/event-stream")
                     .body(reqwest::Body::from(Bytes::clone(&body)));
+                let id = args.small.then(|| i.to_string());
+                let req = match &id {
+                    Some(id) => req.header("x-bench-id", id),
+                    None => req.header("accept", "text/event-stream"),
+                };
                 match req.send().await {
                     Ok(resp) => {
                         if !resp.status().is_success() {
@@ -124,6 +172,20 @@ async fn main() {
                                 t0.elapsed().as_millis(),
                                 resp.status()
                             ));
+                        } else if let Some(id) = id {
+                            // 只对有界的小请求合并接收；序号防止两份相同的正文掩盖交付错配。
+                            let matched = resp.status() == 200
+                                && resp
+                                    .headers()
+                                    .get("x-bench-id")
+                                    .is_some_and(|value| value.as_bytes() == id.as_bytes());
+                            match resp.bytes().await {
+                                Ok(bytes) if matched && bytes == *body => {
+                                    bytes_rx += bytes.len() as u64;
+                                    latencies.push(t0.elapsed());
+                                }
+                                _ => errors.push(format!("invalid echo for request {id}")),
+                            }
                         } else {
                             // 流式接收至结束：内存恒定（逐 chunk 丢弃），计入总接收量
                             let mut resp = resp;
@@ -147,27 +209,30 @@ async fn main() {
                 }
                 i += args.concurrency;
             }
-            (latencies, bytes_rx, errors)
+            (latencies, bytes_rx, errors, dispatch_lag)
         }));
     }
 
     let mut all_lat = Vec::new();
     let mut total_rx = 0u64;
     let mut all_err = Vec::new();
+    let mut all_lag = Vec::new();
     for h in handles {
-        let (lat, rx, err) = h.await.expect("worker panic");
+        let (lat, rx, err, lag) = h.await.expect("worker panic");
         all_lat.extend(lat);
         total_rx += rx;
         all_err.extend(err);
+        all_lag.extend(lag);
     }
     let elapsed = t_start.elapsed();
 
     all_lat.sort();
-    let pick = |p: f64| -> f64 {
-        if all_lat.is_empty() {
+    all_lag.sort_unstable();
+    let pick = |samples: &[Duration], p: f64| -> f64 {
+        if samples.is_empty() {
             return 0.0;
         }
-        all_lat[((all_lat.len() as f64 - 1.0) * p).round() as usize].as_secs_f64()
+        samples[((samples.len() as f64 - 1.0) * p).round() as usize].as_secs_f64()
     };
     let stats = serde_json::json!({
         "concurrency": args.concurrency,
@@ -178,7 +243,12 @@ async fn main() {
         "failed": all_err.len(),
         "bytes_rx_mb": total_rx as f64 / 1024.0 / 1024.0,
         "throughput_mb_s": total_rx as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64(),
-        "latency_s": { "p50": pick(0.50), "p99": pick(0.99), "max": pick(1.0) },
+        "latency_s": {
+            "p50": pick(&all_lat, 0.5), "p95": pick(&all_lat, 0.95), "p99": pick(&all_lat, 0.99),
+            "p999": pick(&all_lat, 0.999), "max": pick(&all_lat, 1.0),
+        },
+        "rate": args.rate,
+        "dispatch_lag_s": { "p99": pick(&all_lag, 0.99), "max": pick(&all_lag, 1.0) },
     });
     println!("{stats}");
     if !all_err.is_empty() {

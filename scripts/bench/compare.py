@@ -2,6 +2,8 @@
 
 --rounds 指预定的对数，包括第一次和最后一次；测量中断、失败、交付数不符或版本混杂都不能
 只取成功的部分。输出各版本中位数和范围，以及每对先算变化率、再取中位数和范围的结果。
+--restart-outcomes 单独统计 background.py --adopted 的重启结果。仅在换代、两次回显和
+回收都核实之后才计入 still_running 误报；不计算性能变化，不把失败从耗时中扣掉。
 """
 
 import argparse
@@ -13,13 +15,19 @@ from pathlib import Path
 from statistics import median
 
 
-def read_pairs(args):
+def read_pairs(args, *, restart_outcomes=False):
+    if args.rounds < 1:
+        raise ValueError('positive rounds required')
     expected = {name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()
                 for name in ('base', 'candidate')}
     groups = defaultdict(list)
     for n, line in enumerate(args.samples.read_text(encoding='utf-8-sig').splitlines(), 1):
         row = json.loads(line)
-        if 'failure' in row:
+        if restart_outcomes and ('background' not in row or row.get('adopted') is not True):
+            raise ValueError(f'line {n}: expected an adopted restart')
+        if 'failure' in row and not (restart_outcomes
+                                     and row['failure'] == 'restart: stop_failed/still_running'
+                                     and row.get('replacement') == 'watchdog'):
             raise ValueError(f"line {n}: {row['failure']}")
         count = row['count']
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
@@ -34,7 +42,8 @@ def read_pairs(args):
                      and row['delivery'] == 'retry' and row['warmup'] == 1
                      and row['replacement'] in ('restart', 'watchdog') and isinstance(adopted, bool)
                      and type(delay) is int and delay >= 0 and (adopted or delay == 0)
-                     and old[1] != new[1] and all(pid > 0 and run for pid, run in (old, new))
+                     and old[1] != new[1] and all(type(pid) is int and pid > 0 and isinstance(run, str)
+                                                  and run for pid, run in (old, new))
                      and (row.get('adopted_pid') == old[0] if adopted else 'adopted_pid' not in row)
                      and all(0 < t[op] <= t[op + '_first'] and 0 < row[op + '_memory'][mem] < float('inf')
                              for op in ('start', 'restart'))
@@ -157,6 +166,11 @@ def read_pairs(args):
         raise ValueError('no samples')
     for (_, _, _, tool), rows in groups.items():
         order = []
+        if restart_outcomes:
+            # 第 0 对只保留失败臂，仍须在第 1 对之前、每臂至多一次且基线在前。
+            for arm in ('base', 'candidate'):
+                if any(r['pair'] == 0 and r['arm'] == arm and 'failure' in r for r in rows):
+                    order.append((0, arm))
         for i in range(1, args.rounds + 1):
             if tool[0] in ('small', 'connections', 'streaming'):
                 order.append((i, 'direct'))
@@ -283,9 +297,20 @@ def main():
     p.add_argument('base', type=Path)
     p.add_argument('candidate', type=Path)
     p.add_argument('--rounds', type=int, default=6)
+    p.add_argument('--restart-outcomes', action='store_true')
     args = p.parse_args()
-    for label, rows in read_pairs(args).items():
+    for label, rows in read_pairs(args, restart_outcomes=args.restart_outcomes).items():
         print(*label, 'pairs:', args.rounds)
+        if args.restart_outcomes:
+            for arm in ('base', 'candidate'):
+                measured = [r for r in rows if r['arm'] == arm and r['pair']]
+                warm = sum(r['arm'] == arm and not r['pair'] for r in rows)
+                failed = sum('failure' in r for r in measured)
+                adopted = sum(r['replacement'] == 'watchdog' for r in measured)
+                elapsed = span([1000 * r['background']['restart'] for r in measured])
+                print(f'{arm}: {failed}/{len(measured)} failed, watchdog took over {adopted}, '
+                      f'warm-up failures {warm}; restart ms incl. failures {elapsed}')
+            continue
         direct = [r for r in rows if r['arm'] == 'direct']
         if direct and 'streams' in direct[0]:
             for name, get in metrics(direct[0]):

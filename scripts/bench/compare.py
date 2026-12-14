@@ -27,10 +27,13 @@ def read_pairs(args):
             t = row['background']
             old, new = row['runs']
             adopted = row['adopted']
+            # 早期收养组确认后立即重启。等待不同时间会改变重启和看护者各自抢先的比例。
+            delay = row.get('adoption_delay_ms', 0)
             mem = 'pss' if 'pss' in row['start_memory'] else 'private_commit'
             valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 2
                      and row['delivery'] == 'retry' and row['warmup'] == 1
                      and row['replacement'] in ('restart', 'watchdog') and isinstance(adopted, bool)
+                     and type(delay) is int and delay >= 0 and (adopted or delay == 0)
                      and old[1] != new[1] and all(pid > 0 and run for pid, run in (old, new))
                      and (row.get('adopted_pid') == old[0] if adopted else 'adopted_pid' not in row)
                      and all(0 < t[op] <= t[op + '_first'] and 0 < row[op + '_memory'][mem] < float('inf')
@@ -40,7 +43,7 @@ def read_pairs(args):
                 cpu = row['cli_cpu']
                 valid = (valid and set(cpu) == {'start', 'restart', 'stop'}
                          and all(isfinite(x) and x >= 0 for x in cpu.values()))
-            tool = ('background', mem, adopted)
+            tool = ('background', mem, adopted, delay)
         elif 'startup' in row:
             t = row['startup']
             valid = (row['sha256'] == expected[row['arm']] and row['verified'] == count == 1

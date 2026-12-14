@@ -3,7 +3,8 @@
 python background.py BASE [CANDIDATE] --rounds 30
 每臂先跑一次完整预热、确认看护者在任，再交替测有看护者时的热启动。用新进程唯一的
 请求计数与实例标识核对第一份响应；退出另等系统进程对象，不把管道消失当成进程已退。
-另跑 --adopted：看护者每秒扫描，重启前先等日志确认收养了这个 PID。若命令报旧进程
+另跑 --adopted：看护者每秒扫描，重启前先等日志确认收养了这个 PID。Linux 可另加
+--adoption-delay-ms 875，让重启靠近下一次进程退出检查，不把这段等待算进重启。若命令报旧进程
 未退而实测换代成功，保留失败行并继续核对后续轮次，整组仍以非零退出，不算提速。
 """
 
@@ -207,6 +208,8 @@ def measure(binary, workspace, server, row):
                         raise TimeoutError('no adoption of the current run')
                     sleep(.025)
                 row['adopted_pid'] = pid
+                if row['adoption_delay_ms']:
+                    sleep(row['adoption_delay_ms'] / 1000)
         begin = perf_counter()
         doc, end = command(binary, env, 'stop', str(port), row=row)
         timing['stop'] = end - begin
@@ -226,7 +229,10 @@ def main():
     parser.add_argument('candidate', type=Path, nargs='?')
     parser.add_argument('--rounds', type=int, default=30)
     parser.add_argument('--adopted', action='store_true')
+    parser.add_argument('--adoption-delay-ms', type=int, default=0)
     args = parser.parse_args()
+    if args.adoption_delay_ms < 0 or (args.adoption_delay_ms and not args.adopted):
+        parser.error('--adoption-delay-ms requires --adopted and a nonnegative delay')
     if args.rounds < 1 or sys.platform not in ('linux', 'win32'):
         parser.error('positive rounds and Linux with pidfd or Windows with psutil required')
     arms = [('base', args.base.resolve())]
@@ -246,7 +252,8 @@ def main():
         for pair in range(args.rounds + 1):
             for key, binary in arms:
                 row = dict(arm=key, sha256=hashes[key], pair=pair, os=platform.platform(), count=2,
-                           delivery='retry', warmup=1, adopted=args.adopted)
+                           delivery='retry', warmup=1, adopted=args.adopted,
+                           adoption_delay_ms=args.adoption_delay_ms)
                 try:
                     if hashlib.sha256(binary.read_bytes()).hexdigest() != hashes[key]:
                         raise RuntimeError('binary changed')

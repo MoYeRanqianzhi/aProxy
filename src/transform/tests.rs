@@ -420,8 +420,15 @@ async fn response_spool_failures_do_not_trip_the_worker_breaker() {
     assert_eq!(p.snapshot().1["breaker"]["failures"], 0);
     let turn = p.turn(false).await.unwrap();
     assert!(matches!(
-        turn.send_with_frame(Stage::Response(message()), 5, None, Some(absent()))
-            .await,
+        turn.send_with_frame(
+            Frame {
+                kind: FrameKind::Response,
+                body: absent()
+            },
+            5,
+            None
+        )
+        .await,
         Err(Fault::LocalIo)
     ));
     assert_eq!(p.idle.lock().unwrap().len(), 0);

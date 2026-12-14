@@ -24,7 +24,7 @@ def read_pairs(args):
         # 直连与两臂共用同一对压测工具。按工具和环境分组，不把不同机器上的半对拼在一起。
         if 'verified' in row:
             valid = row['verified'] == count and row['sha256'] == expected[row['arm']]
-            tool = ('inflight', row['stream'], row.get('upload_prefix'))
+            tool = ('inflight', row['stream'], row.get('upload_prefix'), row.get('response_prefix'))
         else:
             hashes = row['sha256']
             valid = (all(hashes[k] == v for k, v in expected.items())
@@ -56,6 +56,9 @@ def metrics(sample):
         fd = 'fds' if 'fds' in sample['idle'] else 'handles'
         if 'uploading' in sample:
             yield f'upload {mem} - idle KiB', lambda r: (r['uploading'][mem] - r['idle'][mem]) / 1024
+        if 'receiving' in sample:
+            for k in ('receiving_early', 'receiving'):
+                yield f'{k} {mem} - idle KiB', lambda r, k=k: (r[k][mem] - r['idle'][mem]) / 1024
         yield f'held {mem} - idle KiB', lambda r: (r['held'][mem] - r['idle'][mem]) / 1024
         yield f'held {mem} MiB', lambda r: r['held'][mem] / 2**20
         yield f'settled {mem} MiB', lambda r: r['settled'][mem] / 2**20

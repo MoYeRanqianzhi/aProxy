@@ -140,8 +140,9 @@ def main():
                   span([r['latency_s']['p99'] * 1e6 for r in direct]))
         for name, get in metrics(rows[0]):
             a, b = ([get(r) for r in rows if r['arm'] == arm] for arm in ('base', 'candidate'))
-            # 基数含零或负数时百分比无意义，报告原单位的配对差值，不跳过这样的样本。
-            if min(a) > 0:
+            # 两个时点之间进程也可能归还内存。差值为负不代表节省了超过 100%，遇到负数
+            # 或基数为零时，整组报告原单位的配对差值，不跳过这样的样本。
+            if min(a) > 0 and min(b) >= 0:
                 change = span([100 * (y / x - 1) for x, y in zip(a, b)]) + '%'
             else:
                 change = span([y - x for x, y in zip(a, b)])

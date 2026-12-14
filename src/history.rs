@@ -11,8 +11,8 @@
 //! - **事件**（[`Event`]）：记录变化时发给订阅者。一个请求的开始与结束立即发，中间的变化
 //!   合并成每秒最多一个；没有订阅者时什么都不构造。
 //!
-//! 锁的次序固定为「记录表 → 单条记录 → 单个体」。热路径上一个请求只在开始时碰一次记录表，
-//! 其余的写都只锁自己那条记录或自己那个体，请求之间互不争抢。
+//! 锁的次序固定为「记录表 → 单条记录 → 单个体」。建档时锁表，结束时只锁单条记录和
+//! 已完成计数。拿着计数锁时不再拿其他锁，也不在里面释放记录。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -765,7 +765,7 @@ struct LayerReport {
 pub struct Record {
     seq: u64,
     id: Arc<str>,
-    /// 已经结束。淘汰记录时只看它，不必去拿记录的锁
+    /// 淘汰记录、订阅者截取在途快照时只看它，不必去拿记录的锁
     done: AtomicBool,
     inner: Mutex<RecordInner>,
 }
@@ -977,6 +977,14 @@ pub struct Failure<'a> {
     pub has_response: bool,
 }
 
+/// 只记数量和查找下界，不保留额外的逐请求索引。数量为零时不需要遍历几千条在途记录；
+/// 从零变为一时确切知道是哪条完成了。最早的完成记录被淘汰后，下次从它后面找。
+#[derive(Default)]
+struct Completed {
+    count: usize,
+    floor: u64,
+}
+
 /// 实例的请求历史。
 pub struct History {
     instance_id: Arc<str>,
@@ -988,6 +996,7 @@ pub struct History {
     secrets: Secrets,
     header_name_secrets: Secrets,
     records: Mutex<BTreeMap<u64, Arc<Record>>>,
+    completed: Mutex<Completed>,
     /// 序号比它小的记录都没有还留着的体：腾地方时从它开始找，不必每次从头扫过早已空了的
     /// 记录。给旧记录挂上新的体时把它往回拨
     evict_floor: AtomicU64,
@@ -1041,6 +1050,7 @@ impl History {
             header_name_secrets: secrets.for_header_names(),
             secrets,
             records: Mutex::new(BTreeMap::new()),
+            completed: Mutex::default(),
             evict_floor: AtomicU64::new(0),
             events,
             event_head: Mutex::default(),
@@ -1178,14 +1188,26 @@ impl History {
             records.insert(seq, record.clone());
             // 先进先出，只淘汰已经结束的：在途的留着，它们的数量受并发数限制
             while records.len() > MAX_RECORDS {
-                let oldest_done = records
-                    .iter()
-                    .find(|(_, r)| r.done.load(Ordering::Relaxed))
-                    .map(|(seq, _)| *seq);
-                match oldest_done {
-                    Some(seq) => records.remove(&seq),
-                    None => break,
+                let mut completed = lock(&self.completed);
+                if completed.count == 0 {
+                    break;
+                }
+                // 通常最早的一条已经结束，直接摘掉首项。否则跳过已知仍在途的前缀，
+                // 只从下界开始找；乱序结束的旧请求会在同一把锁下把下界拨回去。
+                let first = records.first_entry().unwrap();
+                let (oldest, removed) = if first.get().done.load(Ordering::Relaxed) {
+                    first.remove_entry()
+                } else {
+                    let (&seq, _) = records
+                        .range(completed.floor..)
+                        .find(|(_, r)| r.done.load(Ordering::Relaxed))
+                        .unwrap();
+                    records.remove_entry(&seq).unwrap()
                 };
+                completed.count -= 1;
+                completed.floor = oldest.saturating_add(1);
+                drop(completed);
+                drop(removed);
             }
         }
         if self.subscribers.load(Ordering::Relaxed) > 0 {
@@ -2127,7 +2149,16 @@ impl Recorder {
         inner.ended_at = Some(now_millis());
         inner.phase = Phase::Done;
         inner.next_attempt_at = None;
-        live.record.done.store(true, Ordering::Relaxed);
+        // 已持有单条记录的锁，不能回头锁记录表。只有第一次进入 Done 才登记，
+        // 序号顺序而非交付顺序决定下一次建档淘汰谁。
+        {
+            let mut completed = lock(&live.history.completed);
+            live.record.done.store(true, Ordering::Relaxed);
+            if completed.count == 0 || live.record.seq < completed.floor {
+                completed.floor = live.record.seq;
+            }
+            completed.count += 1;
+        }
         live.history.changed(&live.record, &mut inner, true);
     }
 }
@@ -2547,6 +2578,61 @@ mod tests {
         drop(records);
         assert!(history.detail_json(&id(2)).is_none());
         stuck.end(true);
+    }
+
+    #[test]
+    fn evict_completed_by_start_order_after_an_in_flight_burst() {
+        let history = history(64, &[]);
+        let last = MAX_RECORDS as u64 + 1;
+        let active: Vec<_> = (1..=last).map(|seq| begin(&history, seq)).collect();
+        // 全在途可以暂时超过上限。乱序交付，且同一条的两个句柄都试图结束它。
+        assert_eq!(lock(&history.records).len(), MAX_RECORDS + 1);
+        for seq in [last, 9, 3] {
+            let rec = &active[seq as usize - 1];
+            rec.end(true);
+            rec.clone().end(false);
+        }
+        let next = begin(&history, last + 1);
+        let records = lock(&history.records);
+        assert_eq!(records.len(), MAX_RECORDS);
+        assert!(records.contains_key(&1));
+        assert!(!records.contains_key(&3));
+        assert!(!records.contains_key(&9));
+        assert!(records.contains_key(&last));
+        drop(records);
+        next.end(false);
+        begin(&history, last + 2).end(true);
+        assert!(history.detail_json(&id(last)).is_none());
+        assert!(history.detail_json(&id(last + 1)).is_some());
+    }
+
+    #[test]
+    fn concurrent_finishes_and_evictions_agree_on_the_completed_prefix() {
+        let history = history(64, &[]);
+        let n = MAX_RECORDS as u64;
+        let active: Vec<_> = (1..=2 * n).map(|seq| begin(&history, seq)).collect();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for chunk in active.chunks(MAX_RECORDS) {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for rec in chunk.iter().rev() {
+                        rec.end(true);
+                    }
+                });
+            }
+            start.wait();
+            // 新的一批全在途，淘汰只能选已经交付的旧请求，不依赖哪一条线程先跑完。
+            for seq in 2 * n + 1..3 * n {
+                begin(&history, seq);
+            }
+        });
+        // 再建最后一条时，旧请求全部结束，表里应当恰好只留下新的一批。
+        begin(&history, 3 * n);
+        let records = lock(&history.records);
+        assert!(records.keys().copied().eq(2 * n + 1..=3 * n));
+        assert_eq!(lock(&history.completed).count, 0);
     }
 
     /// 列记录：新的在前，`before` 往更早翻，`more` 说明后面还有没有。

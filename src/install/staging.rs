@@ -257,11 +257,17 @@ pub fn stage_from_in(
     crate::fsx::create_dir_all(&dir).map_err(|e| FileIssue::StageDir { e: e.to_string() })?;
     let staged = dir.join(binary_name());
     // 同一版本共用 staging 文件名，刚退出的接手者镜像仍可能短暂被 Windows 占用。
+    // 除了共享冲突（32），文件可打开但映射还在时，覆盖会报 ERROR_USER_MAPPED_FILE
+    // （1224）。两者共用同一段等待预算；权限错误和其他复制失败仍立即返回。
     let mut waits = 0..5;
     loop {
         match std::fs::copy(from, &staged) {
             Ok(_) => break,
-            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && waits.next().is_some() => {
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(32 | 1224))
+                    && waits.next().is_some() =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
             Err(e) => return Err(FileIssue::StageCopy { e: e.to_string() }.into()),

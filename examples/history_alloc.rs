@@ -5,6 +5,8 @@
 //! 不含记录本身、输入和事后逐字节核验；不把申请量当驻留量，也不用插桩程序量吞吐。
 //! 追加 `-- --replay` 改量内存回放流，分开未读、首块后取消与读完三种情况。
 //! `-- --disk-replay` 则量临时文件打开之后的读取，计入 Tokio 阻塞线程的分配。
+//! `-- --http plain` 或 `-- --http response` 量单独进程里的 HTTP 数据面。另构建同目录下的
+//! loadgen、mock_upstream 和 format-echo；每轮给一个全新的绝对路径 APROXY_HOME，NO_PROXY=*。
 
 use aproxy::history::{History, Part, Phase, Start};
 use base64::Engine as _;
@@ -229,8 +231,166 @@ async fn disk_replay(len: usize, cancel: bool) {
     );
 }
 
+/// 模拟上游、压测端与 format 各跑在独立进程，不把它们的堆记到代理账上。代理用正式的
+/// HTTP 服务循环，预热至历史满员之后取一批申请量；计入启动和等待这批压测端的一次性开销。
+async fn http_round(mode: &str) {
+    use aproxy::{config::Config, proxy::AppState};
+    use futures_util::FutureExt;
+    use std::process::Stdio;
+    use tokio::{io::AsyncBufReadExt, process::Command};
+
+    let home = std::path::PathBuf::from(std::env::var_os("APROXY_HOME").unwrap());
+    assert!(home.is_absolute() && home.read_dir().unwrap().next().is_none());
+    assert_eq!(std::env::var("NO_PROXY").unwrap(), "*");
+    assert!(!std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("ECHO_")));
+    let exe = std::env::current_exe().unwrap();
+    let tool = |name: &str| exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let mut mock = Command::new(tool("mock_upstream"))
+        .arg("0")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut banner = String::new();
+    tokio::io::BufReader::new(mock.stderr.take().unwrap())
+        .read_line(&mut banner)
+        .await
+        .unwrap();
+    let port: u16 = banner
+        .trim()
+        .strip_prefix("mock-upstream listening on 127.0.0.1:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut cfg = Config {
+        listen_addr: "127.0.0.1:0".into(),
+        base_url: format!("http://127.0.0.1:{port}"),
+        ..Default::default()
+    };
+    let events = home.join("events");
+    let stages: &[&str] = match mode {
+        "plain" => &[],
+        "request" => &["request"],
+        "response" => &["response"],
+        "request-decide-response" => &["request", "decide", "response"],
+        _ => panic!("unknown HTTP workload"),
+    };
+    if !stages.is_empty() {
+        let (file, diags) = aproxy::config::file::parse(
+            &format!(
+                "[[format]]\nname='bench'\ncommand='echo'\nstages={stages:?}\nargs=['digest-only']\nprocess='persistent'\npool_max=1\nenv={{ ECHO_DECIDE_SUCCESS='1' }}"
+            ),
+            &home.join("config.toml"),
+        );
+        assert!(diags.is_empty());
+        cfg.formats = file.format.unwrap();
+        cfg.formats[0].command = tool("format-echo").to_str().unwrap().into();
+        cfg.formats[0]
+            .env
+            .insert("ECHO_OBSERVE".into(), events.to_str().unwrap().into());
+    }
+    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr)
+        .await
+        .unwrap();
+    let target = format!("http://{}", listener.local_addr().unwrap());
+    let state = AppState::new(cfg.normalized());
+    state.handshake_formats().await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let app = aproxy::proxy::router(state.clone());
+        state
+            .serve_until_stopped(listener, app, async { stopped.await.unwrap() }.shared())
+            .await
+    });
+    const WARMUP: usize = 1_024;
+    const N: usize = 2_048;
+    let mut counts = [0; 3];
+    for n in [WARMUP, N] {
+        let mut load = Command::new(tool("loadgen"));
+        load.args([
+            "--target",
+            &target,
+            "--small",
+            "-c",
+            "4",
+            "-n",
+            &n.to_string(),
+            "--timeout-secs",
+            "15",
+        ])
+        .kill_on_drop(true);
+        let before = [&ALLOCS, &REALLOCS, &REQUESTED].map(|v| v.load(Relaxed));
+        let output = load.output().await.unwrap();
+        for (i, value) in [&ALLOCS, &REALLOCS, &REQUESTED].iter().enumerate() {
+            counts[i] = value.load(Relaxed) - before[i];
+        }
+        assert!(output.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["ok"], n);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(result["bytes_rx_mb"], n as f64 / 1024.0);
+    }
+    stop.send(()).unwrap();
+    assert!(!server.await.unwrap());
+    let total = reqwest::get(format!("http://127.0.0.1:{port}/bench/count"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(total, (WARMUP + N).to_string());
+    mock.kill().await.unwrap();
+    // 只量申请，不量耗时。由子进程另记小型观察行，事后核验同一进程、连续序号和正常退役，
+    // 防止无变化回信与实际跳过了整层的结果看起来一样。
+    if !stages.is_empty() {
+        let log = std::fs::read_to_string(events).unwrap();
+        let mut records = log
+            .lines()
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap());
+        let hello = records.next().unwrap();
+        assert_eq!(hello["event"], "hello");
+        assert_eq!(hello["seq"], 0);
+        // 四路请求的帧可以交错，序号在整个会话上连续，次数按阶段分别核对。
+        let mut seen = vec![0; stages.len()];
+        for seq in 1..=(WARMUP + N) * stages.len() {
+            let record = records.next().unwrap();
+            assert_eq!(record["pid"], hello["pid"]);
+            assert_eq!(record["seq"], seq);
+            let i = stages.iter().position(|s| record["event"] == *s).unwrap();
+            seen[i] += 1;
+        }
+        assert!(seen.into_iter().all(|n| n == WARMUP + N));
+        let eof = records.next().unwrap();
+        assert_eq!(eof["event"], "eof");
+        assert_eq!(eof["pid"], hello["pid"]);
+        assert!(records.next().is_none());
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "http": mode, "warmup": WARMUP, "verified": N, "frames": N * stages.len(),
+            "alloc": counts[0], "realloc": counts[1], "requested": counts[2],
+        })
+    );
+}
+
 fn main() {
     if let Some(mode) = std::env::args().nth(1) {
+        if mode == "--http" {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        http_round(&std::env::args().nth(2).unwrap()),
+                    )
+                    .await
+                    .unwrap();
+                });
+            return;
+        }
         if mode == "--disk-replay" {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .max_blocking_threads(1)

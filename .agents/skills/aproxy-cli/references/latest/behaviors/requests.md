@@ -141,9 +141,9 @@ of the most recent ones within `[history] body_budget_mb` (default 64 MiB, `0` =
 record holds the method, path, model, every upstream attempt with its failure and the retry
 decision, heartbeats sent, byte counts and the outcome. Forward-only instances record requests too.
 
-- Memory: an instance that has seen enough traffic sits at its baseline plus up to the budget plus
-  about 16 MiB, and stays there. That is the history, not a leak. `body_budget_mb = 0` (then
-  restart) brings it back to the baseline.
+- The budget limits stored body bytes, not the instance's total memory. Request records, buffers
+  still being filled and up to 16 MiB of idle buffers for reuse are separate. Setting
+  `body_budget_mb = 0` and restarting stops body retention but keeps request records.
 - Known secrets (the API key, proxy password, secret header and `[[format]]` values) are replaced
   before anything is stored; secrets aProxy cannot know about that appear inside a body are kept as
   sent. Set the budget to `0` when body content must not be retained.

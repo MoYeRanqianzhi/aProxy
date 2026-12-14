@@ -576,15 +576,55 @@ pub async fn wait_until_gone(port: &str, timeout: Duration) -> bool {
 
 /// 只等待给定主目录的控制端点退出，不能用另一个 home 的同号端口判定成功。
 pub async fn wait_until_gone_in(run_dir: &std::path::Path, port: &str, timeout: Duration) -> bool {
+    matches!(
+        wait_for_shutdown_in(run_dir, port, timeout, None).await,
+        ShutdownWait::Gone
+    )
+}
+
+/// 重启保留期望记录，看护者可能在两次探测之间接走端点。接管不等于端点消失，
+/// 也不一定是要重启的实例：把这次应答交给重启方，核对同一代的就绪状态与规格。
+pub(crate) enum ShutdownWait {
+    Gone,
+    Replaced(Box<InstanceStatus>),
+    TimedOut,
+}
+
+/// 仅收到重启停机确认后才允许换代。必须确知原进程退出，不能靠登记消失或查询失败
+/// 推断它已退出；普通停止仍只接受端点消失。
+pub(crate) async fn wait_for_shutdown_in(
+    run_dir: &std::path::Path,
+    port: &str,
+    timeout: Duration,
+    restarting: Option<&InstanceRecord>,
+) -> ShutdownWait {
+    const DRAIN_INTERVAL: Duration = Duration::from_millis(200);
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut interval = Duration::from_millis(2);
     loop {
-        if let Err(IpcError::Unreachable(_)) = ipc_ping_in(run_dir, port).await {
-            return true;
+        // shutdown 先应答再通知服务退出。紧跟着的 ping 可能碰到连接刚好断开；这里已有
+        // 整段等待的重试，单次探测不再套用普通 ping 的三次重试和固定间隔。
+        match ipc_request_in(run_dir, port, IpcOp::Ping).await {
+            Err(IpcError::Unreachable(_)) => return ShutdownWait::Gone,
+            Ok(live)
+                if restarting.is_some_and(|old| {
+                    live.instance.pid != old.pid
+                        && live.instance.instance_id != old.instance_id
+                        && crate::process::process_exited(old.pid) == Some(true)
+                }) =>
+            {
+                return ShutdownWait::Replaced(Box::new(live));
+            }
+            // 有请求在排空时维持低频探测。活动计数只决定下一次何时问，绝不证明已退出。
+            Ok(live) if live.activity.in_flight > 0 => interval = DRAIN_INTERVAL,
+            _ => {}
         }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return ShutdownWait::TimedOut;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep_until((now + interval).min(deadline)).await;
+        interval = (interval * 4).min(DRAIN_INTERVAL);
     }
 }
 
@@ -2651,6 +2691,58 @@ mod tests {
             aproxy_ipc::client::subscribe_for_run_in(dir.path(), "busy-peer", Some(&expected))
                 .await;
         assert!(matches!(result, Err(IpcError::RunChanged)));
+        server.abort();
+    }
+
+    /// 不可信的应答也证明端点还在。经过多次探测后仍然不能报告已停止。
+    #[tokio::test]
+    async fn shutdown_wait_does_not_credit_a_wrong_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "wrong-peer";
+        assert!(wait_until_gone_in(dir.path(), port, Duration::ZERO).await);
+        let listener = imp::bind(&endpoint_for_in(dir.path(), port)).await.unwrap();
+        let mut record = sample_info(port);
+        record.pid = std::process::id() + 1;
+        let (state, _rx) = control(record);
+        let server = tokio::spawn(imp::accept_loop(listener, state));
+        assert!(!wait_until_gone_in(dir.path(), port, Duration::from_millis(25)).await);
+        server.abort();
+    }
+
+    /// 同一个端点在整个等待中始终可用。只有收到重启停机确认、旧进程已退、对端属于
+    /// 不同进程的另一代时才可继续；普通停止不能把活跃的端点当成已经消失。
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn restart_wait_distinguishes_replacement_from_a_live_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "replaced";
+        let listener = imp::bind(&endpoint_for_in(dir.path(), port)).await.unwrap();
+        let mut current = sample_info(port);
+        current.pid = std::process::id();
+        let (state, _rx) = control(current.clone());
+        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let mut old = current.clone();
+        old.instance_id = "previous".into();
+        assert!(!wait_until_gone_in(dir.path(), port, Duration::ZERO).await);
+        assert!(matches!(
+            wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await,
+            ShutdownWait::TimedOut
+        ));
+
+        // 两个不同的 pid 和运行标识还不够；同一个子进程只在实际退出后才满足条件。
+        let mut child = spawn_unrelated_child();
+        old.pid = child.id();
+        let before = wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(before, ShutdownWait::TimedOut));
+        let after = wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await;
+        assert!(matches!(after, ShutdownWait::Replaced(live) if live.instance == current));
+        old.instance_id = current.instance_id;
+        assert!(matches!(
+            wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await,
+            ShutdownWait::TimedOut
+        ));
         server.abort();
     }
 

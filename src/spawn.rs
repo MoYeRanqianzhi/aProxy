@@ -446,6 +446,9 @@ async fn wait_ready(
         tracing::debug!(pid, "waiting for existing instance readiness");
     }
     let deadline = std::time::Instant::now() + timeout;
+    // 刚拉起的实例常在几毫秒内就能服务；慢握手则回到每 100 ms 检查一次，避免
+    // 整个就绪窗口都在高频遍历注册表。旁观者和启动者都先立即检查一次。
+    let mut interval = Duration::from_millis(4);
     loop {
         if let Some(rec) = daemon::registry_find_pid_in(&run_dir, pid)
             && let Ok(live) = daemon::ipc_ping_in(&run_dir, daemon::port_of(&rec.listen_addr)).await
@@ -485,7 +488,8 @@ async fn wait_ready(
                 startup_log: StartupLog::since(home, mark),
             });
         }
-        if std::time::Instant::now() > deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             return Err(SpawnError::TimedOut {
                 pid,
                 start,
@@ -493,7 +497,8 @@ async fn wait_ready(
                 startup_log: StartupLog::since(home, mark),
             });
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(interval.min(deadline - now)).await;
+        interval = (interval * 2).min(Duration::from_millis(100));
     }
 }
 

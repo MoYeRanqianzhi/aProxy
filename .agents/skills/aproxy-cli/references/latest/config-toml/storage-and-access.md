@@ -88,7 +88,7 @@ body_budget_mb = 64
 Each instance keeps a history of the requests it handled, in memory only: the last 1000 requests
 (method, path, model, every attempt and why it was retried, outcome, timing), and for as many of
 the most recent ones as fit, the request body, the body sent upstream on each attempt and each
-response body. `body_budget_mb` caps the memory those bodies take together (default 64).
+response body. `body_budget_mb` caps the total size of the stored bodies (default 64 MiB).
 
 - When the bodies exceed the budget the oldest requests lose their bodies first; their records
   stay. A single body larger than the whole budget is not kept at all.
@@ -97,8 +97,8 @@ response body. `body_budget_mb` caps the memory those bodies take together (defa
 - Lower it, or set it to `0`, when the instance must stay small or when request and response
   content should not sit in the instance's memory. Raise it to look further back when requests
   are large: 64 MiB holds the bodies of about thirty requests of 2 MiB each.
-- The instance's memory grows by up to the budget plus about 16 MiB of reusable buffers, and
-  stays there; it is not returned while the instance runs.
+- Do not use this budget as a process memory limit. Request records and buffers still being filled
+  are outside it. The two buffer pools can also keep up to 8 MiB each for reuse after traffic stops.
 - Bodies are stored decoded (a gzip or brotli response is kept as text). Values aProxy knows to be
   secret - `api_key`, the proxy password, secret header values, secret `[[format]]` arguments and
   environment values - are replaced before a body or header is stored. Other secrets that travel

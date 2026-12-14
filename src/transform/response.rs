@@ -179,15 +179,63 @@ fn write_body(input: &mut Input, output: &mut impl Write, text: bool) -> io::Res
     output.write_all(b"\"")
 }
 
-/// 小的元数据仍由信封类型序列化，只有 response 的正文值走分块编码。字段次序
-/// 不参与协议；先移出 response 对象，避免依赖结构体最后一个字段恰好是正文。
+/// 小内存体直接交给信封编码，省掉两遍分块读取、阻塞任务和 64 KiB 写缓冲。只看正文
+/// 不够：state、URL 或整个头表也可能很大，限制输出写入量也挡不住扫描一条很长的字符串。
+/// 先按原长扣除预算，每对头再扣引号、冒号和逗号；超出就沿用可溢写的阻塞路径。
+const INLINE_BODY: usize = 8 * 1024;
+const INLINE_META: usize = 4 * 1024;
+// 即使全部按 JSON 控制字符的最坏 6 倍转义（也覆盖 base64），再算上固定字段和换行，
+// 同步路径也不需要写盘。这里的预算只是选择编码方式，不会截断或拒绝任何帧。
+const _: () = assert!(6 * (INLINE_BODY + INLINE_META) + 512 <= crate::proxy::RESIDENT_LIMIT);
+
+fn small_metadata(m: &wire::ResponseMessage) -> bool {
+    let context = &m.context;
+    let lengths = [
+        context.request_id.len(),
+        context.state.as_ref().map_or(0, String::len),
+        context
+            .digest
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map_or(0, String::len),
+        m.client.as_ref().map_or(0, |c| c.path.len()),
+        m.request.method.len(),
+        m.request.url.len(),
+    ];
+    lengths
+        .into_iter()
+        .chain(
+            m.response
+                .headers
+                .iter()
+                .flat_map(|(k, v)| [k.len(), v.len(), 6]),
+        )
+        .try_fold(INLINE_META, usize::checked_sub)
+        .is_some()
+}
+
+/// 两条路径的字段次序不参与协议。分块时先移出 response 对象，避免依赖结构体最后
+/// 一个字段恰好是正文；元数据仍由信封类型序列化，只有正文值按块写入。
 pub(super) async fn frame(
     seq: u64,
-    message: wire::ResponseMessage,
+    mut message: wire::ResponseMessage,
     body: &SpooledBody,
     dir: Option<&Path>,
 ) -> io::Result<SpooledBody> {
     assert_eq!(message.response.body, wire::Body::Absent);
+    if let SpooledBody::Memory(bytes) = body
+        && bytes.len() <= INLINE_BODY
+        && small_metadata(&message)
+    {
+        message.response.body = wire::Body::from_bytes(bytes.to_vec());
+        let mut line = Vec::with_capacity(bytes.len() + 512);
+        serde_json::to_writer(
+            &mut line,
+            &wire::Message::new(seq, wire::Stage::Response(message)),
+        )?;
+        line.push(b'\n');
+        return Ok(SpooledBody::Memory(line.into()));
+    }
     let source = Source::open(body).await?;
     let dir = dir.map(Path::to_path_buf);
     let (cancelled, alive) = tokio::sync::oneshot::channel();
@@ -265,6 +313,9 @@ mod tests {
         binary.push(0xff);
         for bytes in [
             Vec::new(),
+            vec![b'"'; INLINE_BODY],
+            vec![0; INLINE_BODY],
+            vec![b'"'; INLINE_BODY + 1],
             unicode,
             controls,
             b"{\"text\":\"escaped\\n\"}\n".repeat(128 * 1024),
@@ -311,6 +362,42 @@ mod tests {
                 assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
             }
         }
+    }
+
+    /// 很多短头也不能绕过预算。小正文配上转义后超过驻留阈值的状态时，仍按配置
+    /// 溢写整行；对照完整信封，不能漏掉尾部字段或混淆空正文和没有正文。
+    #[tokio::test]
+    async fn small_body_still_spills_large_metadata() {
+        let mut m = message();
+        assert!(small_metadata(&m));
+        for i in 0..INLINE_META / 6 {
+            m.response.headers.insert(format!("x-{i}"), String::new());
+        }
+        assert!(!small_metadata(&m));
+        let mut m = message();
+        m.context.state = Some("\0".repeat(crate::proxy::RESIDENT_LIMIT / 6 + 1));
+        assert!(!small_metadata(&m));
+        let dir = tempfile::tempdir().unwrap();
+        let body = SpooledBody::Memory(bytes::Bytes::new());
+        for spool in [Some(dir.path()), None] {
+            let encoded = frame(u64::MAX, m.clone(), &body, spool).await.unwrap();
+            assert_eq!(matches!(encoded, SpooledBody::Disk { .. }), spool.is_some());
+            let mut line = Vec::new();
+            Source::open(&encoded)
+                .await
+                .unwrap()
+                .read_to_end(&mut line)
+                .unwrap();
+            assert!(line.len() > crate::proxy::RESIDENT_LIMIT);
+            assert_eq!(line.last(), Some(&b'\n'));
+            let mut expected = m.clone();
+            expected.response.body = wire::Body::Text(String::new());
+            assert_eq!(
+                serde_json::from_slice::<wire::Message>(&line).unwrap(),
+                wire::Message::new(u64::MAX, wire::Stage::Response(expected)),
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     /// 解压后的大小而不是压缩大小决定溢写；损坏与超限都丢掉副本并保留原始体。

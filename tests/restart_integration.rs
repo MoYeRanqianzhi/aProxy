@@ -347,6 +347,54 @@ fn kill_own_pid(pid: u32, home: &Path) {
     aproxy::process::terminate_verified_process(pid, start).expect("终止测试进程失败");
 }
 
+/// 看护者一旦收养实例，旧进程退出就可能立即复用同一个控制端点。无论哪一边先
+/// 拉起新代，重启都应确认旧进程退出、正确的规格仍在，且成功返回时新代确实能服务。
+#[test]
+fn restart_of_adopted_instance_confirms_the_replacement() {
+    let h = TestHome::new();
+    let home = h.path();
+    let run = home.join("run");
+    let exe = built_exe();
+    let port = free_port();
+    let key = port.to_string();
+    let cfg = home.join("adopted.toml");
+    write_cfg(&cfg, &format!("127.0.0.1:{port}"));
+    let rt = runtime();
+    let mut old = spawn_daemon_with(&h, &exe, &cfg);
+    h.stop_on_drop(port);
+    assert!(wait_daemon_ready(&rt, port, home));
+    let before = ipc_ping_in_dir(&rt, port, home).unwrap().instance;
+    assert_eq!(before.pid, old.0.id());
+    let saved = aproxy::spec::read_restore_in(&run, &key).unwrap().unwrap();
+    let log = home.join("watchdog.log");
+    let _watchdog = spawn_watchdog(&h, &exe, &log);
+    assert!(
+        wait_for(Duration::from_secs(15), || log_has(
+            &log,
+            &["Watchdog adopted instance", &key, &before.pid.to_string()]
+        )),
+        "{}",
+        read_text(&log)
+    );
+
+    let out = run_cli(&h, &exe, &["restart", &key, "--json"]);
+    assert!(out.status.success(), "{out:?}\n{}", read_text(&log));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["results"][0]["outcome"], "restarted");
+    assert_eq!(doc["results"][0]["port"], port);
+    let live = ipc_ping_in_dir(&rt, port, home).unwrap();
+    assert_eq!(live.state, aproxy::daemon::InstanceState::Serving);
+    assert_ne!(live.instance.instance_id, before.instance_id);
+    assert_eq!(live.instance.config_path, before.config_path);
+    assert!(old.0.try_wait().unwrap().is_some());
+    let current = aproxy::spec::read_restore_in(&run, &key).unwrap().unwrap();
+    assert_ne!(current.generation, saved.generation);
+    // 规格可能包含密钥，失败时不要把它输出到测试日志。
+    assert!(current.spec == saved.spec);
+    assert!(run_cli(&h, &exe, &["stop", &key]).status.success());
+    assert!(restore_ports(home).is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // 3. restart 预检：坏配置不碰旧实例（daemon-ipc-01）
 // ---------------------------------------------------------------------------
@@ -466,6 +514,187 @@ fn restart_refuses_port_change_onto_occupied_port() {
     assert_eq!(live.instance.pid, orig, "预检失败不得触碰旧实例");
 }
 
+/// 半截上传让旧实例停在排空阶段；看到 stopping 时预检已通过，断开连接才放行停止。
+fn restart_during_upload(
+    test_home: &TestHome,
+    port: u16,
+    rt: &tokio::runtime::Runtime,
+) -> (
+    std::net::TcpStream,
+    std::thread::JoinHandle<std::process::Output>,
+) {
+    use std::io::Write;
+
+    let home = test_home.path();
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    conn.write_all(
+        format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{{\"model\":"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(20), || ipc_ping_in_dir(rt, port, home)
+            .is_ok_and(|s| s.activity.in_flight == 1)),
+        "旧实例应已接收尚未读完的请求"
+    );
+
+    let restart = {
+        // Command 在本线程里建好再交给子线程：它带着 TestHome 注入的环境
+        let mut cmd = cli(
+            test_home,
+            &built_exe(),
+            &["restart", &port.to_string(), "--json"],
+        );
+        std::thread::spawn(move || cmd.output_ready().expect("运行 aproxy CLI 失败"))
+    };
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            ipc_ping_in_dir(rt, port, home)
+                .is_ok_and(|s| s.state == aproxy::daemon::InstanceState::Stopping)
+        }),
+        "旧实例没有进入停止阶段"
+    );
+    (conn, restart)
+}
+
+/// TCP 已经被按原规格拉起的进程占用，但它的登记还不可见。等竞争者确实遇到
+/// 绑定失败才发布登记，不靠两个进程的调度先后撞上这个窗口。
+#[test]
+fn restart_waits_for_registration_after_losing_the_bind_race() {
+    let h = TestHome::new();
+    let home = h.path();
+    let run = home.join("run");
+    let exe = built_exe();
+    let rt = runtime();
+    let (a, b) = (free_port(), free_port());
+    let cfg = home.join("move.toml");
+    write_cfg(&cfg, &format!("127.0.0.1:{a}"));
+    let _old = spawn_daemon_with(&h, &exe, &cfg);
+    h.stop_on_drop(a);
+    assert!(wait_daemon_ready(&rt, a, home));
+    let saved = aproxy::spec::read_restore_in(&run, &a.to_string())
+        .unwrap()
+        .unwrap();
+    let addr = format!("127.0.0.1:{b}");
+    write_cfg(&cfg, &addr);
+    let (conn, restart) = restart_during_upload(&h, a, &rt);
+
+    // 旧实例还在排空，预检已经通过。在隔离的 home 内让真正的接管者先就绪，
+    // 暂时收起它的记录，控制端点、进程身份和期望规格都由实际实例提供。
+    h.stop_on_drop(b);
+    let live = rt
+        .block_on(aproxy::spawn::spawn_from_spec(
+            home,
+            &exe,
+            &saved.spec,
+            &aproxy::spec::Launch::new("watchdog"),
+            aproxy::spawn::READY_TIMEOUT,
+        ))
+        .unwrap();
+    assert_eq!(live.instance.listen_addr, addr);
+    std::fs::remove_file(aproxy::daemon::instance_file_path_in(&run, &addr)).unwrap();
+    drop(conn);
+    let log = home.join("logs/startup.log");
+    let conflicted = wait_for(Duration::from_secs(10), || {
+        log_has(&log, &["Another program is using", &addr])
+    });
+    aproxy::daemon::write_instance_file_in(&run, &live.instance).unwrap();
+    let out = restart.join().unwrap();
+    assert!(conflicted, "{}", read_text(&log));
+    assert!(out.status.success(), "{out:?}");
+    let doc = common::output_document(&out);
+    assert_eq!(doc["results"][0]["outcome"], "restarted");
+    assert_eq!(doc["results"][0]["port"], b);
+    assert_eq!(
+        ipc_ping_in_dir(&rt, b, home).unwrap().instance,
+        live.instance
+    );
+}
+
+/// 同样是预检之后绑定失败，普通 TCP 监听器不会在本 home 发布登记。不得把端口
+/// 被占当作接管成功，也不能丢掉竞争失败的子进程留下的诊断。
+#[test]
+fn restart_keeps_the_bind_error_without_a_registered_replacement() {
+    let h = TestHome::new();
+    let home = h.path();
+    let rt = runtime();
+    let (a, b) = (free_port(), free_port());
+    let cfg = home.join("move.toml");
+    write_cfg(&cfg, &format!("127.0.0.1:{a}"));
+    let _old = spawn_daemon_with(&h, &built_exe(), &cfg);
+    h.stop_on_drop(a);
+    assert!(wait_daemon_ready(&rt, a, home));
+    let addr = format!("127.0.0.1:{b}");
+    write_cfg(&cfg, &addr);
+    let (conn, restart) = restart_during_upload(&h, a, &rt);
+    let _other = std::net::TcpListener::bind(&addr).unwrap();
+    drop(conn);
+    let out = restart.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = common::output_document(&out);
+    let error = &doc["results"][0]["error"];
+    assert_eq!(error["code"], "start_failed");
+    assert!(
+        error["details"]["startup_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().is_some_and(|s| s.contains(&addr)))
+    );
+    assert_eq!(restore_ports(home), [a.to_string()]);
+}
+
+/// 停机期间另一位启动者用同一个配置文件抢先占了新端口。它有独立生成的日志去向，
+/// 不是延续原规格的接管者。既不能报重启成功，也不能碰这个实例和它的期望记录。
+#[test]
+fn restart_refuses_an_independent_start_from_the_same_file() {
+    let h = TestHome::new();
+    let home = h.path();
+    let run = home.join("run");
+    let exe = built_exe();
+    let rt = runtime();
+    let (a, b) = (free_port(), free_port());
+    let cfg = home.join("move.toml");
+    write_cfg(&cfg, &format!("127.0.0.1:{a}"));
+    let _old = spawn_daemon_with(&h, &exe, &cfg);
+    h.stop_on_drop(a);
+    assert!(wait_daemon_ready(&rt, a, home));
+    let saved = aproxy::spec::read_restore_in(&run, &a.to_string())
+        .unwrap()
+        .unwrap();
+    write_cfg(&cfg, &format!("127.0.0.1:{b}"));
+    let (conn, restart) = restart_during_upload(&h, a, &rt);
+    let other = spawn_daemon_with(&h, &exe, &cfg);
+    h.stop_on_drop(b);
+    assert!(wait_daemon_ready(&rt, b, home));
+    let current = aproxy::spec::read_restore_in(&run, &b.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.spec.config_path, current.spec.config_path);
+    assert_ne!(saved.spec.log_path, current.spec.log_path);
+    drop(conn);
+    let out = restart.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = common::output_document(&out);
+    assert_eq!(doc["results"][0]["error"]["code"], "command_failed");
+    assert!(
+        doc["results"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("after shutdown")
+    );
+    assert_eq!(
+        doc["results"][0]["error"]["details"]["reason"],
+        "generation_changed"
+    );
+    let live = ipc_ping_in_dir(&rt, b, home).unwrap();
+    assert_eq!(live.instance.pid, other.0.id());
+    assert_eq!(live.state, aproxy::daemon::InstanceState::Serving);
+    assert!(aproxy::spec::read_restore_in(&run, &b.to_string()).unwrap() == Some(current));
+}
+
 // ---------------------------------------------------------------------------
 // 6. 新实例启动即死：立即报告并展示 startup.log 本次新增内容
 //
@@ -475,8 +704,6 @@ fn restart_refuses_port_change_onto_occupied_port() {
 // ---------------------------------------------------------------------------
 #[test]
 fn restart_early_exit_shows_startup_log_excerpt() {
-    use std::io::Write;
-
     let port = free_port();
     let test_home = TestHome::new();
     let home = test_home.path().to_path_buf();
@@ -488,36 +715,9 @@ fn restart_early_exit_shows_startup_log_excerpt() {
     test_home.stop_on_drop(port);
     assert!(wait_daemon_ready(&rt, port, &home), "守护未就绪");
 
-    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    conn.write_all(
-        format!(
-            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{{\"model\":"
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    assert!(
-        wait_for(Duration::from_secs(20), || ipc_ping_in_dir(
-            &rt, port, &home
-        )
-        .is_ok_and(|s| s.activity.in_flight == 1)),
-        "旧实例应已接收尚未读完的请求"
-    );
-
-    let restart = {
-        // Command 在本线程里建好再交给子线程：它带着 TestHome 注入的环境
-        let mut cmd = cli(&test_home, &exe, &["restart", &port.to_string(), "--json"]);
-        std::thread::spawn(move || cmd.output_ready().expect("运行 aproxy CLI 失败"))
-    };
+    let (conn, restart) = restart_during_upload(&test_home, port, &rt);
     // stopping 只在通过预检并送达 shutdown 后才可见。半截请求仍在旧实例中，
     // 改坏配置后才释放它，因而错误一定发生在接任进程，而不是发起者的预检里。
-    assert!(
-        wait_for(Duration::from_secs(20), || ipc_ping_in_dir(
-            &rt, port, &home
-        )
-        .is_ok_and(|s| s.state == aproxy::daemon::InstanceState::Stopping)),
-        "旧实例没有进入停止阶段"
-    );
     write_broken_cfg(&cfg, port);
     drop(conn);
     let out = restart.join().unwrap();

@@ -13,6 +13,7 @@
 use super::*;
 use crate::config::file::Stage;
 use crate::history::{Phase, Recorder, SentHead};
+use std::pin::{Pin, pin};
 
 /// 从 forward_once 的完整响应里拆出、要交付给客户端的一份上游响应。
 pub(super) struct UpstreamResponse {
@@ -218,18 +219,19 @@ impl Responder {
         }
     }
 
-    /// 等 `fut` 完成。None = 客户端已断开（只有保活出口会感知到；`fut` 随之被 drop，在途的
-    /// 上游连接关闭）。保活出口在等待期间照常心跳或提交骨架头；`head_rx` 是本次尝试的响应头
-    /// 通知，见 [`Responder::head_channel`]。
+    /// 等 `fut` 完成。None = 客户端已断开（只有保活出口会感知到；结束等待就丢弃操作，
+    /// 关闭在途的上游连接）。保活出口在等待期间照常心跳或提交骨架头；`head_rx` 是本次尝试的
+    /// 响应头通知，见 [`Responder::head_channel`]。
+    ///
+    /// 在创建操作的地方用 `pin!`，整个等待链只传指针。若进了 async fn 才固定，状态机既要
+    /// 容纳传进来的大 future，又要给固定后的它留位置；最大的分支会撑大每个请求，包括没走
+    /// 该分支的。逐层按值传还会让调试构建的 poll 栈帧叠到 Windows 的 1 MiB 主线程栈之外。
     pub(super) async fn wait<F: std::future::Future>(
         &mut self,
-        fut: F,
+        fut: Pin<&mut F>,
         head_rx: Option<HeadRx>,
         during: &str,
     ) -> Option<F::Output> {
-        // 请求与响应转换的 future 很大。固定在这一层，下面的驱动器与 select 只传指针；
-        // 按值逐层传会让调试构建的 poll 栈帧叠到 Windows 的 1 MiB 主线程栈之外。
-        let fut = std::pin::pin!(fut);
         match self {
             Self::Buffered { .. } => Some(fut.await),
             Self::Keepalive {
@@ -247,12 +249,11 @@ impl Responder {
     /// 积欠的骨架心跳保留给可能发生的下一次尝试，而不是写进这个响应。
     async fn wait_after_head<F: std::future::Future>(
         &mut self,
-        fut: F,
+        fut: Pin<&mut F>,
         preserve_non_sse: bool,
         during: &str,
     ) -> Option<F::Output> {
         // 两条分支都借用同一份操作，尤其不要把整个转换 future 再按值传进 wait。
-        let fut = std::pin::pin!(fut);
         if preserve_non_sse
             && let Self::Keepalive { sink, .. } = self
             && !sink.is_committed()
@@ -590,7 +591,7 @@ pub(super) async fn run_attempts(
                 tokio::task::consume_budget().await;
             } else {
                 tracing::warn!(attempt, delay_ms = delay.as_millis() as u64, "Retry delay");
-                if r.wait(tokio::time::sleep(delay), None, "Waiting for backoff")
+                if r.wait(pin!(tokio::time::sleep(delay)), None, "Waiting for backoff")
                     .await
                     .is_none()
                 {
@@ -624,7 +625,11 @@ pub(super) async fn run_attempts(
             && let Some(upload) = pending.take()
         {
             let Some(result) = r
-                .wait(upload.buffer(state, &mut req, &rec), None, "client upload")
+                .wait(
+                    pin!(upload.buffer(state, &mut req, &rec)),
+                    None,
+                    "client upload",
+                )
                 .await
             else {
                 return;
@@ -659,7 +664,7 @@ pub(super) async fn run_attempts(
                 &trace,
                 attempt,
             );
-            finish_forward(r, live, &trace).await;
+            finish_forward(r, pin!(live), &trace).await;
             return;
         }
         record_try(
@@ -682,7 +687,7 @@ pub(super) async fn run_attempts(
             let (head_tx, head_rx) = r.head_channel();
             let Some(head) = r
                 .wait(
-                    send_prepared(state, &req, &rec, attempt),
+                    pin!(send_prepared(state, &req, &rec, attempt)),
                     None,
                     "upstream head",
                 )
@@ -706,20 +711,19 @@ pub(super) async fn run_attempts(
                     } else {
                         (None, None)
                     };
-                    let stream = forward_response(
-                        state.clone(),
-                        &req.method,
-                        &req.target_url,
-                        req.ctx.as_ref(),
-                        &trace,
-                        attempt,
-                        resp,
-                        tx,
-                    );
                     // 外层 open 可以无限等待。整包层一旦报告上游中断，马上释放未交付的链；
                     // 若两边同时就绪，已经送达的错误仍先于响应头；交付之后则关闭这条回路。
                     let delivery = async {
-                        tokio::pin!(stream);
+                        let mut stream = pin!(forward_response(
+                            state.clone(),
+                            &req.method,
+                            &req.target_url,
+                            req.ctx.as_ref(),
+                            &trace,
+                            attempt,
+                            resp,
+                            tx,
+                        ));
                         if let Some(mut rx) = failure {
                             tokio::select! {
                                 biased;
@@ -733,7 +737,8 @@ pub(super) async fn run_attempts(
                         }
                         Ok(stream.await)
                     };
-                    match r.wait(delivery, None, "forward response").await {
+                    let result = r.wait(pin!(delivery), None, "forward response").await;
+                    match result {
                         None => return,
                         Some(Err(f)) => f,
                         Some(Ok(response)) => {
@@ -761,7 +766,7 @@ pub(super) async fn run_attempts(
                         attempt,
                         &mut progress.received,
                     );
-                    let Some(result) = r.wait(gather, head_rx, "upstream body").await else {
+                    let Some(result) = r.wait(pin!(gather), head_rx, "upstream body").await else {
                         return;
                     };
                     progress.finished = true;
@@ -802,7 +807,7 @@ pub(super) async fn run_attempts(
             let preserve_non_sse =
                 matches!(&outcome, Outcome::Deliver(v) if !is_event_stream(&v.headers));
             let Some(votes) = r
-                .wait_after_head(query, preserve_non_sse, "format decide")
+                .wait_after_head(pin!(query), preserve_non_sse, "format decide")
                 .await
             else {
                 return;
@@ -1118,7 +1123,7 @@ pub(super) async fn run_attempts(
 /// forward 一定在提交前选定；只在等待上游或转换时监测客户端断开，不启动保活。
 async fn finish_forward(
     r: &mut Responder,
-    response: impl std::future::Future<Output = Result<Response, Terminal>>,
+    response: Pin<&mut impl std::future::Future<Output = Result<Response, Terminal>>>,
     trace: &RequestTrace,
 ) {
     let Some(response) = r.wait(response, None, "forward response").await else {
@@ -1232,13 +1237,16 @@ async fn deliver(
             headers,
             streams::Content::Saved(body),
         );
-        let result = r.wait_after_head(setup, !upstream_sse, "stream open").await;
+        let result = r
+            .wait_after_head(pin!(setup), !upstream_sse, "stream open")
+            .await;
         let Some(result) = result else { return };
         let result = match result {
             Ok(output) => {
                 // 已按当前头选择表示；打开回放文件期间不能再改成另一种提交方式。
                 let finish = output.response(state, r.is_committed(), logical_attempt);
-                let Some(response) = r.wait_after_head(finish, true, "stream replay").await else {
+                let Some(response) = r.wait_after_head(pin!(finish), true, "stream replay").await
+                else {
                     return;
                 };
                 response
@@ -1285,7 +1293,7 @@ async fn deliver(
     }
     let transform = transform_response_if_configured(state, req, status, headers, body);
     let transformed = r
-        .wait_after_head(transform, !upstream_sse, "response transformation")
+        .wait_after_head(pin!(transform), !upstream_sse, "response transformation")
         .await;
     let Some((status, headers, body)) = transformed else {
         return;
@@ -1326,7 +1334,7 @@ async fn deliver(
                 state.spool_dir.clone(),
                 max_spool_bytes,
             );
-            let Some(decoded) = r.wait(decode, None, "decoding before replay").await else {
+            let Some(decoded) = r.wait(pin!(decode), None, "decoding before replay").await else {
                 return;
             };
             match decoded {

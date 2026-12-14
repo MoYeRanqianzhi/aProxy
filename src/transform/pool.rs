@@ -307,6 +307,21 @@ impl Drop for Slot {
     }
 }
 
+/// 编码之后只保留决定回信预算、补丁和管道检查的分类，不让整份 Stage 随每层等待往返的
+/// future 再占一份空间。response 分块编码的输入同样只需交出成帧的字节，不必复制元数据。
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Request,
+    Retry,
+    Response,
+    Stream,
+    Other,
+}
+struct Frame {
+    kind: FrameKind,
+    body: crate::proxy::SpooledBody,
+}
+
 /// stdin、stdout 与序号作为一组移动；读缓冲在同一进程的各帧之间保持不变。
 struct Worker {
     /// 池进程占一个名额，独占流不占；进程所有者在 wait 完成后收回最后一个名额。
@@ -418,26 +433,22 @@ impl Worker {
         self.reap_until(end).await;
         checked
     }
-    /// 排队与序列化不算在时限内，堵在写管道则算；调用被取消时不复用 worker。
-    async fn frame(
-        &mut self,
-        stage: Stage,
-        timeout: u64,
-        admission: Option<&Admission<'_>>,
-        limit: usize,
-    ) -> Result<Vec<u8>, Fault> {
-        let stream = matches!(&stage, Stage::Stream(_));
+    /// 取得独占的进程后才知道实际序号。排队与序列化不算在时限内，堵在写管道则算。
+    fn encode(&self, stage: Stage) -> Frame {
+        let kind = match &stage {
+            Stage::Request(_) => FrameKind::Request,
+            Stage::Retry(_) => FrameKind::Retry,
+            Stage::Response(_) => FrameKind::Response,
+            Stage::Stream(_) => FrameKind::Stream,
+            _ => FrameKind::Other,
+        };
         let mut line = serde_json::to_vec(&Message::new(self.seq, stage))
             .expect("protocol messages serialize");
         line.push(b'\n');
-        self.frame_body(
-            crate::proxy::SpooledBody::Memory(line.into()),
-            stream,
-            timeout,
-            admission,
-            limit,
-        )
-        .await
+        Frame {
+            kind,
+            body: crate::proxy::SpooledBody::Memory(line.into()),
+        }
     }
     /// 大的 response 输入行也走同一套写入闸门、时限与回信检查；磁盘读取失败
     /// 单独归因，半帧会话随 worker 丢弃，不能归池或惩罚 format 的熔断器。
@@ -1033,8 +1044,9 @@ impl Pool {
         ));
         hello.features.push("decide.success".into());
         hello.overrides = OVERRIDES.iter().map(|k| (*k).into()).collect();
+        let frame = w.encode(Stage::Hello(hello));
         let line = w
-            .frame(Stage::Hello(hello), 10, admission, HELLO_BYTES)
+            .frame_body(frame.body, false, 10, admission, HELLO_BYTES)
             .await?;
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&line).map_err(|_| Fault::Invalid)?;
@@ -1334,37 +1346,35 @@ impl Pool {
     ) -> Result<Reply, Fault> {
         Ok(self.turn(fresh).await?.send(stage, timeout).await?.0)
     }
-    /// 帧的首次写入与熔断按同一把锁排序；已经发出的消息读完并计数，但不会提前结束冷却。
-    async fn exchange(
+    /// 编码与交换之间不归还进程。直接返回管道往返，不再包一层持有原始消息的异步状态机。
+    fn exchange(
         &self,
         w: &mut Worker,
         stage: Stage,
         timeout: u64,
         a: Option<&Admission<'_>>,
-    ) -> Result<PreparedReply, Fault> {
-        self.exchange_with_frame(w, stage, timeout, a, None).await
+    ) -> impl Future<Output = Result<PreparedReply, Fault>> {
+        let frame = w.encode(stage);
+        self.exchange_with_frame(w, frame, timeout, a)
     }
-    /// 预编码帧只来自 response 的溢写路径；回信校验仍由原始阶段类型决定。
+    /// 帧的首次写入与熔断按同一把锁排序；已经发出的消息读完并计数，但不会提前结束冷却。
+    /// 普通帧与 response 的溢写帧共用回信检查，不根据发出的字节数推断回信预算。
     async fn exchange_with_frame(
         &self,
         w: &mut Worker,
-        stage: Stage,
+        frame: Frame,
         timeout: u64,
         a: Option<&Admission<'_>>,
-        prepared: Option<crate::proxy::SpooledBody>,
     ) -> Result<PreparedReply, Fault> {
-        let limit = match &stage {
-            Stage::Request(_) | Stage::Retry(_) => self.frame_limits[0],
-            Stage::Response(_) | Stage::Stream(_) => self.frame_limits[1],
-            _ => FRAME_OVERHEAD,
+        let limit = match frame.kind {
+            FrameKind::Request | FrameKind::Retry => self.frame_limits[0],
+            FrameKind::Response | FrameKind::Stream => self.frame_limits[1],
+            FrameKind::Other => FRAME_OVERHEAD,
         };
-        let may_choose_delivery = matches!(&stage, Stage::Request(_));
-        let request_stage = matches!(&stage, Stage::Request(_) | Stage::Retry(_));
-        let line = if let Some(body) = prepared {
-            w.frame_body(body, false, timeout, a, limit).await?
-        } else {
-            w.frame(stage, timeout, a, limit).await?
-        };
+        let may_choose_delivery = matches!(frame.kind, FrameKind::Request);
+        let request_stage = matches!(frame.kind, FrameKind::Request | FrameKind::Retry);
+        let stream = matches!(frame.kind, FrameKind::Stream);
+        let line = w.frame_body(frame.body, stream, timeout, a, limit).await?;
         /// 先核对回信的版本和序列再解释补丁，以免把其他请求的回信应用到本次。
         #[derive(serde::Deserialize)]
         struct Sequence {
@@ -1563,8 +1573,12 @@ impl Turn<'_> {
         }
     }
     /// 只从写出开始计时，已取得名额后的本地正文读取也不占管道时限。
-    pub(crate) async fn send(self, stage: Stage, timeout: u64) -> Result<PreparedReply, Fault> {
-        self.send_until(stage, timeout, None).await
+    pub(crate) fn send(
+        self,
+        stage: Stage,
+        timeout: u64,
+    ) -> impl Future<Output = Result<PreparedReply, Fault>> {
+        self.send_until(stage, timeout, None)
     }
     /// 序号属于已借出的 worker。编码完成后才开始计管道时限；准备失败时归还
     /// 健康进程，保留旧的正文透传语义，不用回信预算截断合法输入。
@@ -1575,17 +1589,18 @@ impl Turn<'_> {
         dir: Option<&std::path::Path>,
         timeout: u64,
     ) -> Result<PreparedReply, Fault> {
-        let frame = match super::response::frame(self.worker.seq, message.clone(), body, dir).await
-        {
-            Ok(frame) => frame,
+        let frame = match super::response::frame(self.worker.seq, message, body, dir).await {
+            Ok(body) => Frame {
+                kind: FrameKind::Response,
+                body,
+            },
             Err(error) => {
                 tracing::warn!(error=%error,"could not prepare local format response frame");
                 self.unused().await;
                 return Err(Fault::LocalIo);
             }
         };
-        self.send_with_frame(Stage::Response(message), timeout, None, Some(frame))
-            .await
+        self.send_with_frame(frame, timeout, None).await
     }
     /// 心跳还受下一拍的硬截止点约束；只处罚已写出却未及时得到回信的会话。普通取消直接丢票。
     pub(crate) async fn send_until(
@@ -1594,31 +1609,26 @@ impl Turn<'_> {
         timeout: u64,
         deadline: Option<(Instant, &Mutex<bool>)>,
     ) -> Result<PreparedReply, Fault> {
-        self.send_with_frame(stage, timeout, deadline, None).await
-    }
-    async fn send_with_frame(
-        mut self,
-        stage: Stage,
-        timeout: u64,
-        deadline: Option<(Instant, &Mutex<bool>)>,
-        prepared: Option<crate::proxy::SpooledBody>,
-    ) -> Result<PreparedReply, Fault> {
-        let pool = self.pool;
         if deadline.is_some_and(|(d, _)| Instant::now() >= d) {
             self.unused().await;
             return Err(Fault::Timeout);
         }
+        let frame = self.worker.encode(stage);
+        self.send_with_frame(frame, timeout, deadline).await
+    }
+    /// 调用被取消时不复用 worker。序列化也可能跨过心跳截止点，仍在实际写出前优先轮询定时器。
+    async fn send_with_frame(
+        mut self,
+        frame: Frame,
+        timeout: u64,
+        deadline: Option<(Instant, &Mutex<bool>)>,
+    ) -> Result<PreparedReply, Fault> {
+        let pool = self.pool;
         self.worker.written = false;
         let mut retiring = None;
         let exchange = async {
             let reply = pool
-                .exchange_with_frame(
-                    &mut self.worker,
-                    stage,
-                    timeout,
-                    Some(&self.ticket),
-                    prepared,
-                )
+                .exchange_with_frame(&mut self.worker, frame, timeout, Some(&self.ticket))
                 .await?;
             if pool.entry.process == Process::Spawn {
                 if deadline.is_some() {

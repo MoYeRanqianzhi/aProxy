@@ -463,111 +463,121 @@ pub(super) async fn chain(
         }) {
             continue;
         }
-        let name = &p.entry.name;
-        let id = format!("{}/{attempt}", ctx.request_id);
-        let mut head = wire::Response::new(status.as_u16());
-        head.headers = transform::headers_to_btreemap(&headers);
-        head.headers.remove("content-encoding");
-        let mut start = wire::StreamOpen::new(ctx.context(name), meta.clone(), head);
-        start.client = Some(ctx.wire_client());
-        let open = wire::Stage::Stream(wire::StreamMessage::new(
-            id.clone(),
-            wire::StreamEvent::Open(start),
-        ));
-        let first = p
-            .open_stream(open.clone(), false, ctx.live_stream.clone())
-            .await;
-        let result = match first {
-            Err(f) if !matches!(f, Fault::Open { .. }) => {
-                p.open_stream(open, true, ctx.live_stream.clone()).await
-            }
-            other => other,
-        };
-        let (worker, (mut reply, prepared)) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(format=%state.history.secrets().replace(name),error=%e,"stream format layer skipped");
-                continue;
-            }
-        };
-        let layer = Layer {
-            worker,
-            ctx: ctx.clone(),
-            name: name.clone(),
-            index,
-            id,
-            required: p.entry.required,
-            tail: reply.abort_tail.take().unwrap_or_default().into(),
-        };
-        layer.absorb(&mut reply);
-        // 正常 open 补丁与拒绝替换共享同一提交点；等工作进程回信的时间也算在内。
-        let fixed = committed
-            .as_ref()
-            .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire));
-        if let Some(f) = reply.fail {
-            layer.worker.finish();
-            if let Some(replacement) = f.response {
-                let replacement_headers = prepared.unwrap_or_default();
-                if fixed {
-                    // 交付的头不可改，替换实体却可能自带编码；只传递解码所需的表示信息。
-                    headers.remove(http::header::CONTENT_ENCODING);
-                    headers.remove(http::header::CONTENT_LENGTH);
-                    if let Some(enc) = request_encoding(&replacement_headers, true) {
-                        headers.insert(http::header::CONTENT_ENCODING, enc.into_owned());
+        // 逐块会话和整包转换不会同时等待。将 open 的重发帧、回信和已借的进程留在
+        // 同一个子 future 内，它与整包层复用空间，不让每条在途请求同时为两支留位。
+        let next = async {
+            let name = &p.entry.name;
+            let id = format!("{}/{attempt}", ctx.request_id);
+            let mut head = wire::Response::new(status.as_u16());
+            head.headers = transform::headers_to_btreemap(&headers);
+            head.headers.remove("content-encoding");
+            let mut start = wire::StreamOpen::new(ctx.context(name), meta.clone(), head);
+            start.client = Some(ctx.wire_client());
+            let open = wire::Stage::Stream(wire::StreamMessage::new(
+                id.clone(),
+                wire::StreamEvent::Open(start),
+            ));
+            let first = p
+                .open_stream(open.clone(), false, ctx.live_stream.clone())
+                .await;
+            let result = match first {
+                Err(f) if !matches!(f, Fault::Open { .. }) => {
+                    p.open_stream(open, true, ctx.live_stream.clone()).await
+                }
+                other => other,
+            };
+            let (worker, (mut reply, prepared)) = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(format=%state.history.secrets().replace(name),error=%e,"stream format layer skipped");
+                    return Ok(Some(content));
+                }
+            };
+            let layer = Layer {
+                worker,
+                ctx: ctx.clone(),
+                name: name.clone(),
+                index,
+                id,
+                required: p.entry.required,
+                tail: reply.abort_tail.take().unwrap_or_default().into(),
+            };
+            layer.absorb(&mut reply);
+            // 正常 open 补丁与拒绝替换共享同一提交点；等工作进程回信的时间也算在内。
+            let fixed = committed
+                .as_ref()
+                .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire));
+            if let Some(f) = reply.fail {
+                layer.worker.finish();
+                if let Some(replacement) = f.response {
+                    let replacement_headers = prepared.unwrap_or_default();
+                    if fixed {
+                        // 交付的头不可改，替换实体却可能自带编码；只传递解码所需的表示信息。
+                        headers.remove(http::header::CONTENT_ENCODING);
+                        headers.remove(http::header::CONTENT_LENGTH);
+                        if let Some(enc) = request_encoding(&replacement_headers, true) {
+                            headers.insert(http::header::CONTENT_ENCODING, enc.into_owned());
+                        }
+                    } else {
+                        status = StatusCode::from_u16(replacement.status).expect("validated status");
+                        headers = replacement_headers;
                     }
-                } else {
-                    status = StatusCode::from_u16(replacement.status).expect("validated status");
-                    headers = replacement_headers;
+                    converted_stream = false;
+                    content = Content::Saved(
+                        transform::spool_response_body(
+                            replacement.body.as_bytes().unwrap_or_default(),
+                            state.spool_dir.as_deref(),
+                        )
+                        .await,
+                    );
                 }
-                converted_stream = false;
-                content = Content::Saved(
-                    transform::spool_response_body(
-                        replacement.body.as_bytes().unwrap_or_default(),
-                        state.spool_dir.as_deref(),
-                    )
-                    .await,
-                );
+                return Ok(Some(content));
             }
-            continue;
+            if !fixed {
+                if let Some(code) = reply.response.and_then(|p| p.status) {
+                    status = StatusCode::from_u16(code).expect("validated status");
+                }
+                if let Some(h) = prepared {
+                    headers = h;
+                }
+            }
+            headers.remove(http::header::CONTENT_ENCODING);
+            headers.remove(http::header::CONTENT_LENGTH);
+            if !delivery::delivers_body(ctx.client_head, status) {
+                // HTTP 不会轮询 204/304 的响应体；显式收尾，不经依赖消费正文的泵。
+                drop(content);
+                let mut layer = layer;
+                // HTTP 没有正文可等，立即交付头。只把历史和 notify 的结算留到 close 处理完毕。
+                let finalization = accounting.upgrade();
+                tokio::spawn(async move {
+                    if layer.send(wire::StreamEvent::Close).await.is_ok() {
+                        layer.worker.finish();
+                    }
+                    drop(finalization);
+                });
+                return Ok(None);
+            }
+            let mut f = content.flow().await?;
+            if let Some(encoding) = encoding
+                && encoding
+                    .split(',')
+                    .any(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"))
+            {
+                f = decode(f, encoding, spool_limit_bytes(&state.config));
+            }
+            let (tx, rx) = mpsc::channel(1);
+            let data = Bytes::copy_from_slice(reply.data.as_bytes().unwrap_or_default());
+            converted_stream = true;
+            tokio::spawn(layer.pump(f, data, tx, gone.clone()));
+            Ok::<_, Terminal>(Some(Content::Flow(receive(rx))))
         }
-        if !fixed {
-            if let Some(code) = reply.response.and_then(|p| p.status) {
-                status = StatusCode::from_u16(code).expect("validated status");
-            }
-            if let Some(h) = prepared {
-                headers = h;
-            }
-        }
-        headers.remove(http::header::CONTENT_ENCODING);
-        headers.remove(http::header::CONTENT_LENGTH);
-        if !delivery::delivers_body(ctx.client_head, status) {
-            // HTTP 不会轮询 204/304 的响应体；显式收尾，不经依赖消费正文的泵。
-            drop(content);
+        .await?;
+        let Some(next) = next else {
+            // open 把响应改成了无正文状态，close 已单独交给这个 worker，不再进入外层。
             content = Content::Saved(SpooledBody::Memory(Bytes::new()));
-            let mut layer = layer;
-            // HTTP 没有正文可等，立即交付头。只把历史和 notify 的结算留到 close 处理完毕。
-            let finalization = accounting.upgrade();
-            tokio::spawn(async move {
-                if layer.send(wire::StreamEvent::Close).await.is_ok() {
-                    layer.worker.finish();
-                }
-                drop(finalization);
-            });
             break;
-        }
-        let mut f = content.flow().await?;
-        if let Some(encoding) = encoding
-            && encoding
-                .split(',')
-                .any(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"))
-        {
-            f = decode(f, encoding, spool_limit_bytes(&state.config));
-        }
-        let (tx, rx) = mpsc::channel(1);
-        let data = Bytes::copy_from_slice(reply.data.as_bytes().unwrap_or_default());
-        converted_stream = true;
-        tokio::spawn(layer.pump(f, data, tx, gone.clone()));
-        content = Content::Flow(receive(rx));
+        };
+        content = next;
     }
     Ok(Output {
         converted_stream,

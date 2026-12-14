@@ -8,6 +8,7 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+from math import isfinite
 from pathlib import Path
 from statistics import median
 
@@ -84,6 +85,9 @@ def read_pairs(args):
                      and row['failed'] == 0 and row['ok'] == row['requests'] == count
                      and row['upstream_requests'] == count + row['warmup']
                      and row['bytes_rx_mb'] == count / 1024)
+            cpu = [row['loadgen_cpu_us'], row['mock_cpu_us']]
+            if row['arm'] != 'direct':
+                cpu.append(row['cpu_us'])
             if 'timeline' in row:
                 points = row['timeline'] or []
                 steps = min(10, count) if row['rate'] else 0
@@ -114,8 +118,10 @@ def read_pairs(args):
                     valid = valid and 'worker' not in row
                 else:
                     w = row['worker']
-                    valid = (valid and w['frames'] == count * len(stages) and w['cpu_us'] >= 0
+                    cpu.append(w['cpu_us'])
+                    valid = (valid and w['frames'] == count * len(stages)
                              and min(w['delta']['rchar'], w['delta']['wchar'], w['after']['pss']) > 0)
+            valid = valid and all(isfinite(value) and value >= 0 for value in cpu)
         if not valid:
             raise ValueError(f'line {n}: wrong binary or incomplete delivery')
         delivery = 'retry' if tool[0] in ('recovery', 'connections') else row['delivery']
@@ -200,6 +206,10 @@ def metrics(sample):
         yield 'complete/s', lambda r: r['rps']
         for key in ('cpu_us', 'loadgen_cpu_us', 'mock_cpu_us'):
             yield key + '/req', lambda r, k=key: r[k]
+        # 代理与 worker 共用一核，两端共用另一核。逐轮合计四方再配对，不把一方少用、
+        # 另一方多用的调度开销算成净收益，也不把各自的中位数相加冒充同一次观测。
+        yield 'total CPU us/req', lambda r: (r['cpu_us'] + r['loadgen_cpu_us'] + r['mock_cpu_us']
+                                            + (r['worker']['cpu_us'] if 'format' in r else 0))
         if 'format' in sample:
             yield 'worker CPU us/req', lambda r: r['worker']['cpu_us']
             yield 'proxy + worker CPU us/req', lambda r: r['cpu_us'] + r['worker']['cpu_us']

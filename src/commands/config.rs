@@ -1,4 +1,4 @@
-//! `aproxy config show|get|set|unset`：查看与修改一份 config.toml。
+//! `aproxy config check|show|get|set|unset`：检查、查看与修改一份 config.toml。
 //!
 //! 读出口不给密钥的明文：`--json` 里密钥是占位对象 `{"secret":true}`，给人看的输出里是
 //! `<secret>`；URL 里的口令打码。
@@ -56,7 +56,8 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
     // 在建一份新实例的配置）。没给：默认配置文件
     let explicit = config.is_some();
     let json = match &cmd {
-        ConfigCmd::Show { json, .. }
+        ConfigCmd::Check { json }
+        | ConfigCmd::Show { json, .. }
         | ConfigCmd::Get { json, .. }
         | ConfigCmd::Set { json, .. }
         | ConfigCmd::Unset { json, .. } => *json,
@@ -68,6 +69,7 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
         None => super::require_cfg_path(super::resolve_cfg_path(None), json),
     };
     match cmd {
+        ConfigCmd::Check { json } => check(&path, explicit, json),
         ConfigCmd::Show {
             effective,
             chain,
@@ -123,9 +125,14 @@ fn resolve(path: &Path, json: bool) -> config::Resolved {
     }
 }
 
-/// `config show`：文件里写了的值；`--effective` 时是生效的值、各自的来源与没有继承的凭据。
-/// 文件有 error 级诊断时照样显示，然后以 3 退出。
-fn show(path: &Path, explicit: bool, effective: bool, chain: Option<ConfigChain>, json: bool) {
+/// 检查和展示都从同一次文件读取中取得分层值与诊断。没有启动参数的情况下，
+/// 这里与 start 共用配置解析器，不做端口预检或启动时的外部程序握手。
+fn read_view(
+    path: &Path,
+    explicit: bool,
+    trace_layers: bool,
+    json: bool,
+) -> (Option<String>, config::Resolved, config::resolve::FileTrace) {
     let text = read_text(path, json);
     // 显式 --config 指向的文件不存在时，展示的只会是默认值（抬头却是用户给的路径）——纯粹
     // 的排障误导，报错而不是照样显示。默认路径豁免：还没有 config.toml 是首次配置之前的
@@ -138,13 +145,35 @@ fn show(path: &Path, explicit: bool, effective: bool, chain: Option<ConfigChain>
             json!({"target": path.display().to_string()}),
         );
     }
-    let (mut resolved, trace) = config::resolve::resolve_file_view(
-        text.as_deref(),
-        path,
-        &global_defaults(),
-        chain == Some(ConfigChain::Overrides),
-    );
+    let (mut resolved, trace) =
+        config::resolve::resolve_file_view(text.as_deref(), path, &global_defaults(), trace_layers);
     aproxy::migrate::Kind::Config.append_hint(path, explicit, &mut resolved.diagnostics);
+    (text, resolved, trace)
+}
+
+/// 检查只给结论和定位，不回显配置内容。即使配置无效，机器调用者也能拿到全部诊断。
+fn check(path: &Path, explicit: bool, json: bool) {
+    let (_, resolved, _) = read_view(path, explicit, false, json);
+    if json {
+        print_doc(json!({
+            "file": path.display().to_string(), "valid": resolved.is_valid(),
+            "diagnostics": resolved.diagnostics,
+            "not_checked": ["port_availability", "external_programs", "upstream_connectivity"]
+        }));
+    } else {
+        println!("{}", text::file(current(), path.display()));
+        if resolved.is_valid() {
+            println!("{}", text::checked(current()));
+        }
+    }
+    show_diagnostics(&resolved);
+}
+
+/// `config show`：文件里写了的值；`--effective` 时是生效的值、各自的来源与没有继承的凭据。
+/// 文件有 error 级诊断时照样显示，然后以 3 退出。
+fn show(path: &Path, explicit: bool, effective: bool, chain: Option<ConfigChain>, json: bool) {
+    let (text, resolved, trace) =
+        read_view(path, explicit, chain == Some(ConfigChain::Overrides), json);
     if let Some(chain) = chain {
         match chain {
             ConfigChain::Overrides => chain::overrides(

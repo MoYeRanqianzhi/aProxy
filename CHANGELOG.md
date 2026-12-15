@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+- `aproxy config check [--config 别名或路径] [--json]` 检查单份配置的语法和合并默认值后的启动配置，不启动实例或外部程序。
+
 ## [aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0) - 2026-12-15
 
 这是独立发布的官方程序，不随 `aproxy install` 升级。适用于 aProxy 0.2.x 的 `[[format]]` 与协议 1。

@@ -202,6 +202,8 @@ message!(settings_unset(), en: "Remove a key and return to the built-in default.
 
 message!(config_file(), en: "Configuration alias or path to inspect or edit. Defaults to default_config in settings.json, otherwise ~/.aproxy/config.toml", zh: "要查看或修改的配置文件：别名或路径。不写时用默认配置文件（settings.json 的 default_config，否则 ~/.aproxy/config.toml）");
 
+message!(config_check(), en: "Check syntax and startup configuration after applying defaults. Exit 3 on configuration errors. Does not bind a port, start programs or contact the upstream", zh: "检查语法和合并默认值后的启动配置。配置错误时以 3 退出。不绑定端口、不启动程序、不连接上游");
+
 message!(config_show(), en: "Print the values in the file. Credentials are shown as placeholders. Invalid files are shown with diagnostics and exit code 3", zh: "打印配置文件里写了的值。密钥显示成占位，不给明文。文件有错误时照样显示，附上诊断，退出码 3");
 
 message!(effective(), en: "Include settings.json and built-in defaults for missing keys. Show each value's source and list default credentials that were not inherited", zh: "打印生效的值：文件里没写的键补上 settings.json 的全局默认与内置默认，每个值注明来自哪一层；全局默认里没有继承的凭据单独列出");

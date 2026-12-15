@@ -588,6 +588,7 @@ finishes as usual.
 | `aproxy alias add\|remove\|list` | Manage config aliases (stored in settings.json) |
 | `aproxy doctor` | Check settings.json and every config by the rules `start` applies, plus home and config permissions and unreadable records; exits 3 when it finds an error |
 | `aproxy find [keyword]` | Discover all configs in configured directories; `--aliased/--unaliased --port PORT` filters |
+| `aproxy config check [--config ALIAS\|PATH] [--json]` | Check syntax and startup settings after applying defaults. Exit 3 on configuration errors, 4 for a missing explicit file. Does not bind a port, run programs or contact the upstream |
 | `aproxy config show\|get\|set\|unset` | View or modify the config: `show` prints the values written in the file, `--effective` adds the global and built-in defaults with each value's source, `--chain overrides\|formats` shows which layer sets each value and what it shadows, or the order the format programs run in at each stage (reads the file only, lists facts); `set`/`unset` change one key per command |
 | `aproxy settings show\|get\|set\|unset` | View or modify the global settings (`~/.aproxy/settings.json`): aliases, `defaults` global defaults, watchdog, logs, install updates; works even when settings.json has errors, to repair it |
 | `aproxy migrate [PATH...]` | Rewrite 0.1.x settings.json and config files into the 0.2.x form; `--dry-run` only previews, the original stays as `<file>.0.1.bak`, and whatever needs a decision is left untouched and listed |

@@ -28,6 +28,7 @@ The full procedure, what each review point means and how to settle it with the u
 ## config
 
 ```
+aproxy config [--config ALIAS|PATH] check [--json]
 aproxy config [--config ALIAS|PATH] show [--effective] [--json]
 aproxy config [--config ALIAS|PATH] show --chain [overrides|formats] [--json]
 aproxy config [--config ALIAS|PATH] get KEY [--json]
@@ -39,9 +40,14 @@ aproxy config [--config ALIAS|PATH] unset KEY [--json]
 subcommand: `aproxy config --config work set listen_addr 127.0.0.1:12346` and `aproxy config get
 base_url --config work` are the same command. Without it the default config file is used. A `set`
 creates the file and its parent directories; `get` exits 4 when the file does not exist, and so does
-`show` when `--config` named the missing file explicitly (the default path may legitimately be
+`show` or `check` when `--config` named the missing file explicitly (the default path may legitimately be
 absent before the first configuration).
 
+- **`check`** validates one configuration with its defaults, without `start` overrides. Use it
+  before restarting. Exit 0 means the static checks passed, not that the port, external programs
+  or upstream work: none is tried. Configuration errors exit 3. Once the file is read, `--json`
+  gives `file`, `valid`, `diagnostics` and `not_checked`, not the configuration values. For older
+  builds without `check`, inspect the diagnostics and exit status of `show --effective`.
 - **`show`** prints the values written in the file, with secrets masked. `--effective` also fills in
   the keys the file does not write from the settings.json global defaults and the built-in
   defaults, marks each value's source (`config.toml`, `settings.json global default`, `environment`,

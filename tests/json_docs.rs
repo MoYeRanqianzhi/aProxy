@@ -1473,6 +1473,81 @@ fn migrate_keeps_linked_files_together() {
     }
 }
 
+/// 只检查启动配置，不探测端口或外部程序，也不因前置检查而写入实例状态。
+#[test]
+fn config_check_uses_startup_layers_without_starting_anything() {
+    let h = TestHome::new();
+    let path = h.path().join("work.toml");
+    h.settings(
+        &json!({"aliases":{"work":path},"defaults":{"base_url":"http://127.0.0.1:1"}}).to_string(),
+    );
+    let args = ["config", "check", "--config", "work", "--json"];
+    assert_eq!(
+        failed_document(&h, &args, 4).0["error"]["code"],
+        "target_not_found"
+    );
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let input = format!(
+        "listen_addr='{}'\napi_key='hidden-credential'\n[[format]]\ncommand='not-installed'\nstages=['request']\n",
+        occupied.local_addr().unwrap()
+    );
+    fs::write(&path, &input).unwrap();
+    let doc = document(&run(&h, &args));
+    assert_keys(
+        &doc,
+        &["schema", "file", "valid", "diagnostics", "not_checked"],
+    );
+    assert_eq!(doc["valid"], true);
+    assert_eq!(doc["file"], json!(path));
+    assert_eq!(doc["diagnostics"], json!([]));
+    assert!(!doc.to_string().contains("hidden-credential"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    let out = h
+        .cmd()
+        .env("APROXY_LANG", "zh-CN")
+        .args(["config", "--config", "work", "check"])
+        .output()
+        .report_exit()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("静态检查通过")
+    );
+    for bad in [
+        "base_url = [",
+        "unknown_field=true",
+        "listen_addr='bad'",
+        "[[format]]\ncommand='bad'\nstages=['admit']",
+    ] {
+        fs::write(&path, bad).unwrap();
+        let (check, stderr) = failed_document(&h, &args, 3);
+        let (show, err) = failed_document(
+            &h,
+            &[
+                "config",
+                "--config",
+                "work",
+                "show",
+                "--effective",
+                "--json",
+            ],
+            3,
+        );
+        assert_eq!(check["valid"], false);
+        assert_eq!(check["diagnostics"], show["diagnostics"]);
+        assert_eq!(stderr, err);
+    }
+    assert!(!h.path().join("run").exists());
+    let empty = TestHome::unborn();
+    assert_eq!(
+        failed_document(&empty, &["config", "check", "--json"], 3).0["valid"],
+        false
+    );
+    assert!(!empty.path().exists());
+}
+
 /// 目录与 clap 的用法诊断不依赖文件；真正选择一条链才按 show 的规则加载配置。
 #[test]
 fn config_chain_catalog_usage_and_loading() {

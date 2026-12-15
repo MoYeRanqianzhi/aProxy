@@ -355,7 +355,9 @@ npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # 只装一个
 | `aproxy alias add\|remove\|list` | 管理配置别名（存于 settings.json） |
 | `aproxy doctor` | 配置体检：settings.json 与每份配置都按 `start` 的规则检查，另查 home 与配置文件的权限、读不懂的记录；有 error 时以 3 结束 |
 | `aproxy find [关键字]` | 从配置目录发现全部配置；`--aliased/--unaliased --port PORT` 过滤 |
-| `aproxy config show\|get\|set\|unset` | 查看或修改配置：`show` 打印文件里写的值，`--effective` 连全局默认与内置默认一起打印并注明来源，`--chain overrides|formats` 按链路展示每个值由哪一层设定、被盖住的值，或 format 程序在各阶段的执行顺序（只读文件、只列事实）；`set`/`unset` 每次改一个键 |
+| `aproxy config check [--config 别名或路径] [--json]` | 静态检查一份配置的语法和合并默认值后的启动参数。配置错误退出 3，显式指定的文件不存在退出 4。不占用端口、不运行外部程序、不连接上游 |
+| `aproxy config show\|get\|set\|unset` | `show` 打印文件里写的值，`--effective` 补上全局默认、内置默认并注明来源；`set`/`unset` 每次改一个键 |
+| `aproxy config show --chain [名称]` | 不写名称列出全部链路。`source` 选中文件的原因，`overrides` 每个值的覆盖关系，`programs` 程序路径与同名遮挡，`formats` 阶段顺序，`spec` 重拉时复用的规格，`network` 网络路径，`headers` 头名与覆盖顺序，`retry` 投递、规则与退避。只读、不运行程序；保存的规格不等于在线状态 |
 | `aproxy settings show\|get\|set\|unset` | 查看或修改全局设置（`~/.aproxy/settings.json`）：别名、`defaults` 全局默认、看护者、日志、安装更新；settings.json 有错误时也能用，用来修复它 |
 | `aproxy migrate [路径...]` | 把 0.1.x 的 settings.json 与配置文件改写成 0.2.x 的写法；`--dry-run` 只预览，原文留 `<文件>.0.1.bak`，需要人决定的地方原样不动并列出 |
 | `aproxy skill list\|show\|install` | 查看或补装随版发布的 skill 文档（见「给 agent 的 skill」） |
@@ -433,6 +435,8 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 # max_backoff_secs = 320                # 重试退避封顶（0 = 所有重试零延迟）
 # [[retry.rules]]                      # 第 N 次带响应的失败命中规则且 N >= max_attempts 即透传（0 = 不限，可作豁免）
 # path = '/v1/messages/count_tokens(\?.*)?'   # 对「路径?查询串」整体的正则，自动锚定两端
+# status = [400, 404]                  # 可选，只匹配这些上游状态码
+# body = 'not found|not supported'     # 可选，在失败响应的完整正文中搜索正则，不自动锚定
 # max_attempts = 3
 
 [history]
@@ -447,6 +451,9 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 # env = { RELAY_KEY_A = "sk-a", RELAY_KEY_B = "sk-b" }   # 追加的环境变量（值不在 config show 中显示）
 ```
 
+重试规则只处理已经判为失败的响应，按顺序取第一条满足全部条件的规则。`body` 不会把正常回答里的关键词当成错误。
+需要匹配正文时，若原始体或解码后超过 8 MiB、编码损坏、无法读全或不是 UTF-8，就不套用后面的宽规则，以免跳过可能的豁免。
+`body` 是开发版新增项；aProxy 0.2.0、0.2.1-alpha.1 和 `aproxy-format` 0.2.0 的离线 `check`、`try` 会拒绝含它的配置。
 
 运行数据在 `~/.aproxy/`：`run/`（实例记录 `<端口>.instance.json`、期望状态记录 `<端口>.restore.json`、看护者记录 `watchdog.json`；启动瞬间还有短暂存在的拉起规格交接文件）、`logs/`（守护日志，按启动随机命名、自动清理与轮转，地址经 IPC 向实例询问；可用 `log_file` 自定义去向）、
 `spool/<pid>-<短哈希>/`（磁盘缓存临时文件，每个实例进程一个目录；实例停止时删掉，崩溃留下的由下一个启动的实例或看门狗清理）、

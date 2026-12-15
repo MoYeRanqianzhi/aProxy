@@ -588,7 +588,9 @@ finishes as usual.
 | `aproxy alias add\|remove\|list` | Manage config aliases (stored in settings.json) |
 | `aproxy doctor` | Check settings.json and every config by the rules `start` applies, plus home and config permissions and unreadable records; exits 3 when it finds an error |
 | `aproxy find [keyword]` | Discover all configs in configured directories; `--aliased/--unaliased --port PORT` filters |
-| `aproxy config show\|get\|set\|unset` | View or modify the config: `show` prints the values written in the file, `--effective` adds the global and built-in defaults with each value's source, `--chain overrides\|formats` shows which layer sets each value and what it shadows, or the order the format programs run in at each stage (reads the file only, lists facts); `set`/`unset` change one key per command |
+| `aproxy config check [--config ALIAS\|PATH] [--json]` | Check syntax and startup settings after applying defaults. Exit 3 on configuration errors, 4 for a missing explicit file. Does not bind a port, run programs or contact the upstream |
+| `aproxy config show\|get\|set\|unset` | `show` prints values from the file; `--effective` includes global and built-in defaults with their sources. `set`/`unset` change one key at a time |
+| `aproxy config show --chain [NAME]` | Omit NAME to list the views: `source` file selection, `overrides` value precedence, `programs` executable lookup and shadowing, `formats` stage order, `spec` saved relaunch options, `network` route, `headers` header names and precedence, `retry` delivery, rules and backoff. Read-only; no programs are started. Saved options are not live status |
 | `aproxy settings show\|get\|set\|unset` | View or modify the global settings (`~/.aproxy/settings.json`): aliases, `defaults` global defaults, watchdog, logs, install updates; works even when settings.json has errors, to repair it |
 | `aproxy migrate [PATH...]` | Rewrite 0.1.x settings.json and config files into the 0.2.x form; `--dry-run` only previews, the original stays as `<file>.0.1.bak`, and whatever needs a decision is left untouched and listed |
 | `aproxy skill list\|show\|install` | Read or install the skill documents that ship with each release (see Skills for agents) |
@@ -710,6 +712,8 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # max_backoff_secs = 320                # retry backoff cap (0 = retry instantly)
 # [[retry.rules]]                      # attempt N with an upstream response stops once N >= max_attempts (0 = no limit, an exemption)
 # path = '/v1/messages/count_tokens(\?.*)?'   # regex over path?query, anchored at both ends
+# status = [400, 404]                  # optional: match only these upstream status codes
+# body = 'not found|not supported'     # optional: search the complete failure body with an unanchored regex
 # max_attempts = 3
 
 [history]
@@ -723,6 +727,13 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # stages = ["request", "retry"]          # request / retry / decide / response / stream / heartbeat / notify
 # env = { RELAY_KEY_A = "sk-a", RELAY_KEY_B = "sk-b" }   # extra environment variables (values are never shown by config show)
 ```
+
+The first rule whose conditions all match wins. Rules apply only to responses already classified as
+failures: `body` never turns a successful answer into an error. When a rule needs the body, both the
+original and decoded bytes must fit in 8 MiB. If either exceeds the limit or aProxy cannot read the
+complete UTF-8 text, it leaves the attempt uncapped rather than risk skipping an exemption and
+applying a broader rule. `body` is new in development builds. aProxy 0.2.0,
+0.2.1-alpha.1 and the offline `check` and `try` tools in `aproxy-format` 0.2.0 reject it.
 
 Runtime data lives in `~/.aproxy/`: `run/` (instance records `<port>.instance.json`, desired-state
 records `<port>.restore.json`, the watchdog record `watchdog.json`, and a short-lived launch-spec

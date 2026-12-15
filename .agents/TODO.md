@@ -69,9 +69,7 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   - 0.1.x 的 settings.json 与 config.toml 的过渡：`aproxy migrate [--dry-run]` 已做完（t13），见 [release-0.2.0](plan/release-0.2.0.md)
     W7 一节与记忆 migration-validation-boundary。
 
-- [ ] **链路视图其余部分**（用户 2026-11-26 定下命令划分）：`config show --chain` 的 overrides 与 formats 已做完（2026-11-26）；
-  `config check` 与其余链路（source、programs、spec，其后 network、headers、retry）未做。用户允许：若拖住 0.2.0，可移到 0.2.1。
-  设计见 [plan/format-chain-view.md](plan/format-chain-view.md)。
+- [ ] **动态链路与插件**：静态检查和八条配置链路已实现；其余的程序握手、插件试运行、运行态与桌面链路见 [plan/format-chain-view.md](plan/format-chain-view.md)。
 ### 0.2.0 之后紧接着（近期，用户 2026-10-12）
 - [ ] **rc.1 全量审查推到 0.2.1 的加固**（2026-11-29 裁定，各条理由在 `.agents/codex.local/v31-*.verify.md`、
   `v32-*`、`v33-*`，汇总在 [codex-tasks-0.2.0](plan/codex-tasks-0.2.0.md) 第 16 条）：Linux 上看门狗改用 pidfd 结束进程（去掉

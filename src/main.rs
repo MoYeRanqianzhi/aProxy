@@ -526,7 +526,7 @@ fn resumes_install(command: &Commands) -> bool {
         },
         Commands::Config(args) => match args.cmd {
             ConfigCmd::Set { .. } | ConfigCmd::Unset { .. } => true,
-            ConfigCmd::Show { .. } | ConfigCmd::Get { .. } => false,
+            ConfigCmd::Check { .. } | ConfigCmd::Show { .. } | ConfigCmd::Get { .. } => false,
         },
         Commands::Settings { cmd } => match cmd {
             SettingsCmd::Set { .. } | SettingsCmd::Unset { .. } => true,

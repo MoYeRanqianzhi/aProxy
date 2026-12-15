@@ -341,7 +341,7 @@ fn client_addr(listen: &str) -> String {
 }
 
 /// 把监听地址里的端口换成 `port`（地址部分原样保留，含 IPv6 的方括号）。
-fn replace_port(listen_addr: &str, port: u16) -> String {
+pub(super) fn replace_port(listen_addr: &str, port: u16) -> String {
     match listen_addr.rsplit_once(':') {
         Some((host, _)) => format!("{host}:{port}"),
         None => listen_addr.to_string(),

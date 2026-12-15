@@ -3103,16 +3103,17 @@ async fn large_upstream_body_reaches_decide_truncated() {
 async fn decision_and_reports_are_recorded_in_the_attempt() {
     let home = TestHome::new();
     let (up, _) = upstream(&[503, 200]).await;
-    let cfg = String::from("[[retry.rules]]\nstatus=[503]\nmax_attempts=1\n")
-        + &layer(
-            &home,
-            "voter",
-            "'decide'",
-            &[
-                "reply",
-                r#"{"decision":"retry","report":{"summary":"decision note","actions":[]}}"#,
-            ],
-        );
+    let cfg =
+        String::from("[[retry.rules]]\nstatus=[503]\nbody='upstream bytes'\nmax_attempts=1\n")
+            + &layer(
+                &home,
+                "voter",
+                "'decide'",
+                &[
+                    "reply",
+                    r#"{"decision":"retry","report":{"summary":"decision note","actions":[]}}"#,
+                ],
+            );
     let (c, url) = running(&home, up, &cfg);
     let response = c.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);

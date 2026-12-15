@@ -340,29 +340,47 @@ export type TextKey =
   | 'proxy'
   | 'proxy_username'
   | 'proxy_password'
+  | 'log_file'
   | 'keepalive.heartbeat';
 
 export type SecondsKey =
   | 'timeouts.connect_secs'
   | 'timeouts.first_byte_secs'
   | 'timeouts.read_idle_secs'
+  | 'retry.max_backoff_secs'
   | 'keepalive.interval_secs';
+
+export type SizeKey = 'max_request_mb' | 'max_response_mb' | 'history.body_budget_mb';
+export type ListKey = 'allowed_hosts' | 'allowed_origins';
+export type RowsKey = 'retry.rules' | 'format';
+export type DeliveryMode = 'retry' | 'forward';
+
+/** 保留参数时传原下标，隐藏的值不用也不能从窗口拼回来。env 只带改了的变量，null 表示删除。 */
+export type ArgEdit = string | { keep: number };
+export interface RowPatch {
+  from?: number;
+  fields: Record<string, string | number | boolean | null | number[] | ArgEdit[] | Record<string, string | null>>;
+}
 
 export type HeaderTable = 'extra_headers' | 'override_headers';
 
 /** 对配置文件的一处修改。只传改了的；没改的密钥不要传 */
 export type Edit =
   | { op: 'set'; key: TextKey; value: string }
-  | { op: 'set'; key: SecondsKey; value: number }
+  | { op: 'set'; key: SecondsKey | SizeKey; value: number }
+  | { op: 'set'; key: 'delivery'; value: DeliveryMode }
+  | { op: 'set'; key: 'disk_cache'; value: boolean }
+  | { op: 'set'; key: ListKey; value: string[] }
+  | { op: 'rows'; key: RowsKey; revision: Token; rows: RowPatch[] }
   | { op: 'set'; key: 'keepalive.trigger'; value: Exclude<Trigger, 'unknown'> }
-  | { op: 'unset'; key: TextKey | SecondsKey | 'keepalive.trigger' }
+  | { op: 'unset'; key: TextKey | SecondsKey | SizeKey | ListKey | RowsKey | 'delivery' | 'disk_cache' | 'keepalive.trigger' }
   | { op: 'set-header'; key: HeaderTable; name: string; value: string }
   | { op: 'unset-header'; key: HeaderTable; name: string };
 
 /** 只读的显示树。map 里的 name 是数据（文件里的键、头名），不是对象属性 */
 export type Cell =
   | { kind: 'none' }
-  | { kind: 'secret'; set: boolean }
+  | { kind: 'secret'; set: boolean; flag?: string }
   | { kind: 'text'; text: string }
   | { kind: 'bool'; value: boolean }
   | { kind: 'integer'; decimal: string }
@@ -377,6 +395,8 @@ export interface ConfigField {
   /** 头表里的一项才有；编辑它时用这里的 table 与 name */
   header: { table: HeaderTable; name: string } | null;
   editable: boolean;
+  /** 只给有序表数组；改动与下标必须来自同一次读取。 */
+  revision?: Token;
 }
 
 export interface Issue {

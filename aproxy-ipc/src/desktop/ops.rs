@@ -184,6 +184,12 @@ pub enum TextKey {
     /// `keepalive.heartbeat` in the application contract.
     #[serde(rename = "keepalive.heartbeat")]
     KeepaliveHeartbeat,
+    /// Log destination in the instance configuration.
+    #[serde(rename = "log_file")]
+    LogFile,
+    /// The file parser checks the delivery mode, as it does for the CLI.
+    #[serde(rename = "delivery")]
+    Delivery,
 }
 
 /// Keys that accept only nonnegative safe integer seconds.
@@ -201,6 +207,55 @@ pub enum SecondsKey {
     /// `keepalive.interval_secs` in the application contract.
     #[serde(rename = "keepalive.interval_secs")]
     KeepaliveIntervalSecs,
+    /// Maximum delay between attempts, including zero for immediate retries.
+    #[serde(rename = "retry.max_backoff_secs")]
+    RetryMaxBackoffSecs,
+}
+
+/// File sizes in MiB. The file parser assigns the meaning of zero per key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeKey {
+    MaxRequestMb,
+    MaxResponseMb,
+    #[serde(rename = "history.body_budget_mb")]
+    HistoryBodyBudgetMb,
+}
+
+/// Boolean instance options.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchKey {
+    DiskCache,
+}
+
+/// These lists replace, rather than extend, the inherited list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListKey {
+    AllowedHosts,
+    AllowedOrigins,
+}
+
+/// Ordered arrays of tables. An empty array is different from an unset override.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RowsKey {
+    #[serde(rename = "retry.rules")]
+    RetryRules,
+    #[serde(rename = "format")]
+    Format,
+}
+
+/// Position in the new array is the requested order. Reuse a row by its original
+/// index so hidden values and comments travel with it, never with its new slot.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowPatch {
+    /// Absent for a new row. Each source row can be used at most once.
+    pub from: Option<usize>,
+    /// Changed columns only, keyed by literal field name, not a TOML path.
+    /// Null removes a column. The host checks the column types for the chosen array.
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Dotted key for the keepalive trigger.
@@ -236,25 +291,47 @@ pub enum HeaderTable {
     OverrideHeaders,
 }
 
-/// A scalar key for an unset. Arbitrary file paths or TOML keys cannot be decoded.
+/// An override to unset. Arbitrary file paths or TOML keys cannot be decoded.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ScalarKey {
+pub enum UnsetKey {
     /// A text-valued key, possibly write-only.
     Text(TextKey),
     /// A timeout or interval.
     Seconds(SecondsKey),
     /// The fixed trigger enumeration.
     Trigger(TriggerKey),
+    Size(SizeKey),
+    Switch(SwitchKey),
+    List(ListKey),
+    Rows(RowsKey),
 }
 /// Each accepted key determines its value type before entering the operation.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Assignment {
     /// Full replacement text may contain a secret; never included in a result or a diagnostic.
-    Text { key: TextKey, value: String },
+    Text {
+        key: TextKey,
+        value: String,
+    },
     /// No implicit string or fractional conversion.
-    Seconds { key: SecondsKey, value: SafeUint },
+    Seconds {
+        key: SecondsKey,
+        value: SafeUint,
+    },
+    Size {
+        key: SizeKey,
+        value: SafeUint,
+    },
+    Switch {
+        key: SwitchKey,
+        value: bool,
+    },
+    List {
+        key: ListKey,
+        value: Vec<String>,
+    },
     /// A known enumeration value, not an arbitrary file literal.
     Trigger {
         key: TriggerKey,
@@ -265,10 +342,16 @@ pub enum Assignment {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Edit {
-    /// Change a single scalar.
+    /// Change a single scalar or string list.
     Set(Assignment),
-    /// Remove a scalar override, possibly revealing an inherited value.
-    Unset { key: ScalarKey },
+    /// Remove an override, possibly revealing an inherited value.
+    Unset { key: UnsetKey },
+    /// Apply an ordered patch against the same array the form displayed.
+    Rows {
+        key: RowsKey,
+        revision: Token,
+        rows: Vec<RowPatch>,
+    },
     /// Change exactly one header. Its value is always write-only.
     SetHeader {
         key: HeaderTable,
@@ -284,8 +367,13 @@ pub enum Edit {
 pub enum Cell {
     /// No effective value.
     None,
-    /// Presence only; no hint or clear text.
-    Secret { set: bool },
+    /// No hint or clear text. Only a recognized inline flag (e.g. `--key`)
+    /// is shown so changing its value does not turn it into a bare argument.
+    Secret {
+        set: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        flag: Option<String>,
+    },
     /// Display text after known-secret substitution.
     Text { text: String },
     /// A file boolean, not a text conversion.
@@ -332,6 +420,9 @@ pub struct ConfigField {
     pub header: Option<HeaderKey>,
     /// Whether a localized control can accept an edit.
     pub editable: bool,
+    /// Comparison token for ordered rows, including hidden and inherited values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Token>,
 }
 
 /// Why inherited credentials did not follow a changed target.

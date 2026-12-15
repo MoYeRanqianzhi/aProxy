@@ -1,7 +1,8 @@
 # format 链路视图
 
-**状态（2026-11-26）**：命令划分已由用户定下（见「用户定下的」）。0.2.0 的 `config show --chain` overrides 与 formats 两条
-已做完（2026-11-26）；其余链路与 `config check` 排在之后，hello 的 `effects` 与插件相关部分随插件一起做（[plugins](plugins.md)）。
+**状态（2026-12-15）**：`config show --chain` 八条静态链路与 `config check` 的启动配置静态检查均已实现（见
+`tests/json_docs.rs`）。只读本地文件，不询问实例、不执行程序。程序握手、hello 的 `effects`、插件试运行、运行中实例的
+`status --chain`、桌面完整视图与 `layers` 仍随插件做（[plugins](plugins.md)）。
 
 ## 来由
 
@@ -99,5 +100,5 @@ hello 回复加可缺省的 `effects`：数组，每项的写法与 `report.acti
   response/stream 报告），各自把 `protocol-convert` 按报告先后串起来，接不上处显示断开；下面一行只写转换次数、首尾是否同一种
   协议。演示数据里 12346 的 Anthropic 请求带一对转换报告。用 `npm run check` 与演示数据在中英两种语言、窄窗口下实看过；没有在
   连着真实实例与真实 convert 的窗口里看过。
-- **0.2.0 之后，随插件**：一（hello 的 `effects` 与官方 aproxy-format 的声明）、二（`config check`、`config show --chain`、
+- **0.2.0 之后，随插件**：一（hello 的 `effects` 与官方 aproxy-format 的声明）、二的动态部分（握手、试运行、
   `status --chain`、桌面）、三（`layers`）。

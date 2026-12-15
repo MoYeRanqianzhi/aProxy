@@ -287,6 +287,9 @@ api_key = 'private-"\long-key' # private
 proxy = 'http://proxy-user:private-password@localhost:8080'
 [extra_headers]
 'x.team' = 'private-header' # keep header comment
+[[retry.rules]]
+body = 'model unavailable|private-header'
+max_attempts = 1
 "#;
     std::fs::write(&p, old).unwrap();
     home.settings(r#"{"ui":{"raw":"ui-private-text"},"watchdog":{"enabled":false}}"#);
@@ -310,7 +313,17 @@ proxy = 'http://proxy-user:private-password@localhost:8080'
         }
     };
     assert!(read.fields.iter().any(|f| f.key == "api_key"
-        && matches!(f.value, aproxy_ipc::desktop::Cell::Secret { set: true })));
+        && matches!(
+            f.value,
+            aproxy_ipc::desktop::Cell::Secret {
+                set: true,
+                flag: None
+            }
+        )));
+    // 规则要显示完整的匹配条件，同时不能把规则里出现的已知凭据送到窗口。
+    let rule = read.fields.iter().find(|f| f.key == "retry.rules").unwrap();
+    assert!(rule.editable && rule.revision.is_some());
+    assert!(json!(rule.value).to_string().contains("model unavailable|"));
     assert_safe(json!(read));
     assert_safe(json!(host.read_settings().await.unwrap()));
     let patch = || -> Vec<Edit> {
@@ -350,6 +363,303 @@ proxy = 'http://proxy-user:private-password@localhost:8080'
             .unwrap()
             .contains("ui-private-text")
     );
+}
+
+#[tokio::test]
+async fn instance_form_edits_limits_lists_and_inherited_rules_without_changing_defaults() {
+    use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, Fault, InstanceOps};
+    let home = TestHome::new();
+    let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
+    let path = home.path().join("config.toml");
+    let original = "base_url = 'https://example.invalid' # keep\napi_key = 'protected-value'\n";
+    std::fs::write(&path, original).unwrap();
+    let defaults = r#"{"defaults":{"allowed_hosts":["example.org"],"retry":{"rules":[{"body":"blocked|protected-value","max_attempts":3},{"status":[429],"max_attempts":0}]}}}"#;
+    home.settings(defaults);
+    let target = ConfigTarget::Default {
+        id: host.list_configs().await.unwrap()[0].target.id.clone(),
+    };
+    let view = host.read_config(target.clone()).await.unwrap();
+    assert!(
+        view.fields
+            .iter()
+            .all(|f| f.editable || matches!(f.key.as_str(), "extra_headers" | "override_headers"))
+    );
+    let rules = view.fields.iter().find(|f| f.key == "retry.rules").unwrap();
+    assert!(!json!(view).to_string().contains("protected-value"));
+    let edits = || -> Vec<Edit> {
+        serde_json::from_value(json!([
+            {"op":"set", "key":"delivery", "value":"forward"},
+            {"op":"set", "key":"disk_cache", "value":false},
+            {"op":"set", "key":"max_request_mb", "value":0},
+            {"op":"set", "key":"max_response_mb", "value":73},
+            {"op":"set", "key":"history.body_budget_mb", "value":0},
+            {"op":"set", "key":"retry.max_backoff_secs", "value":0},
+            {"op":"set", "key":"allowed_hosts", "value":[]},
+            {"op":"set", "key":"allowed_origins", "value":["https://app.example.org"]},
+            {"op":"set", "key":"log_file", "value":"example.log"},
+            {"op":"rows", "key":"retry.rules", "revision":rules.revision, "rows":[
+                {"from":1, "fields":{"path":"/fast", "status":null}},
+                {"from":0, "fields":{"max_attempts":4}},
+                {"fields":{"body":"quota", "status":[400,401], "max_attempts":1}}
+            ]}
+        ]))
+        .unwrap()
+    };
+    let validation = host.validate_config(target.clone(), edits()).await.unwrap();
+    assert!(validation.can_save, "{:?}", validation.diagnostics);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    // 同一表里的全局默认在预览之后变了，旧下标不能套到新规则上。
+    home.settings(&defaults.replace("blocked", "wait"));
+    assert!(matches!(
+        host.write_config(target.clone(), edits(), false).await,
+        Err(Fault::DesktopChanged {})
+    ));
+    home.settings(defaults);
+    host.write_config(target.clone(), edits(), false)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with(original));
+    let file = aproxy::config::view::file_value(&text).unwrap();
+    assert_eq!(
+        file["retry"]["rules"],
+        json!([
+            {"path":"/fast", "max_attempts":0}, {"body":"blocked|protected-value", "max_attempts":4},
+            {"body":"quota", "status":[400,401], "max_attempts":1}
+        ])
+    );
+    assert_eq!(file["retry"]["max_backoff_secs"], 0);
+    assert_eq!(file["history"]["body_budget_mb"], 0);
+    assert_eq!(file["max_request_mb"], 0);
+    assert_eq!(file["max_response_mb"], 73);
+    assert_eq!(file["delivery"], "forward");
+    assert_eq!(file["disk_cache"], false);
+    assert_eq!(file["allowed_hosts"], json!([]));
+    assert_eq!(file["allowed_origins"], json!(["https://app.example.org"]));
+    assert_eq!(file["log_file"], "example.log");
+
+    let view = host.read_config(target.clone()).await.unwrap();
+    let rev = &view
+        .fields
+        .iter()
+        .find(|f| f.key == "retry.rules")
+        .unwrap()
+        .revision;
+    for change in [
+        json!({"body":"["}),
+        json!({"status":[700]}),
+        json!({"max_attempts":null}),
+    ] {
+        let bad = serde_json::from_value(json!([{"op":"rows","key":"retry.rules","revision":rev,"rows":[{"from":0,"fields":change}]}])).unwrap();
+        let Err(Fault::DesktopConfig { diagnostics }) =
+            host.write_config(target.clone(), bad, false).await
+        else {
+            panic!("invalid retry rule accepted or returned the wrong error");
+        };
+        let key = format!(
+            "retry.rules[0].{}",
+            change.as_object().unwrap().keys().next().unwrap()
+        );
+        assert_eq!(diagnostics[0].key.as_deref(), Some(key.as_str()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+    let clear =
+        serde_json::from_value(json!([{"op":"rows","key":"retry.rules","revision":rev,"rows":[]}]))
+            .unwrap();
+    host.write_config(target.clone(), clear, false)
+        .await
+        .unwrap();
+    let view = host.read_config(target.clone()).await.unwrap();
+    let rules = view.fields.iter().find(|f| f.key == "retry.rules").unwrap();
+    assert_eq!(json!(rules.value)["items"], json!([]));
+    let unset = serde_json::from_value(json!([{"op":"unset","key":"retry.rules"},{"op":"unset","key":"history.body_budget_mb"},{"op":"unset","key":"delivery"}])).unwrap();
+    host.write_config(target.clone(), unset, false)
+        .await
+        .unwrap();
+    let view = host.read_config(target).await.unwrap();
+    let field = |key| view.fields.iter().find(|f| f.key == key).unwrap();
+    assert_eq!(
+        json!(field("retry.rules").value)["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        json!(field("history.body_budget_mb").value)["decimal"],
+        "64"
+    );
+    assert_eq!(json!(field("delivery").value)["text"], "retry");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("settings.json")).unwrap(),
+        defaults
+    );
+}
+
+#[tokio::test]
+async fn instance_form_can_create_both_chains_and_edit_inline_or_dotted_rules() {
+    use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, InstanceOps};
+    let home = TestHome::new();
+    let path = home.path().join("config.toml");
+    let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
+    for original in [
+        "",
+        "retry = { rules = [{ max_attempts = 1 }] }",
+        "retry.rules = [{ max_attempts = 1 }]",
+        "[[retry.rules]]\nmax_attempts = 1 # attempt count",
+    ] {
+        std::fs::write(
+            &path,
+            format!("base_url = 'https://example.invalid'\n{original}\n"),
+        )
+        .unwrap();
+        let target = ConfigTarget::Default {
+            id: host.list_configs().await.unwrap()[0].target.id.clone(),
+        };
+        let view = host.read_config(target.clone()).await.unwrap();
+        let revision = |key| &view.fields.iter().find(|f| f.key == key).unwrap().revision;
+        let source = (!original.is_empty()).then_some(0);
+        let patch = serde_json::from_value(json!([
+            {"op":"rows", "key":"retry.rules", "revision":revision("retry.rules"), "rows":[
+                {"from":source,"fields":{"path":"/v1/.*", "max_attempts":2}},
+                {"fields":{"body":"busy", "max_attempts":0}}
+            ]},
+            {"op":"rows", "key":"format", "revision":revision("format"), "rows":[
+                {"fields":{"command":"program", "args":["one argument", ""], "stages":["request"], "env":{"X.Y":"test-value"}}}
+            ]},
+            {"op":"set","key":"retry.max_backoff_secs","value":12}
+        ])).unwrap();
+        host.write_config(target, patch, false).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = aproxy::config::view::file_value(&text).unwrap();
+        assert_eq!(
+            file["retry"],
+            json!({"max_backoff_secs":12,"rules":[
+                {"path":"/v1/.*","max_attempts":2},{"body":"busy","max_attempts":0}
+            ]}),
+            "{text}"
+        );
+        assert_eq!(file["format"][0]["args"], json!(["one argument", ""]));
+        assert_eq!(file["format"][0]["env"], json!({"X.Y":"test-value"}));
+        if original.contains('#') {
+            assert!(text.contains("# attempt count"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordered_format_edits_keep_hidden_arguments_comments_and_env_with_their_program() {
+    use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, Fault, InstanceOps};
+    let home = TestHome::new();
+    let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
+    let path = home.path().join("config.toml");
+    let original = r#"base_url = 'https://example.invalid'
+[[format]]
+command = 'first'
+stages = ['request']
+args = ['--token', 'original-secret', '--key=inline-secret', 'tail']
+timeout_secs = 20 # keep timeout
+[format.env]
+KEEP = 'private-env' # keep env
+DROP = 'discarded'
+[[format]]
+command = 'second'
+stages = ['retry']
+env = { OTHER = 'other-secret' }
+"#;
+    std::fs::write(&path, original).unwrap();
+    let target = ConfigTarget::Default {
+        id: host.list_configs().await.unwrap()[0].target.id.clone(),
+    };
+    let view = host.read_config(target.clone()).await.unwrap();
+    let rev = &view
+        .fields
+        .iter()
+        .find(|f| f.key == "format")
+        .unwrap()
+        .revision;
+    let patch = |rows| -> Vec<Edit> {
+        serde_json::from_value(json!([{"op":"rows","key":"format","revision":rev,"rows":rows}]))
+            .unwrap()
+    };
+    // retry 阶段之后的 request 层也要能重做。排序后先验证整条链，而不是单看每行。
+    let reordered = patch(json!([{"from":1,"fields":{}},{"from":0,"fields":{}}]));
+    assert!(
+        !host
+            .validate_config(target.clone(), reordered)
+            .await
+            .unwrap()
+            .can_save
+    );
+    let edits = || {
+        patch(json!([
+            {"from":1,"fields":{"name":"renamed"}},
+            {"fields":{"command":"third","process":"persistent","stages":["notify"],"required":false,"pool_max":2}},
+            {"from":0,"fields":{"stages":["request","retry"],"timeout_secs":7,"env":{"DROP":null,"A.B":"replacement-secret"},"args":["prefix",{"keep":0},{"keep":1},{"keep":2},"new"]}}
+        ]))
+    };
+    let check = host.validate_config(target.clone(), edits()).await.unwrap();
+    assert!(check.can_save, "{:?}", check.diagnostics);
+    for illegal in [
+        json!([{"from":0,"fields":{}},{"from":0,"fields":{}}]),
+        json!([{"from":0,"fields":{"args":[{"keep":1}]}}]),
+        json!([{"from":0,"fields":{"command":"***"}}]),
+        json!([{"from":0,"fields":{"a.b":true}}]),
+    ] {
+        assert!(matches!(
+            host.write_config(target.clone(), patch(illegal), false)
+                .await,
+            Err(Fault::DesktopBadInput {})
+        ));
+    }
+    // 只改隐藏值，投影不变，下标仍应失效；改无关字段则可以继续保存。
+    std::fs::write(&path, original.replace("private-env", "different-secret")).unwrap();
+    assert!(matches!(
+        host.write_config(target.clone(), edits(), false).await,
+        Err(Fault::DesktopChanged {})
+    ));
+    std::fs::write(&path, format!("disk_cache = false\n{original}")).unwrap();
+    host.write_config(target.clone(), edits(), false)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("timeout_secs = 7 # keep timeout") && text.contains("# keep env"),
+        "{text}"
+    );
+    let file = aproxy::config::view::file_value(&text).unwrap();
+    assert_eq!(file["disk_cache"], false);
+    let programs = &file["format"];
+    assert_eq!(programs[0]["name"], "renamed");
+    assert_eq!(programs[0]["env"], json!({"OTHER":"other-secret"}));
+    assert_eq!(programs[1]["command"], "third");
+    assert_eq!(programs[1]["required"], false);
+    assert_eq!(programs[2]["command"], "first");
+    assert_eq!(
+        programs[2]["env"],
+        json!({"KEEP":"private-env", "A.B":"replacement-secret"})
+    );
+    assert_eq!(
+        programs[2]["args"],
+        json!([
+            "prefix",
+            "--token",
+            "original-secret",
+            "--key=inline-secret",
+            "new"
+        ])
+    );
+    let projection = json!([view, check, host.read_config(target).await.unwrap()]).to_string();
+    assert!(projection.contains(r#""flag":"--key""#));
+    for secret in [
+        "original-secret",
+        "inline-secret",
+        "private-env",
+        "other-secret",
+        "replacement-secret",
+    ] {
+        assert!(!projection.contains(secret));
+    }
 }
 
 #[tokio::test]
@@ -1020,11 +1330,14 @@ async fn run_form_binds_the_read_destination_and_keeps_launch_overrides_private(
         .await
         .unwrap();
     assert!(!json!(view).to_string().contains(secret));
-    assert!(
-        view.fields
-            .iter()
-            .any(|f| f.key == "api_key" && matches!(f.value, Cell::Secret { set: false }))
-    );
+    assert!(view.fields.iter().any(|f| f.key == "api_key"
+        && matches!(
+            f.value,
+            Cell::Secret {
+                set: false,
+                flag: None
+            }
+        )));
     let target = ConfigTarget::Run {
         run,
         expected_file: view.file_token,

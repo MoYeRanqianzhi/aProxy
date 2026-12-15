@@ -1101,7 +1101,8 @@ worker_idle_secs = 0           # 不因闲置回收，冷却记录不会白白�
 - 匹配器：
   - `path`：对客户端请求的「路径?查询串」整体做正则匹配，自动锚定，查询串不可省略（沿用 bounded_retry_paths）。
   - `status`：上游状态码的数组。
-  - `body`：R 级，0.2.x 实现；0.2.0 遇到就报 `config_not_supported`。
+  - `body`：0.2.0 的 R 级预留，至 0.2.1-alpha.1 遇到都报 `config_not_supported`。后续实现（2026-12-15）：
+    非空正则搜索完整 UTF-8 错误正文，不自动锚定。原始体和解码后各限 8 MiB；不可判定时规则表不封顶，不跳过可能的豁免。
   - 规则里出现其他任何键，都按 D-14 报 `config_unknown_key`，所以以后新增的匹配器在旧版本上是拒绝启动，而不是放宽。
 - 规则只匹配有上游响应的失败（`upstream_status`、`upstream_error_body`）；网络类失败不封顶，format 自身的连续故障由熔断处理（§10.9）。
 - **`max_attempts`**（必填）：

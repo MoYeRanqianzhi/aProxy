@@ -288,6 +288,7 @@ alias help:
 alias list: --json -h --help
 alias remove: -h --help
 config: --config -h --help
+config check: --config --json -h --help
 config get: --config --json -h --help
 config help:
 config set: --config --json -h --help
@@ -566,6 +567,7 @@ fn json_commands_finish_with_one_document_even_without_stderr() {
         (&["migrate", "--dry-run"], "migration"),
         (&["find"], "config_invalid"),
         (&["alias", "list"], "config_invalid"),
+        (&["config", "check"], "config_invalid"),
         (&["config", "show"], "config_invalid"),
         (&["config", "get", "base_url"], "config_invalid"),
         (&["config", "set", "base_url", "x"], "config_invalid"),
@@ -699,6 +701,7 @@ fn json_command_io_errors_keep_a_result_after_preflight() {
     let home = TestHome::new();
     let directory = home.path().to_str().unwrap();
     for args in [
+        &["config", "check", "--config", directory][..],
         &["config", "show", "--config", directory][..],
         &["start", "--api-key", "-"],
         &["config", "set", "base_url", "-"],

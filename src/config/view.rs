@@ -131,26 +131,11 @@ pub fn effective_value(resolved: &Resolved, file: Option<&Value>) -> Value {
             "heartbeat": String::from_utf8_lossy(cfg.keepalive_heartbeat()),
         })),
     );
-    let rules: Vec<Value> = cfg
-        .retry_rules
-        .iter()
-        .map(|rule| {
-            let mut entry = Map::new();
-            if let Some(path) = &rule.path {
-                entry.insert("path".to_string(), path.clone().into());
-            }
-            if let Some(status) = &rule.status {
-                entry.insert("status".to_string(), json!(status));
-            }
-            entry.insert("max_attempts".to_string(), rule.max_attempts.into());
-            Value::Object(entry)
-        })
-        .collect();
     put(
         "retry",
         Some(json!({
             "max_backoff_secs": cfg.max_retry_backoff_secs,
-            "rules": rules,
+            "rules": cfg.retry_rules,
         })),
     );
     put(

@@ -416,7 +416,7 @@ development package (see above).
 | Linux (x86_64 / aarch64, glibc and musl) | Full support; the headless gnu build requires glibc ≥ 2.28, the desktop gnu build glibc ≥ 2.34 and WebKitGTK ≥ 2.40 (glibc floors asserted at build time in the release pipeline); older glibc and musl systems use the statically linked musl build (headless only) |
 | macOS (Apple Silicon / Intel) | Full support; every commit runs the whole test suite on Apple Silicon macOS, where the watchdog, installs and upgrades, and the desktop window have also been tried by hand. The Intel build is cross-compiled and has not been run on an Intel Mac |
 
-Known issues in 0.2.0 that are not fixed yet, and how to work around them until they are: [docs/known-issues.md](docs/known-issues.md) (in Chinese).
+[Fixes and performance results in 0.2.1-alpha.1](CHANGELOG.md) · [Known limitations and workarounds in 0.2.x](docs/known-issues.md) (both in Chinese)
 
 ## Quick start
 

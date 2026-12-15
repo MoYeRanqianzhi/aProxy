@@ -33,6 +33,9 @@ through these steps:
    the client with the upstream's status, headers and body bytes. Streaming responses are replayed as a
    chunked stream; compressed bodies are forwarded still compressed.
 
+From 0.2.1-alpha.1, aProxy allows 60 seconds to read the client's request headers and 120 seconds
+to wait for the next chunk of the upload. Neither timer limits upstream generation or retries.
+
 If the client disconnects at any step, aProxy aborts the in-flight upstream request and stops
 retrying, so an abandoned request stops consuming tokens. A client that resends starts a new request
 from step 1.
@@ -47,9 +50,9 @@ Forward-only mode replaces steps 3 to 8 with plain streaming; see Forward-only m
 | Upstream outcome | Decision |
 |---|---|
 | Connect, send or read error, including `timeouts.connect_secs`, `timeouts.first_byte_secs` or `timeouts.read_idle_secs` expiring, and a body cut off midway | Retry |
-| Status 400-599, every 4xx included | Retry |
+| Status 400-599, every 4xx included, or an unexpected 101 (from 0.2.1-alpha.1) | Retry |
 | Status 2xx/3xx whose body is a JSON object with a non-null `error` field or `"type": "error"` | Retry |
-| SSE event or NDJSON line containing such an error object, or a failed `response.failed` event as described below | Retry |
+| SSE event or NDJSON line containing such an error object, or a `response.failed` event matching the conditions below | Retry |
 | Response larger than `max_response_mb` | Stop with `502` `x-aproxy-error: response_too_large` (`details.limit_bytes`) |
 | Local disk write or read failed after the response spilled to disk | Stop with `507` `x-aproxy-error: local_storage_failed` (`details.op` names the step) |
 | A failure that came with a response and matches a `[[retry.rules]]` entry whose `max_attempts` is reached | Pass that response through (see Retry rules) |

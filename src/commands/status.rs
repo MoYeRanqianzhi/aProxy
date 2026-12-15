@@ -175,6 +175,17 @@ fn print_live(live: &[&Enumerated], now: u64) {
             "{}",
             text::launch_line(current(), &info.launch_reason, &info.launch_note)
         );
+        for plugin in &status.plugins {
+            let field = |key: &str| plugin[key].as_str().unwrap_or_default();
+            println!(
+                "  plugin[{}] {} {} ({}, {})",
+                field("name"),
+                field("program"),
+                field("version"),
+                field("source"),
+                field("status")
+            );
+        }
         let err_text = match &activity.last_error {
             // 码在前，便于按码检索；没有码的（更旧的实例）只显示说明
             Some(e) => text::recent(

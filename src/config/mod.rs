@@ -213,6 +213,8 @@ pub struct Config {
     pub allowed_origins: Option<Vec<String>>,
     /// 按配置顺序保存的程序链；同一条目的各阶段共用一个 worker 池与熔断器。
     pub formats: Vec<file::FormatEntry>,
+    /// 全局在前，本地在后。只有启动与配置预览会运行它们。
+    pub plugins: Vec<file::PluginEntry>,
     /// 守护日志文件路径（自定义去向）：不设时写入 `~/.aproxy/logs/` 下按启动
     /// 时刻随机命名的文件（文件名不含端口——端口是易变标识，换端口重启后
     /// 日志照样按实例连续可查，实际路径由实例经 IPC 上报，客户端不拼路径）。
@@ -305,6 +307,7 @@ impl Default for Config {
             allowed_hosts: None,
             allowed_origins: None,
             formats: Vec::new(),
+            plugins: Vec::new(),
             log_file: None,
             spool_dir_override: None,
         }
@@ -646,10 +649,15 @@ impl Config {
         }
         let is_secret_flag =
             |arg: &str| SECRET_ARG_FLAGS.iter().any(|f| f.eq_ignore_ascii_case(arg));
-        for format in &self.formats {
-            known.extend(format.env.values().cloned());
+        for (env, args) in self
+            .formats
+            .iter()
+            .map(|e| (&e.env, &e.args))
+            .chain(self.plugins.iter().map(|e| (&e.env, &e.args)))
+        {
+            known.extend(env.values().cloned());
             let mut next_is_secret = false;
-            for arg in &format.args {
+            for arg in args {
                 if std::mem::take(&mut next_is_secret) {
                     known.push(arg.clone());
                 } else if is_secret_flag(arg) {

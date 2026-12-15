@@ -182,6 +182,7 @@ impl DesktopHome {
 /// 原始层也要收集：继承被拒或被覆盖的凭据仍可能被复制进另一个普通字段。
 fn collect_settings_secrets(raw: &Value, out: &mut Vec<String>) {
     collect_config_secrets(&raw["defaults"], out);
+    collect_program_secrets(&raw["plugins"], out);
     if let Some(url) = raw["update"]["download_proxy"].as_str() {
         collect_url(url, out);
     }
@@ -225,7 +226,12 @@ fn collect_config_secrets(doc: &Value, out: &mut Vec<String>) {
             }
         }
     }
-    if let Some(programs) = doc["format"].as_array() {
+    for key in ["format", "plugin"] {
+        collect_program_secrets(&doc[key], out);
+    }
+}
+fn collect_program_secrets(rows: &Value, out: &mut Vec<String>) {
+    if let Some(programs) = rows.as_array() {
         for f in programs {
             if let Some(env) = f["env"].as_object() {
                 out.extend(env.values().filter_map(Value::as_str).map(str::to_owned));

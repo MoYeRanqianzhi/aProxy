@@ -72,7 +72,7 @@ impl JsonOutput {
                 cmd: AliasCmd::List { json },
             } => *json,
             Commands::Config(a) => match &a.cmd {
-                ConfigCmd::Check { json }
+                ConfigCmd::Check { json, .. }
                 | ConfigCmd::Show { json, .. }
                 | ConfigCmd::Get { json, .. }
                 | ConfigCmd::Set { json, .. }

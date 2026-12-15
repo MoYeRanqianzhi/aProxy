@@ -188,6 +188,9 @@ fn restore_placeholders(
     key: &str,
     file: &Path,
 ) -> Result<Value, EditError> {
+    if key == "plugins" {
+        return crate::config::view::restore_placeholders(new, old, key, file);
+    }
     if aproxy_ipc::redact::is_placeholder(&new) {
         return match old {
             Some(original @ Value::String(_)) => Ok(original.clone()),
@@ -227,6 +230,9 @@ fn restore_placeholders(
 /// 读出口用的形状：密钥换成占位对象，URL 里的 userinfo 与查询串的值打码。`value` 是整份
 /// settings（文件里的键，或补上内置默认之后的）。
 pub fn redacted(mut value: Value) -> Value {
+    if let Some(entries) = value.get_mut("plugins") {
+        crate::config::view::redact_programs(entries);
+    }
     // `defaults` 里是 config.toml 的键，密钥的规则与 config.toml 是同一份
     if let Some(defaults) = value.get_mut("defaults").and_then(Value::as_object_mut) {
         crate::config::view::redact_table(defaults);
@@ -251,6 +257,8 @@ pub fn builtin_value() -> Value {
         "aliases": {},
         "config_dirs": [],
         "defaults": {},
+        "plugins": [],
+        "plugin_skip_checks": [],
         "watchdog": {
             "enabled": d.watchdog,
             "heartbeat_secs": d.watchdog_heartbeat_secs,

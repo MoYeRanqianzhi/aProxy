@@ -11,7 +11,7 @@ use std::{
 use tokio::io::AsyncWriteExt;
 #[path = "i18n/format_fault.rs"]
 pub(crate) mod fault_text;
-mod pool;
+pub(crate) mod pool;
 mod response;
 pub(crate) use pool::{Fault, FormatSlot, Formats, Pool, StreamWorker};
 pub(crate) use response::decode_response_body;
@@ -166,10 +166,16 @@ pub struct StartupError {
 impl StartupError {
     /// 使用读者的语言解释此工作进程的握手故障；原分类与退出码保持不变。
     pub fn render(&self, lang: aproxy_ipc::i18n::Lang) -> String {
+        if let Fault::Plugin(error) = &self.fault {
+            return error.render(lang);
+        }
         fault_text::handshake(lang, &self.name, self.fault.render(lang), self.code())
     }
     /// 稳定诊断码区分阶段与协议不匹配。
     pub fn code(&self) -> &'static str {
+        if let Fault::Plugin(error) = &self.fault {
+            return error.code();
+        }
         if matches!(self.fault, Fault::Stages(_)) {
             "format_stage_unsupported"
         } else {
@@ -178,11 +184,15 @@ impl StartupError {
     }
     /// 不可用是运行错误，静态不匹配是配置错误。
     pub fn exit_code(&self) -> u8 {
+        if let Fault::Plugin(error) = &self.fault {
+            return error.exit_code();
+        }
         if self.fault.unavailable() { 1 } else { 3 }
     }
     /// 与码表对应的诊断细节；阶段取配置值，不取进程的任意文本。
     pub fn details(&self) -> serde_json::Value {
         match &self.fault {
+            Fault::Plugin(error) => error.details.clone(),
             Fault::Stages(s) => serde_json::json!({"format":self.name,"stages":s}),
             f => serde_json::json!({"format":self.name,"kind":f.kind()}),
         }

@@ -63,14 +63,20 @@ pub enum Source {
 pub struct Defaults {
     pub file: PathBuf,
     pub values: FileConfig,
+    pub plugin_skip_checks: Vec<String>,
 }
 
 impl Defaults {
     /// settings.json 的 `defaults` 段就是这一层。
     pub fn from_settings(settings: &Settings, file: &Path) -> Self {
+        let mut values = settings.defaults.clone();
+        if !settings.plugins.is_empty() {
+            values.plugin = Some(settings.plugins.clone());
+        }
         Defaults {
             file: file.to_path_buf(),
-            values: settings.defaults.clone(),
+            plugin_skip_checks: settings.plugin_skip_checks.clone(),
+            values,
         }
     }
 }
@@ -100,6 +106,17 @@ pub struct Resolved {
     /// 全局默认里没有被继承的凭据（见 [`Withheld`]）
     pub withheld: Vec<Withheld>,
     pub diagnostics: Vec<Diagnostic>,
+    /// 只在配置插件时保留输入层。插件改掉目标后要重新判断凭据归属，不能把生效值当作用户文件。
+    pub(crate) plugin_input: Option<Box<PluginInput>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PluginInput {
+    pub file: Value,
+    pub path: PathBuf,
+    pub defaults: Defaults,
+    pub overrides: Overrides,
+    pub env_proxy: bool,
 }
 
 impl Resolved {
@@ -390,6 +407,45 @@ fn resolve_inner(
         super::DEFAULT_KEEPALIVE_HEARTBEAT.to_string(),
     );
     let formats = pick_or(s, "format", &f.format, &None, Vec::new());
+    let mut plugins = d.plugin.clone().unwrap_or_default();
+    if !plugins.is_empty() {
+        s.winners.insert("plugin".into(), Source::Settings);
+    }
+    if let Some(local) = &f.plugin {
+        if !local.is_empty() || plugins.is_empty() {
+            s.winners.insert("plugin".into(), Source::Toml);
+        }
+        for (i, entry) in local.iter().enumerate() {
+            if plugins.iter().any(|global| global.name == entry.name) {
+                diagnostics.push(Diagnostic {
+                    code: "config_conflict",
+                    severity: Level::Error,
+                    file: path.display().to_string(),
+                    key: Some(format!("plugin[{i}].name")),
+                    line: None,
+                    column: None,
+                    message: Reason::PluginName,
+                    details: Map::new(),
+                });
+            }
+        }
+        plugins.extend_from_slice(local);
+    }
+    let plugin_input = (!plugins.is_empty()).then(|| {
+        let mut file = text
+            .and_then(super::view::file_value)
+            .unwrap_or_else(|| json!({}));
+        file.as_object_mut().unwrap().remove("plugin");
+        let mut defaults = defaults.clone();
+        defaults.values.plugin = None;
+        Box::new(PluginInput {
+            file,
+            path: path.to_path_buf(),
+            defaults,
+            overrides: overrides.clone(),
+            env_proxy,
+        })
+    });
 
     let config = Config {
         base_url: base_url.unwrap_or_default(),
@@ -490,6 +546,7 @@ fn resolve_inner(
             Vec::new(),
         )),
         formats,
+        plugins,
         log_file,
         spool_dir_override: None,
     }
@@ -498,6 +555,13 @@ fn resolve_inner(
 
     // 合并之后的语义问题。文件解析已经报过的（同码同键）不再报一遍
     for problem in config.problems() {
+        // 插件可以提供上游；其他配置错误仍在执行任何程序之前拒绝。
+        if !config.plugins.is_empty()
+            && problem.key == "base_url"
+            && problem.code == "config_missing_key"
+        {
+            continue;
+        }
         if diagnostics
             .iter()
             .any(|d| d.code == problem.code && d.key.as_deref() == Some(problem.key.as_str()))
@@ -597,6 +661,7 @@ fn resolve_inner(
 
     Resolved {
         config,
+        plugin_input,
         sources,
         withheld,
         diagnostics,
@@ -753,6 +818,7 @@ mod tests {
         Defaults {
             file: PathBuf::from("settings.json"),
             values,
+            ..Default::default()
         }
     }
 

@@ -772,6 +772,12 @@ pub const TABLE: &[Code] = &[
         &[],
     ),
     diagnostic(
+        "plugin_failed",
+        Severity::Varies,
+        "A plugin did not complete the startup handoff.",
+        &[req("plugin", T::String), req("kind", T::String)],
+    ),
+    diagnostic(
         "format_handshake_failed",
         Severity::Varies,
         "A format's handshake failed at startup.",

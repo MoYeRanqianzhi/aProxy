@@ -202,7 +202,9 @@ message!(settings_unset(), en: "Remove a key and return to the built-in default.
 
 message!(config_file(), en: "Configuration alias or path to inspect or edit. Defaults to default_config in settings.json, otherwise ~/.aproxy/config.toml", zh: "要查看或修改的配置文件：别名或路径。不写时用默认配置文件（settings.json 的 default_config，否则 ~/.aproxy/config.toml）");
 
-message!(config_check(), en: "Check syntax and startup configuration after applying defaults. Exit 3 on configuration errors. Does not bind a port, start programs or contact the upstream", zh: "检查语法和合并默认值后的启动配置。配置错误时以 3 退出。不绑定端口、不启动程序、不连接上游");
+message!(config_check(), en: "Check startup configuration and dry-run declared plugins. Does not bind a port or send requests", zh: "检查启动配置并试运行已声明的插件。不绑定端口，不发送请求");
+message!(check_formats(), en: "Also start each format for a handshake only", zh: "另外拉起每个 format，只做握手");
+message!(preview(), en: "Run plugins in dry-run mode and show their merged configuration without starting an instance", zh: "试运行插件并显示叠加后的配置，不启动实例");
 
 message!(config_show(), en: "Print the values in the file. Credentials are shown as placeholders. Invalid files are shown with diagnostics and exit code 3", zh: "打印配置文件里写了的值。密钥显示成占位，不给明文。文件有错误时照样显示，附上诊断，退出码 3");
 

@@ -553,11 +553,15 @@ pub struct ConfigArgs {
 pub enum ConfigCmd {
     #[command(about = help::config_check(current()))]
     Check {
+        #[arg(long, help = help::check_formats(current()))]
+        formats: bool,
         #[arg(long, help = help::json(current()))]
         json: bool,
     },
     #[command(about = help::config_show(current()))]
     Show {
+        #[arg(long, conflicts_with = "chain", help = help::preview(current()))]
+        preview: bool,
         #[arg(help = help::effective(current()))]
         #[arg(long)]
         effective: bool,

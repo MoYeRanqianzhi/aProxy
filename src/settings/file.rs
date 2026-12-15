@@ -28,7 +28,7 @@ pub const SCHEMA: u64 = 1;
 pub const LANGUAGES: &[&str] = &["system", "en", "zh-CN"];
 
 /// `defaults` 里不收的 config.toml 键：它们属于单个实例，两个实例不可能相同。
-const NOT_IN_DEFAULTS: &[&str] = &["listen_addr", "log_file", "format"];
+const NOT_IN_DEFAULTS: &[&str] = &["listen_addr", "log_file", "format", "plugin"];
 
 /// 解析 settings.json 的文本。`file` 只用来填诊断的 `file` 字段。
 ///
@@ -110,8 +110,53 @@ pub fn parse(text: &str, file: &Path) -> (Settings, Vec<Diagnostic>) {
     if let Some(dirs) = root.string_list(&mut ctx, "config_dirs") {
         settings.config_dirs = dirs;
     }
+    if let Some(names) = root.string_list(&mut ctx, "plugin_skip_checks") {
+        for (i, name) in names.into_iter().enumerate() {
+            if crate::config::file::valid_plugin_name(&name)
+                && !settings.plugin_skip_checks.contains(&name)
+            {
+                settings.plugin_skip_checks.push(name);
+            } else {
+                ctx.push(
+                    "config_invalid_value",
+                    &format!("plugin_skip_checks[{i}]"),
+                    Reason::PluginName,
+                    json!({}),
+                );
+            }
+        }
+    }
     if let Some(defaults) = root.object(&mut ctx, "defaults") {
         settings.defaults = read_defaults(&mut ctx, &defaults, file);
+    }
+    // 全局与本地共用同一份条目校验，错误位置仍指回用户写的 JSON 数组。
+    if let Some(value) = root.get("plugins") {
+        match to_toml(value) {
+            Ok(entries) => {
+                let mut doc = toml_edit::DocumentMut::new();
+                doc["plugin"] = toml_edit::Item::Value(entries);
+                let (parsed, diagnostics) = crate::config::file::parse(&doc.to_string(), file);
+                settings.plugins = parsed.plugin.unwrap_or_default();
+                for entry in &mut settings.plugins {
+                    entry.global = true;
+                }
+                for mut d in diagnostics {
+                    d.key = d.key.map(|key| key.replacen("plugin", "plugins", 1));
+                    d.line = None;
+                    d.column = None;
+                    ctx.diagnostics.push(d);
+                }
+            }
+            Err(inner) => {
+                let key = format!("plugins{inner}");
+                ctx.push(
+                    "config_type",
+                    &key,
+                    Reason::TomlValue { key: key.clone() },
+                    json!({}),
+                );
+            }
+        }
     }
     if let Some(w) = root.object(&mut ctx, "watchdog") {
         if let Some(v) = w.boolean(&mut ctx, "enabled") {
@@ -314,6 +359,7 @@ fn read_defaults(ctx: &mut Ctx, defaults: &Obj, file: &Path) -> FileConfig {
     let layer = crate::config::resolve::Defaults {
         file: file.to_path_buf(),
         values: values.clone(),
+        ..Default::default()
     };
     let resolved = crate::config::resolve::resolve_text(
         None,

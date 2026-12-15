@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 
-use aproxy::config::{self, Config};
+use aproxy::config;
 use aproxy::daemon;
 use aproxy::settings;
 use aproxy::spawn::startup::{LaunchReason, LaunchReport};
@@ -51,14 +51,14 @@ pub(crate) enum ServeFailure {
 /// `cfg_path` 是这个实例的配置文件，None = 没有配置文件。`spec` 是后台实例的拉起规格，
 /// None = 前台实例：日志在控制台，不写期望状态记录（关掉终端就是用户要它停下）。
 pub(crate) async fn serve_forever(
-    cfg: Config,
+    mut resolved: config::Resolved,
     cfg_path: Option<&std::path::Path>,
     spec: Option<aproxy::spec::InstanceSpec>,
     launch: aproxy::spec::Launch,
 ) -> Result<(), ServeFailure> {
     let daemon_child = spec.is_some();
+    let cfg = &resolved.config;
     let listen_addr = cfg.listen_addr.clone();
-    let base_url = cfg.base_url.clone();
     // 给人看的配置文件路径；没有配置文件时为空串
     let cfg_display = cfg_path
         .map(|p| p.display().to_string())
@@ -76,16 +76,6 @@ pub(crate) async fn serve_forever(
         cfg_path.map(|_| cfg_display.as_str()),
         cfg_abs.as_deref(),
     );
-    let behavior = daemon::behavior_of(&cfg);
-    let state = aproxy::proxy::AppState::new(cfg);
-    // 磁盘缓存开着时，建出本进程自己的 spool 目录（按进程分，不按端口：见
-    // daemon::spool_dir_name）。别的进程崩溃留下的目录不在这里清——这时还没 bind，本进程
-    // 可能马上因为端口被占而退出；清理在开始服务之后做。
-    if let Some(dir) = &state.spool_dir {
-        daemon::prepare_spool_dir(dir);
-    }
-    let app = aproxy::proxy::router(state.clone());
-
     let listener = match tokio::net::TcpListener::bind(&listen_addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -142,60 +132,110 @@ pub(crate) async fn serve_forever(
     // 用户自定义；前台实例无文件，为 null）——客户端（aproxy logs/start 提示）
     // 一律经 IPC/注册表向实例索取，不按端口拼路径。
     let daemon_log_path = resolved_daemon_log();
-    let info = daemon::InstanceRecord {
+    let instance_id = aproxy::proxy::AppState::new_instance_id();
+    let initial_secrets = cfg.known_secrets();
+    let mut info = daemon::InstanceRecord {
         pid: std::process::id(),
         // 身份锚点：实例现算现写的启动标记（看门狗收养/处决/选举与 stop --force 按
         // 「pid + 本值」防 pid 复用，与二进制名无关）。算不出（没有定义标记的平台）落
         // 空串，这样的记录无法核验身份
         start: aproxy_ipc::ledger::start_marker(std::process::id()).unwrap_or_default(),
         // 与请求标识的前半段是同一个值：拿着一个 request_id 就认得出它是哪一次运行的
-        instance_id: state.instance_id.to_string(),
+        instance_id: instance_id.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         listen_addr: actual_addr.clone(),
         config_path: cfg_path.map(|_| cfg_display.clone()),
         // 注册表与 IPC ping 都会把它交给 status 展示（只用于展示），脱敏后再登记
-        base_url: state.history.redacted_url(&base_url),
+        base_url: initial_secrets.replace(&aproxy_ipc::redact::url(&cfg.base_url)),
         started_at: daemon::now_millis(),
         log_path: daemon_log_path.as_ref().map(|p| p.display().to_string()),
         foreground: !daemon_child,
         launch_reason: launch.reason,
-        launch_note: state
-            .history
-            .secrets()
-            .replace(launch.note.as_deref().unwrap_or_default()),
+        launch_note: initial_secrets.replace(launch.note.as_deref().unwrap_or_default()),
     };
-    tracing::info!(launch_reason = %info.launch_reason, launch_note = %info.launch_note, "Instance started");
-    if let Err(e) = daemon::write_instance_file(&info) {
-        tracing::warn!(error = %e, "Could not write the instance registry; proxy traffic is unaffected");
-    }
-
-    // IPC 控制通道（端点已在注册前创建好）：ping/shutdown 走命名管道，与代理
-    // 端口完全隔离。活动时间戳与观测计数由 AppState 持有（请求热路径更新），IPC ping 实时读取——
-    // 直接复用 `state.stats` 这**同一份**：此处曾另建一个 IpcStats 只共享活动
-    // 时间戳，导致「请求 / 重试 / 最近错误」对任何实例都恒为 0（时间戳正常掩盖了它）。
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let control = std::sync::Arc::new(daemon::ControlState {
-        record: info.clone(),
-        behavior,
-        run_dir: daemon::run_dir().display().to_string(),
-        stats: state.stats.clone(),
-        history: state.history.clone(),
-        on_shutdown: stop_tx,
-        stop_requested: std::sync::Mutex::new(false),
-    });
-
-    // 端口已占用；握手期间 IPC 报 starting，慢程序不能让启动者误判为已就绪。
-    state
-        .stats
-        .starting
-        .store(true, std::sync::atomic::Ordering::Release);
-    let ipc_task = {
-        let control = control.clone();
-        tokio::spawn(async move { daemon::serve_ipc(ipc_endpoint, control).await })
-    };
-    // 信号订阅从握手一直保持到退出，避免从 starting 转入 serving 时漏掉终止通知。
+    // 提前占住 IPC 端点。只有交接期间需要临时的空历史；无插件实例直接构造最终状态。
+    // 两代控制状态共享停机锁，旧连接收到的 stop 也必须阻止期望记录复活。
     use futures_util::FutureExt as _;
+    use std::sync::{Arc, atomic::Ordering};
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_requested = Arc::new(std::sync::Mutex::new(false));
     let stopping = stop_signal(stop_rx).shared();
+    let control_for = |record: &daemon::InstanceRecord,
+                       cfg: &config::Config,
+                       stats: Arc<daemon::IpcStats>,
+                       history| {
+        stats.starting.store(true, Ordering::Release);
+        Arc::new(daemon::ControlState {
+            record: record.clone(),
+            behavior: daemon::behavior_of(cfg),
+            run_dir: daemon::run_dir().display().to_string(),
+            stats,
+            history,
+            on_shutdown: stop_tx.clone(),
+            stop_requested: stop_requested.clone(),
+        })
+    };
+    let register = |record: &daemon::InstanceRecord| {
+        if let Err(e) = daemon::write_instance_file(record) {
+            tracing::warn!(error = %e, "Could not write the instance registry; proxy traffic is unaffected");
+        }
+    };
+    let mut endpoint = Some(ipc_endpoint);
+    let mut starting = None;
+    let session = if cfg.plugins.is_empty() {
+        aproxy::plugin::Session::default()
+    } else {
+        let history = aproxy::history::History::new(0, initial_secrets, instance_id.clone());
+        let mut stats = daemon::IpcStats::default();
+        stats.plugins = cfg.plugins.iter().map(|p| serde_json::json!({"name":p.name,"source":aproxy::plugin::source(p),"status":"starting","timeout_secs":p.timeout_secs})).collect();
+        let (tx, rx) =
+            tokio::sync::watch::channel(control_for(&info, cfg, Arc::new(stats), history));
+        let task = tokio::spawn(daemon::serve_starting(endpoint.take().unwrap(), rx));
+        register(&info);
+        let address = daemon::endpoint_for(&port);
+        let result = tokio::select! {
+            result = aproxy::plugin::handoff(&mut resolved,&info,&address) => Some(result),
+            _ = stopping.clone() => None,
+        };
+        match result {
+            Some(Ok(session)) => {
+                starting = Some((tx, task));
+                session
+            }
+            other => {
+                if let Some(Err(e)) = &other {
+                    let _ = aproxy::spawn::publish_startup_failure(&daemon::run_dir(), &info, e);
+                }
+                task.abort();
+                let _ = task.await;
+                daemon::remove_registry_files(&actual_addr);
+                return other.transpose().map(|_| ()).map_err(ServeFailure::Format);
+            }
+        }
+    };
+    let base_url = resolved.config.base_url.clone();
+    let state = aproxy::proxy::AppState::for_instance(resolved.config, instance_id, &session);
+    if let Some(dir) = &state.spool_dir {
+        daemon::prepare_spool_dir(dir);
+    }
+    let app = aproxy::proxy::router(state.clone());
+    info.base_url = state.history.redacted_url(&base_url);
+    info.launch_note = state.history.secrets().replace(&info.launch_note);
+    tracing::info!(launch_reason = %info.launch_reason, launch_note = %info.launch_note, "Instance started");
+    register(&info);
+    let control = control_for(
+        &info,
+        &state.config,
+        state.stats.clone(),
+        state.history.clone(),
+    );
+    let ipc_task = if let Some((tx, task)) = starting {
+        let initial = tx.send_replace(control.clone());
+        initial.history.announce_closing("startup");
+        task
+    } else {
+        tokio::spawn(daemon::serve_ipc(endpoint.unwrap(), control.clone()))
+    };
     let mut outcome = if state.config.formats.is_empty() {
         Some(Ok(()))
     } else {

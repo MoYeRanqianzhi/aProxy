@@ -151,6 +151,9 @@ pub fn effective_value(resolved: &Resolved, file: Option<&Value>) -> Value {
                 .unwrap_or_else(|| json!([])),
         ),
     );
+    if !cfg.plugins.is_empty() || file.is_some_and(|v| v.get("plugin").is_some()) {
+        put("plugin", Some(json!(cfg.plugins)));
+    }
     Value::Object(root)
 }
 
@@ -171,14 +174,9 @@ pub fn redacted(mut value: Value) -> Value {
 ///
 /// 类型不对的值（校验会报出来的）不动。
 pub fn redact_table(table: &mut Map<String, Value>) {
-    let secret = |value: &mut Value| {
-        if let Value::String(text) = value {
-            *value = redact::placeholder(text);
-        }
-    };
     for key in ["api_key", "proxy_password"] {
         if let Some(item) = table.get_mut(key) {
-            secret(item);
+            mask_secret(item);
         }
     }
     for key in ["base_url", "proxy"] {
@@ -190,15 +188,30 @@ pub fn redact_table(table: &mut Map<String, Value>) {
         if let Some(headers) = table.get_mut(headers).and_then(Value::as_object_mut) {
             for (name, item) in headers.iter_mut() {
                 if redact::is_secret_header(name) {
-                    secret(item);
+                    mask_secret(item);
                 }
             }
         }
     }
-    let formats = table.get_mut("format").and_then(Value::as_array_mut);
+    for key in ["format", "plugin"] {
+        if let Some(entries) = table.get_mut(key) {
+            redact_programs(entries);
+        }
+    }
+}
+
+fn mask_secret(value: &mut Value) {
+    if let Value::String(text) = value {
+        *value = redact::placeholder(text);
+    }
+}
+
+/// 实例、全局插件和 format 使用相同的参数脱敏与写回规则。
+pub(crate) fn redact_programs(entries: &mut Value) {
+    let formats = entries.as_array_mut();
     for entry in formats.into_iter().flatten() {
         if let Some(env) = entry.get_mut("env").and_then(Value::as_object_mut) {
-            env.values_mut().for_each(secret);
+            env.values_mut().for_each(mask_secret);
         }
         if let Some(args) = entry.get_mut("args").and_then(Value::as_array_mut) {
             let mut after_flag = false;
@@ -276,7 +289,7 @@ pub fn restore_placeholders(
             }
             Ok(Value::Object(out))
         }
-        Value::Array(entries) if key == "format" => {
+        Value::Array(entries) if matches!(key, "format" | "plugin" | "plugins") => {
             let old_entries = old.and_then(Value::as_array);
             let mut out = Vec::with_capacity(entries.len());
             for (index, entry) in entries.into_iter().enumerate() {
@@ -289,7 +302,7 @@ pub fn restore_placeholders(
                 out.push(restore_format_entry(
                     entry,
                     old_entry,
-                    &format!("format[{index}]"),
+                    &format!("{key}[{index}]"),
                     file,
                 )?);
             }
@@ -461,7 +474,7 @@ pub fn key_kind(key: &str) -> Option<KeyKind> {
         [
             "extra_headers" | "override_headers" | "max_request_mb" | "max_response_mb"
             | "disk_cache" | "allowed_hosts" | "allowed_origins" | "timeouts" | "keepalive"
-            | "retry" | "history" | "format",
+            | "retry" | "history" | "format" | "plugin",
         ]
         | [
             "timeouts",
@@ -523,14 +536,20 @@ pub fn override_values(resolved: &Resolved, file: Option<&Value>) -> Value {
 }
 
 fn redact_arg_urls(value: &mut Value) {
-    let formats = value.get_mut("format").and_then(Value::as_array_mut);
-    for entry in formats.into_iter().flatten() {
-        let args = entry.get_mut("args").and_then(Value::as_array_mut);
-        for arg in args.into_iter().flatten() {
-            if let Value::String(text) = arg
-                && !is_inline_placeholder(text)
-            {
-                *text = redact::url(text);
+    for key in ["format", "plugin"] {
+        for entry in value
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let args = entry.get_mut("args").and_then(Value::as_array_mut);
+            for arg in args.into_iter().flatten() {
+                if let Value::String(text) = arg
+                    && !is_inline_placeholder(text)
+                {
+                    *text = redact::url(text);
+                }
             }
         }
     }

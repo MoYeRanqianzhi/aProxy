@@ -1,0 +1,219 @@
+//! 插件协议通过真实命令行、子进程、控制端点与独立 home 验证，不接触用户实例。
+mod common;
+use common::{APROXY, TestHome};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+fn entry(name: &str, mode: &str, layer: Value) -> Value {
+    let path = Path::new(APROXY)
+        .with_file_name("examples")
+        .join(format!("plugin-probe{}", std::env::consts::EXE_SUFFIX));
+    assert!(path.is_file(), "cargo build --example plugin-probe");
+    json!({"name":name,"command":path,"args":[mode],"env":{"LAYER":layer.to_string()},"timeout_secs":if mode == "hang" {1} else {10}})
+}
+
+fn config(h: &TestHome, value: Value) {
+    fs::write(
+        h.path().join("config.toml"),
+        aproxy::config::view::to_document(&value),
+    )
+    .unwrap();
+}
+
+fn run(h: &TestHome, args: &[&str], code: i32) -> Value {
+    let out = h.cmd().args(args).arg("--json").output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{args:?}: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&out.stdout)))
+}
+
+#[test]
+fn declared_plugins_are_sequential_and_only_the_instance_runs_the_real_handoff() {
+    let h = TestHome::new();
+    let first = entry(
+        "shared",
+        "",
+        json!({"base_url":"https://first.test","retry":{"max_backoff_secs":7}}),
+    );
+    h.settings(&json!({"watchdog":{"enabled":false},"plugins":[first]}).to_string());
+    let local = entry(
+        "local",
+        "resident",
+        json!({"base_url":"https://second.test","retry":{"max_backoff_secs":4},"history":{"body_budget_mb":11}}),
+    );
+    config(
+        &h,
+        json!({"listen_addr":"127.0.0.1:0","api_key":"private-example-key","plugin":[local]}),
+    );
+    let original = fs::read(h.path().join("config.toml")).unwrap();
+    let preview = run(&h, &["config", "show", "--preview"], 0);
+    assert_eq!(preview["values"]["base_url"], "https://second.test");
+    assert_eq!(preview["sources"]["retry.max_backoff_secs"], "plugin:local");
+    assert_eq!(preview["plugins"][0]["source"], "settings");
+    assert_eq!(
+        run(&h, &["config", "check"], 0)["plugins"][1]["name"],
+        "local"
+    );
+    assert!(!h.path().join("data/plugins").exists());
+    let doc = run(
+        &h,
+        &[
+            "start",
+            "--base-url",
+            "https://cli.test",
+            "--reason",
+            "plugin",
+            "--note",
+            "TUI",
+        ],
+        0,
+    );
+    let port = doc["port"].to_string();
+    let current = run(&h, &["status"], 0);
+    run(&h, &["stop", &port], 0);
+    assert_eq!(
+        doc["instance"]["instance"]["base_url"],
+        "https://second.test"
+    );
+    assert_eq!(doc["instance"]["behavior"]["history"]["body_budget_mb"], 11);
+    assert_eq!(
+        current["instances"][0]["status"]["plugins"][1]["program"],
+        "probe"
+    );
+    let dir = h.path().join("data/plugins/local");
+    let raw = fs::read_to_string(dir.join("observed.json")).unwrap();
+    assert!(!raw.contains("private-example-key"));
+    let r: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(r["protocols"], json!([1]));
+    assert_eq!(r["note"], "TUI");
+    assert_eq!(r["reason"], "plugin");
+    assert_eq!(r["config"]["values"]["base_url"], "https://first.test");
+    assert_eq!(r["config"]["values"]["api_key"], json!({"secret":true}));
+    assert_eq!(r["config"]["sources"]["base_url"], "plugin:shared");
+    assert_eq!(fs::read(h.path().join("config.toml")).unwrap(), original);
+    for _ in 0..100 {
+        if dir.join("eof").is_file() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("plugin did not receive EOF");
+}
+
+#[test]
+fn mandatory_reply_errors_are_bounded_and_do_not_publish_a_ready_instance() {
+    let h = TestHome::new();
+    h.settings(r#"{"watchdog":{"enabled":false}}"#);
+    for (mode, kind, code) in [
+        ("short", "exited", 1),
+        ("missing", "exited", 1),
+        ("large", "invalid_reply", 3),
+        ("invalid", "invalid_reply", 3),
+        ("reject", "failure", 1),
+        ("hang", "timeout", 1),
+    ] {
+        config(
+            &h,
+            json!({"base_url":"https://a.test","listen_addr":"127.0.0.1:0","plugin":[entry("probe",mode,json!({}))]}),
+        );
+        let d = run(&h, &["start"], code);
+        assert_eq!(d["error"]["code"], "plugin_failed", "{d}");
+        assert_eq!(d["error"]["details"]["kind"], kind, "{d}");
+        assert!(!d.to_string().contains("DO-NOT-ECHO"));
+    }
+    assert_eq!(run(&h, &["status"], 0)["instances"], json!([]));
+}
+
+#[test]
+fn format_keep_retains_hidden_values_and_target_changes_recheck_global_credentials() {
+    let h = TestHome::new();
+    h.settings(r#"{"watchdog":{"enabled":false},"defaults":{"base_url":"https://old.test","api_key":"old-example-key"}}"#);
+    let entry = entry(
+        "preset",
+        "",
+        json!({"base_url":"https://new.test","format":[{"name":"preset/b","command":"b","stages":["request"]},{"keep":"user/a"}]}),
+    );
+    config(
+        &h,
+        json!({"format":[{"name":"user/a","command":"a","args":["--key","private-args"],"env":{"K":"private-env"},"stages":["request"]}],"plugin":[entry]}),
+    );
+    let d = run(&h, &["config", "show", "--preview"], 0);
+    assert_eq!(d["sources"]["format.preset/b"], "plugin:preset");
+    assert_eq!(d["sources"]["format.user/a"], "toml");
+    assert_eq!(d["values"]["format"][1]["env"]["K"]["secret"], true);
+    assert_eq!(d["withheld"][0]["key"], "api_key");
+    assert!(d["values"].get("api_key").is_none());
+    assert!(!d.to_string().contains("private-"));
+}
+
+#[test]
+fn invalid_layers_stop_before_any_later_plugin() {
+    let h = TestHome::new();
+    for layer in [
+        json!({"listen_addr":"0.0.0.0:12"}),
+        json!({"log_file":"file"}),
+        json!({"plugin":[]}),
+        json!({"format":[{"keep":"gone"}]}),
+        json!({"format":[{"name":"other/f","command":"f","stages":["request"]}]}),
+        json!({"retry":{"rules":[{"max_attempts":null}]}}),
+        json!({"no_such_option":1}),
+    ] {
+        config(
+            &h,
+            json!({"base_url":"https://a.test","plugin":[entry("first","",layer),entry("never","reject",json!({}))]}),
+        );
+        let d = run(&h, &["config", "check"], 3);
+        assert_eq!(d["error"]["details"]["plugin"], "first", "{d}");
+    }
+}
+
+#[test]
+fn settings_are_additive_and_secret_placeholders_survive_reordering() {
+    let h = TestHome::new();
+    let global = entry("shared", "", json!({"base_url":"https://secret.test"}));
+    let local = entry("local", "", json!({"history":{"body_budget_mb":9}}));
+    h.settings(&json!({"plugins":[global,local]}).to_string());
+    let mut shown = run(&h, &["settings", "get", "plugins"], 0);
+    assert!(!shown.to_string().contains("secret.test"));
+    let entries = shown["value"].as_array_mut().unwrap();
+    entries.reverse();
+    run(
+        &h,
+        &["settings", "set", "plugins", &json!(entries).to_string()],
+        0,
+    );
+    config(&h, json!({"listen_addr":"127.0.0.1:0"}));
+    let result = run(&h, &["config", "show", "--preview"], 0);
+    assert_eq!(result["values"]["history"]["body_budget_mb"], 9);
+    assert_eq!(result["values"]["base_url"], "https://secret.test");
+    config(&h, json!({"plugin":[global]}));
+    let bad = run(&h, &["config", "show", "--preview"], 3);
+    assert_eq!(bad["diagnostics"][0]["key"], "plugin[0].name");
+}
+
+#[test]
+fn check_is_explicit_and_names_the_skipped_check() {
+    let h = TestHome::new();
+    let mut probe = entry("probe", "", json!({}));
+    let copy = h.path().join(format!("sh{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(probe["command"].as_str().unwrap(), &copy).unwrap();
+    probe["command"] = json!(copy);
+    probe["args"] = json!(["-c"]);
+    config(&h, json!({"base_url":"https://a.test","plugin":[probe]}));
+    run(&h, &["config", "show", "--effective"], 0);
+    assert_eq!(
+        run(&h, &["config", "check"], 3)["error"]["details"]["kind"],
+        "blocked"
+    );
+    h.settings(r#"{"plugin_skip_checks":["probe"]}"#);
+    assert_eq!(
+        run(&h, &["config", "check"], 0)["plugins"][0]["check"],
+        "skipped"
+    );
+}

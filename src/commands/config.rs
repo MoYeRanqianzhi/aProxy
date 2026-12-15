@@ -55,7 +55,7 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
     // 给了 --config：别名优先；不是别名就当路径，文件可以还不存在（对一个新路径 set，就是
     // 在建一份新实例的配置）。没给：默认配置文件
     let json = match &cmd {
-        ConfigCmd::Check { json }
+        ConfigCmd::Check { json, .. }
         | ConfigCmd::Show { json, .. }
         | ConfigCmd::Get { json, .. }
         | ConfigCmd::Set { json, .. }
@@ -78,8 +78,14 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
         }
     };
     match cmd {
-        ConfigCmd::Check { json } => check(&path, config.is_some(), json),
+        ConfigCmd::Check { json, formats } => check(&path, config.is_some(), formats, json).await,
         ConfigCmd::Show {
+            preview: true,
+            json,
+            ..
+        } => preview(&path, config.is_some(), json).await,
+        ConfigCmd::Show {
+            preview: false,
             effective,
             chain,
             json,
@@ -161,14 +167,47 @@ fn read_view(
 }
 
 /// 检查只给结论和定位，不回显配置内容。即使配置无效，机器调用者也能拿到全部诊断。
-fn check(path: &Path, explicit: bool, json: bool) {
-    let (_, resolved, _) = read_view(path, explicit, false, json);
+async fn check(path: &Path, explicit: bool, formats: bool, json: bool) {
+    let (_, mut resolved, _) = read_view(path, explicit, false, json);
+    let mut checked = None;
+    let mut handshakes = None;
+    if resolved.is_valid() && !resolved.config.plugins.is_empty() {
+        let session = aproxy::plugin::preview(&mut resolved, path, "check")
+            .await
+            .unwrap_or_else(|e| super::Failure::handshake(&e).exit(json));
+        checked = Some(session.plugins);
+    }
+    if resolved.is_valid() && formats {
+        handshakes = Some(
+            aproxy::plugin::probe_formats(&resolved.config)
+                .await
+                .unwrap_or_else(|e| super::Failure::handshake(&e).exit(json)),
+        );
+    }
     if json {
-        print_doc(json!({
+        let mut doc = json!({
             "file": path.display().to_string(), "valid": resolved.is_valid(),
             "diagnostics": resolved.diagnostics,
-            "not_checked": ["port_availability", "external_programs", "upstream_connectivity"]
-        }));
+            "not_checked": ["port_availability", "upstream_connectivity"]
+        });
+        if !formats {
+            doc["not_checked"] = json!([
+                "port_availability",
+                if checked.is_some() {
+                    "formats"
+                } else {
+                    "external_programs"
+                },
+                "upstream_connectivity"
+            ]);
+        }
+        if let Some(entries) = checked {
+            doc["plugins"] = json!(entries);
+        }
+        if let Some(entries) = handshakes {
+            doc["formats"] = json!(entries);
+        }
+        print_doc(doc);
     } else {
         println!("{}", text::file(current(), path.display()));
         if resolved.is_valid() {
@@ -176,6 +215,40 @@ fn check(path: &Path, explicit: bool, json: bool) {
         }
     }
     show_diagnostics(&resolved);
+}
+
+/// 单独的动态预览入口；普通 show/get 仍然只读文件，不能因查看配置而执行第三方程序。
+async fn preview(path: &Path, explicit: bool, json: bool) {
+    let (_, mut resolved, _) = read_view(path, explicit, false, json);
+    if !resolved.is_valid() {
+        if json {
+            print_doc(
+                json!({"file":path.display().to_string(),"valid":false,"diagnostics":resolved.diagnostics}),
+            );
+        }
+        return show_diagnostics(&resolved);
+    }
+    let session = aproxy::plugin::preview(&mut resolved, path, "preview")
+        .await
+        .unwrap_or_else(|e| super::Failure::handshake(&e).exit(json));
+    let mut values = view::effective_value(&resolved, None);
+    values["format"] = json!(resolved.config.formats);
+    let values = view::redacted(values);
+    if json {
+        let sources = if session.plugins.is_empty() {
+            json!(resolved.sources)
+        } else {
+            json!(session.sources)
+        };
+        print_doc(
+            json!({"file":path.display().to_string(), "values":values,"sources":sources,"plugins":session.plugins,"withheld":resolved.withheld,"diagnostics":resolved.diagnostics}),
+        );
+    } else {
+        print!("{}", view::to_document(&view::for_display(values)));
+        for plugin in session.plugins {
+            println!("# plugin {}: {}", plugin["name"], plugin["overrides"]);
+        }
+    }
 }
 
 /// `config show`：文件里写了的值；`--effective` 时是生效的值、各自的来源与没有继承的凭据。
@@ -720,6 +793,15 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
         );
     }
 
+    for p in &cfg.plugins {
+        println!(
+            "plugin.{} [{}] = {} ({}s)",
+            p.name,
+            aproxy::plugin::source(p),
+            json!(p.command),
+            p.timeout_secs
+        );
+    }
     // 每条配置只展示一次，阶段顺序按文件列出；凭据不参与展示。
     if cfg.formats.is_empty() {
         line("format", "[]".to_string());

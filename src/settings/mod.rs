@@ -45,6 +45,10 @@ pub struct Settings {
     /// 取这里的值。不含 `listen_addr`、`log_file`、`format`——它们属于单个实例。凭据类的
     /// 默认值只发给它所属的目标，见 `config::resolve`。
     pub defaults: FileConfig,
+    /// 全局插件先于每份文件的本地插件运行；不是 defaults 的整数组替换语义。
+    pub plugins: Vec<crate::config::file::PluginEntry>,
+    /// 只有 home 的设置可以按条目名明确允许直接解释命令文本。
+    pub plugin_skip_checks: Vec<String>,
     /// 配置文件别名表：名称 → config.toml 的绝对路径。
     /// 供 `aproxy start/stop <别名>` 快捷定位配置。
     pub aliases: HashMap<String, String>,
@@ -141,6 +145,8 @@ impl Default for Settings {
         Self {
             language: "system".to_string(),
             defaults: FileConfig::default(),
+            plugins: Vec::new(),
+            plugin_skip_checks: Vec::new(),
             aliases: HashMap::new(),
             default_config: None,
             config_dirs: Vec::new(),

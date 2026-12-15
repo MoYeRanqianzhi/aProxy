@@ -207,7 +207,7 @@ pub struct ControlState {
     /// 「用户已经要它停下」：收到过不带 `keep_restore` 的 shutdown。期望状态记录的写与删
     /// 都在这把锁下进行，置位之后不再写——否则启动途中收到 stop 的实例，会在记录被删掉
     /// 之后又把它写回来，随后被 restore 或看护者拉起
-    pub stop_requested: std::sync::Mutex<bool>,
+    pub stop_requested: Arc<std::sync::Mutex<bool>>,
 }
 
 impl ControlState {
@@ -259,6 +259,15 @@ impl ControlState {
 
 /// 在已创建的端点上提供控制服务，直到进程退出。
 pub async fn serve_ipc(endpoint: IpcEndpoint, state: Arc<ControlState>) {
+    imp::accept_loop(endpoint.0, tokio::sync::watch::channel(state).1).await
+}
+
+/// 保持同一个监听端点；插件交接完成后，后续连接直接使用最终的状态与历史。
+/// 用整份快照切换，避免一次 ping 混用新上游与旧的统计数据。
+pub async fn serve_starting(
+    endpoint: IpcEndpoint,
+    state: tokio::sync::watch::Receiver<Arc<ControlState>>,
+) {
     imp::accept_loop(endpoint.0, state).await
 }
 
@@ -266,7 +275,7 @@ pub async fn serve_ipc(endpoint: IpcEndpoint, state: Arc<ControlState>) {
 #[cfg(test)]
 async fn serve_endpoint(endpoint: String, state: Arc<ControlState>) -> io::Result<()> {
     let listener = imp::bind(&endpoint).await?;
-    imp::accept_loop(listener, state).await;
+    imp::accept_loop(listener, tokio::sync::watch::channel(state).1).await;
     Ok(())
 }
 
@@ -274,6 +283,9 @@ async fn serve_endpoint(endpoint: String, state: Arc<ControlState>) -> io::Resul
 /// 原子计数全部 Relaxed——只用于展示与告警，无跨线程因果序需求。
 #[derive(Debug, Default)]
 pub struct IpcStats {
+    /// 启动时一次生成，查询状态才读取；不向请求处理加入插件调用。
+    pub plugins: Vec<serde_json::Value>,
+    pub(crate) format_owners: Vec<Option<String>>,
     /// 与请求记录使用同一组凭据做替换；没有请求历史的空计数器没有配置密钥。
     history: Option<Arc<crate::history::History>>,
     /// 池的生命期由实例持有；IPC 仅读取快照，不延长进程生命期。
@@ -1729,7 +1741,10 @@ fn status_snapshot(state: &ControlState) -> InstanceStatus {
 }
 
 /// 非 format 状态保持原有采样频率，熔断事件只替换它自己那一项。
-fn status_with_formats(state: &ControlState, formats: Vec<serde_json::Value>) -> InstanceStatus {
+fn status_with_formats(
+    state: &ControlState,
+    mut formats: Vec<serde_json::Value>,
+) -> InstanceStatus {
     use std::sync::atomic::Ordering::Relaxed;
     let stats = &state.stats;
     let phase = if *state.on_shutdown.borrow() {
@@ -1741,7 +1756,13 @@ fn status_with_formats(state: &ControlState, formats: Vec<serde_json::Value>) ->
     } else {
         InstanceState::Serving
     };
+    for (format, owner) in formats.iter_mut().zip(&stats.format_owners) {
+        if let Some(name) = owner {
+            format["plugin"] = serde_json::json!(name);
+        }
+    }
     InstanceStatus {
+        plugins: stats.plugins.clone(),
         instance: state.record.clone(),
         state: phase,
         behavior: state.behavior.clone(),
@@ -1837,7 +1858,10 @@ mod imp {
 
     /// 接受循环：为每个连接 spawn 处理任务，并始终备好下一个监听实例。不会
     /// 返回——单个连接出错只丢掉那一个实例，控制通道本身要一直在。
-    pub async fn accept_loop(listener: Listener, state: Arc<ControlState>) {
+    pub async fn accept_loop(
+        listener: Listener,
+        state: tokio::sync::watch::Receiver<Arc<ControlState>>,
+    ) {
         let Listener {
             endpoint,
             first: mut server,
@@ -1859,7 +1883,7 @@ mod imp {
             let current = std::mem::replace(&mut server, next);
             match connected {
                 Ok(()) => {
-                    let state = state.clone();
+                    let state = state.borrow().clone();
                     tokio::spawn(async move {
                         let _ = handle_conn(current, state).await;
                     });
@@ -1937,7 +1961,10 @@ mod imp {
     /// 时删 `run/<端口>.sock`，迁移到新版本时它若还没退役，那条路径上可能已是
     /// 新实例的 socket。所以每秒看一眼，名字没了就在原路径重建；本进程自己在
     /// 退出（已收到 shutdown，或退出流程删了 socket）时不重建。
-    pub async fn accept_loop(listener: Listener, state: Arc<ControlState>) {
+    pub async fn accept_loop(
+        listener: Listener,
+        state: tokio::sync::watch::Receiver<Arc<ControlState>>,
+    ) {
         let Listener { mut listener, path } = listener;
         let mut check = tokio::time::interval(Duration::from_secs(1));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1968,13 +1995,13 @@ mod imp {
                             continue;
                         }
                     }
-                    let state = state.clone();
+                    let state = state.borrow().clone();
                     tokio::spawn(async move {
                         let _ = handle_conn(stream, state).await;
                     });
                 }
                 _ = check.tick() => {
-                    let retiring = *state.on_shutdown.borrow()
+                    let retiring = *state.borrow().on_shutdown.borrow()
                         || super::SOCKET_RETIRED.load(std::sync::atomic::Ordering::Relaxed);
                     let missing = matches!(
                         std::fs::symlink_metadata(&path),
@@ -2063,7 +2090,7 @@ mod tests {
             stats: Arc::new(IpcStats::default()),
             history: sample_history(),
             on_shutdown,
-            stop_requested: std::sync::Mutex::new(false),
+            stop_requested: Default::default(),
         };
         (Arc::new(state), rx)
     }
@@ -2259,7 +2286,7 @@ mod tests {
                 stats: Arc::new(IpcStats::default()),
                 history: sample_history(),
                 on_shutdown,
-                stop_requested: std::sync::Mutex::new(false),
+                stop_requested: Default::default(),
             }
         };
         let path = crate::spec::restore_path_in(dir.path(), "59761");
@@ -2682,7 +2709,7 @@ mod tests {
         let _occupied: Vec<_> = (0..crate::history::MAX_SUBSCRIBERS)
             .map(|_| state.history.subscribe().unwrap())
             .collect();
-        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let server = tokio::spawn(serve_ipc(IpcEndpoint(listener), state));
         let expected = aproxy_ipc::client::RunIdentity {
             pid: std::process::id(),
             instance_id: "retired".into(),
@@ -2704,7 +2731,7 @@ mod tests {
         let mut record = sample_info(port);
         record.pid = std::process::id() + 1;
         let (state, _rx) = control(record);
-        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let server = tokio::spawn(serve_ipc(IpcEndpoint(listener), state));
         assert!(!wait_until_gone_in(dir.path(), port, Duration::from_millis(25)).await);
         server.abort();
     }
@@ -2720,7 +2747,7 @@ mod tests {
         let mut current = sample_info(port);
         current.pid = std::process::id();
         let (state, _rx) = control(current.clone());
-        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let server = tokio::spawn(serve_ipc(IpcEndpoint(listener), state));
         let mut old = current.clone();
         old.instance_id = "previous".into();
         assert!(!wait_until_gone_in(dir.path(), port, Duration::ZERO).await);
@@ -2752,7 +2779,7 @@ mod tests {
         let endpoint = endpoint_for_in(dir.path(), "wrong-peer");
         let listener = imp::bind(&endpoint).await.unwrap();
         let (state, _rx) = control(sample_info("0"));
-        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let server = tokio::spawn(serve_ipc(IpcEndpoint(listener), state));
         let result = ipc_subscribe_in(dir.path(), "wrong-peer").await;
         server.abort();
         assert!(matches!(result, Err(IpcError::Protocol(_))));
@@ -2772,7 +2799,7 @@ mod tests {
         let first = recorded_request(&state.history, 41);
         let second = recorded_request(&state.history, 42);
         let listener = imp::bind(&endpoint).await.unwrap();
-        let server = tokio::spawn(imp::accept_loop(listener, state.clone()));
+        let server = tokio::spawn(serve_ipc(IpcEndpoint(listener), state.clone()));
         let read = |op: ReadOp| {
             let run = dir.path();
             async move { ipc_read_in(run, "readops", &op).await }
@@ -3393,7 +3420,7 @@ mod tests {
             "the upstream returned 502",
         );
         let listener = imp::bind(&endpoint).await.unwrap();
-        let server = tokio::spawn(imp::accept_loop(listener, state.clone()));
+        let server = tokio::spawn(serve_ipc(IpcEndpoint(listener), state.clone()));
 
         // ping：状态快照带实时观测值与能力清单
         let status = request_raw(&endpoint, IpcOp::Ping).await.unwrap();

@@ -288,11 +288,11 @@ alias help:
 alias list: --json -h --help
 alias remove: -h --help
 config: --config -h --help
-config check: --config --json -h --help
+config check: --config --formats --json -h --help
 config get: --config --json -h --help
 config help:
 config set: --config --json -h --help
-config show: --config --effective --chain --json -h --help
+config show: --config --preview --effective --chain --json -h --help
 config unset: --config --json -h --help
 desktop: -h --help
 doctor: --json -h --help

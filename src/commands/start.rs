@@ -15,7 +15,7 @@ use aproxy::cli::StartArgs;
 use aproxy::daemon;
 use aproxy::ops::start::{
     ConfigError, Preflight, PreflightError, launch, load_lenient, overrides_from_cli, preflight,
-    resolve_runtime_config,
+    resolve_start_in,
 };
 use aproxy::ops::target::resolve_config_target;
 use aproxy::spec;
@@ -65,7 +65,7 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
     let explicit = args.config.is_some() || target.is_some();
     let cfg_file: Option<&Path> = (explicit || cfg_path.exists()).then_some(cfg_path.as_path());
     let overrides = overrides_from_cli(&args);
-    let cfg = match resolve_runtime_config(&overrides, cfg_file) {
+    let resolved = match resolve_start_in(&aproxy_ipc::home::home(), &overrides, cfg_file) {
         Ok(c) => c,
         Err(mut e) => {
             // 启动目标可能不在 home 的目录清单中；把解析出的实际路径带进同一份双语诊断。
@@ -80,6 +80,7 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
             return config_failure(&e).report(json);
         }
     };
+    let cfg = &resolved.config;
     let listen_addr = cfg.listen_addr.clone();
     let port = daemon::port_of(&listen_addr).to_string();
 
@@ -144,7 +145,7 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
 
     let launch_info = args.launch.resolve("start");
     if args.foreground {
-        return match serve_forever(cfg, cfg_file, None, launch_info).await {
+        return match serve_forever(resolved, cfg_file, None, launch_info).await {
             Ok(()) => 0,
             Err(ServeFailure::Launch(reason)) => {
                 report_launch(reason, None);
@@ -178,27 +179,24 @@ pub(crate) async fn handle_start_cmd(mut args: StartArgs) -> u8 {
     println!("{}", text::started(current()));
     println!("  pid: {}", info.instance.pid);
     println!("{}", text::listen(current(), &info.instance.listen_addr));
-    println!(
-        "{}",
-        text::base(current(), &aproxy_ipc::redact::url(&cfg.base_url))
-    );
-    if !cfg.base_url.is_empty() {
+    println!("{}", text::base(current(), &info.instance.base_url));
+    if !info.instance.base_url.is_empty() {
         // 与上一行同一出口：这一行同样会被整段粘贴求助
-        let base = aproxy_ipc::redact::url(cfg.base_url.trim_end_matches('/'));
+        let base = info.instance.base_url.trim_end_matches('/');
         println!(
             "{}",
             text::client(current(), &client_addr(&info.instance.listen_addr))
         );
-        println!("{}", text::upstream(current(), &base));
+        println!("{}", text::upstream(current(), base));
     }
     // 仅转发模式是放弃重试保障的取舍，启动提示里必须显式说出来
     // （父进程的 cfg 已完成 settings 注入，取值与后台实例一致）
-    if cfg.forward_only_enabled() {
+    if info.behavior.delivery == "forward" {
         println!("{}", text::forward(current()));
     }
     // 外部转换器改变了「原样透传」的承诺，启动提示必须显式说出来
-    if !cfg.formats.is_empty() {
-        println!("{}", text::formats(current(), cfg.formats.len()));
+    if !info.formats.is_empty() {
+        println!("{}", text::formats(current(), info.formats.len()));
     }
     match cfg_file {
         Some(path) => println!("{}", text::config(current(), path.display())),
@@ -278,13 +276,15 @@ pub(crate) async fn handle_serve_cmd(spec_path: &Path) -> u8 {
     };
     crate::server::init_daemon_logging(&log_path);
 
-    let mut cfg = match resolve_runtime_config(&spec.overrides, cfg_file) {
+    let mut resolved = match resolve_start_in(&aproxy_ipc::home::home(), &spec.overrides, cfg_file)
+    {
         Ok(cfg) => cfg,
         Err(e) => {
             report_launch(e.reason(), Some(spec_path));
             return 1;
         }
     };
+    let cfg = &mut resolved.config;
     // 配置解析出的端口是 0（由系统分配）而规格里钉着上次拿到的端口：回到那个端口，客户端
     // 配的就是它。配置已经改成固定端口时以配置为准，钉住的端口作废
     if daemon::port_of(&cfg.listen_addr) == "0" {
@@ -303,7 +303,7 @@ pub(crate) async fn handle_serve_cmd(spec_path: &Path) -> u8 {
             true,
         );
     }
-    if let Err(failure) = serve_forever(cfg, cfg_file, Some(spec), launch_info).await {
+    if let Err(failure) = serve_forever(resolved, cfg_file, Some(spec), launch_info).await {
         let e = match failure {
             ServeFailure::Launch(reason) => {
                 report_launch(reason, Some(spec_path));

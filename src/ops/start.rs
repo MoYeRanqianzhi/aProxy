@@ -102,6 +102,15 @@ pub fn resolve_runtime_config_in(
     overrides: &Overrides,
     cfg_path: Option<&Path>,
 ) -> Result<Config, ConfigError> {
+    resolve_start_in(home, overrides, cfg_path).map(|r| r.config)
+}
+
+/// 服务进程还需要各键的来源与启动时的输入层，不能在插件调用之间重新读文件。
+pub fn resolve_start_in(
+    home: &Path,
+    overrides: &Overrides,
+    cfg_path: Option<&Path>,
+) -> Result<config::Resolved, ConfigError> {
     if let Some(path) = cfg_path
         && !path.exists()
     {
@@ -148,7 +157,7 @@ pub fn resolve_runtime_config_in(
         );
     }
     if resolved.is_valid() {
-        return Ok(resolved.config);
+        return Ok(resolved);
     }
     let mut diagnostics = resolved.errors().cloned().collect();
     if let Some(path) = cfg_path {

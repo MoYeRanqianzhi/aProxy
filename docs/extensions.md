@@ -207,6 +207,29 @@ uninstalls the extension and chooses to remove its data.
 `Run` is `{ port, instanceId }`: an action is refused rather than sent to a different instance
 that took the same port. Take it from the card you showed the user (`card.run`).
 
+### Editing an instance configuration
+
+Read the target first. For a running instance, include the returned `fileToken` as `expectedFile`
+on the target when validating and writing. Send only changes, not the displayed values: secrets
+are masked, and some values come from global defaults. A `set` replaces a scalar or a list of
+hosts or origins. An `unset` removes the local override. Validate the edits before writing and
+show `instancesToRestart` from the result; saving never restarts an instance.
+
+For `retry.rules` and `format`, use `{ op: 'rows', key, revision, rows }` with the `revision` of
+the field you read. Supply the complete **order** but only changed **columns**: each row is
+`{ from: originalIndex, fields: { ... } }` with zero-based indices. Omit `from` for a new row,
+omit a row to delete it, and use `null` to remove a column. For example, to swap two rules and
+change the limit on the previously first rule, send
+`rows: [{ from: 1, fields: {} }, { from: 0, fields: { max_attempts: 3 } }]`.
+`rows: []` overrides inherited rules with an empty list. Re-read on `desktop_changed` rather
+than applying old indices to a different list.
+
+Within a format row, `env` is a map of changed variable names to new strings or `null` for
+deletion. If changing `args`, send each new argument as a string and each retained argument as
+`{ keep: originalIndex }` within that program. Keep secret flag/value pairs together. Changing
+the configured programs changes what the instance runs on its next start, not the workers
+already serving requests.
+
 ### Working with a format program
 
 An extension can be the interface of a format program (see the aproxy-format skill): list the

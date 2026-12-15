@@ -7,6 +7,8 @@
 
 - `aproxy config check [--config 别名或路径] [--json]` 检查单份配置的语法和合并默认值后的启动配置，不启动实例或外部程序。
 - `aproxy config show --chain` 新增 `source`、`programs`、`spec`、`network`、`headers`、`retry` 六种只读视图，支持 `--json`。
+- 桌面端可直接编辑实例的投递方式、退避上限、历史正文预算、请求与响应上限、磁盘缓存、Host 和 Origin 列表及日志路径。
+  重试规则和 Format 程序可增删、修改和排序。保存前检查整份配置，保存后列出需要重启的实例，不自动重启。
 - `[[retry.rules]]` 和 `defaults.retry.rules` 新增可选 `body` 正则，只在已判定失败的完整上游响应中搜索。
   原始体或解码后超过 8 MiB、读不全或无法解成 UTF-8 时保留重试，不用片段决定停止。默认规则仍为空，重试不限次。
 

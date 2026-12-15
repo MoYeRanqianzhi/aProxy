@@ -32,7 +32,9 @@ metadata:
 **How to apply:**
 - 加新配置键：在 `aproxy-ipc/src/config_file.rs` 加解析、`src/config/file.rs` 加测试，在 `resolve.rs` 接进分层；settings 的 `defaults` 自动跟着认识它
   （它把 JSON 转成 TOML 交给同一个解析器），只有 `listen_addr`、`log_file`、`format` 在 `defaults` 里被拒。
-  规则字段还要对照 `src/desktop/forms.rs` 的只读字段表和 `aproxy-format/src/dryrun.rs` 的离线判定，否则展示和试算会少一个条件。
+  规则字段还要对照 `src/desktop/forms.rs`、`src/desktop/forms/rows.rs`、桌面 `configRows.ts` 和 `aproxy-format/src/dryrun.rs`，否则编辑和试算会少一个条件。
+- 桌面配置以本机用户能直接编辑实例配置为前提，不另设逐键授权。表单读的是脱敏投影，不能整表回写；有序表靠原行下标和版本标识保留未改列及隐藏值。
+  删除全部规则写 `[]`，恢复继承则移除 `retry.rules`，两者不能合并。见 [[desktop-extension-trust]]。
 - 写回一律走 `config::edit` / `settings::edit`（只改目标键、同一把 `run/config-write.lock`、拒绝引入新错误），
   不要再整份序列化重写。
 - 全局默认里的凭据只随它的目标继承（D-16）：`defaults.api_key` 与密钥头只在实例的 `base_url` 与 `defaults.base_url`
@@ -45,7 +47,8 @@ metadata:
   therefore not evidence that an alias target exists. Likewise, inspect settings with `settings::read`; `load_from`
   can return the last good settings, which say nothing about whether the file on disk is valid now.
 
-**Evidence:** `tests/json_docs.rs` 的 `retry_body_rules_round_trip_through_config_and_settings` 与 `tests/desktop_ops.rs` 的
+**Evidence:** 2026-12-15 用户要求取消桌面配置只读限制；`tests/desktop_ops.rs` 的 `instance_form_edits_limits_lists_and_inherited_rules_without_changing_defaults`
+与 `ordered_format_edits_keep_hidden_arguments_comments_and_env_with_their_program`。另见 `tests/json_docs.rs` 的 `retry_body_rules_round_trip_through_config_and_settings` 与 `tests/desktop_ops.rs` 的
 `file_form_preserves_unedited_text_and_never_echoes_credentials`；提交 5518090（B2）、dc5ee49（B4）、26883f1（B3）；集成测试 `unknown_config_keys_fail_start_naming_file_and_key`、
 `invalid_settings_block_start_but_not_stop_status_or_repair`、`settings_defaults_reach_config_and_credentials_follow_their_target`
 （`tests/proxy_integration.rs`）；计划 [release-0.2.0](../plan/release-0.2.0.md) 的 B2、B3 记录列了定下的事与同设计稿的出入。

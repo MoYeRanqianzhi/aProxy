@@ -2,6 +2,7 @@
 //! 整次交接共用一次配置读取；后一个插件只看到上一层的脱敏投影。
 mod layer;
 mod protocol;
+pub mod registry;
 
 use crate::{
     config::{self, Resolved, file::PluginEntry},

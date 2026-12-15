@@ -1,0 +1,17 @@
+[package]
+name = "aproxy-tui"
+version = "0.1.0"
+description = "A terminal dashboard for aProxy instances that opt in at startup"
+license = "MIT"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+# Independent example: the proxy does not link the terminal stack or start a UI daemon.
+[dependencies]
+aproxy-ipc = { path = "../aproxy-ipc", features = ["client"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "net"] }
+unicode-width = "0.2"

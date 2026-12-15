@@ -217,3 +217,99 @@ fn check_is_explicit_and_names_the_skipped_check() {
         "skipped"
     );
 }
+
+#[test]
+fn registered_commands_are_home_scoped_and_cannot_shadow_builtins() {
+    let h = TestHome::new();
+    let probe = entry("probe", "", json!({}));
+    let exe = probe["command"].as_str().unwrap();
+    for name in ["install", "upgrade", "help", "status", "__serve", "plugin"] {
+        let result = run(
+            &h,
+            &["plugin", "register", name, "--plugin", "probe", exe],
+            1,
+        );
+        assert_eq!(result["error"]["code"], "command_failed");
+    }
+    let args = [
+        "plugin", "register", "sample", "--plugin", "probe", exe, "--json", "--", "command",
+    ];
+    for changed in [true, false] {
+        let out = h.cmd().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["changed"],
+            changed
+        );
+    }
+    assert_eq!(
+        run(&h, &["plugin", "list"], 0)["commands"][0]["name"],
+        "sample"
+    );
+    let out = h.cmd().arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Third-party plugin commands: sample"));
+    let doc = run(&h, &["sample", "--help", "one two"], 19);
+    assert_eq!(doc["args"], json!(["--help", "one two", "--json"]));
+    assert_eq!(doc["home"], json!(h.path()));
+    let other = TestHome::new();
+    assert_eq!(run(&other, &["plugin", "list"], 0)["commands"], json!([]));
+    assert_eq!(
+        run(
+            &h,
+            &["plugin", "register", "sample", "--plugin", "other", exe],
+            1
+        )["error"]["details"]["reason"],
+        "already_registered"
+    );
+    assert_eq!(
+        run(&h, &["plugin", "unregister", "sample"], 0)["changed"],
+        true
+    );
+    assert_eq!(
+        h.cmd().arg("sample").output().unwrap().status.code(),
+        Some(2)
+    );
+}
+
+/// 独立插件不属于 aproxy 的构建依赖。显式构建之后在同一目标目录跑这条测试。
+#[test]
+#[ignore = "cargo build -p aproxy-tui, then cargo test --test plugins -- --ignored"]
+fn tui_only_shows_registered_runs_even_when_a_port_is_reused() {
+    let h = TestHome::new();
+    h.settings(r#"{"watchdog":{"enabled":false}}"#);
+    let tui =
+        Path::new(APROXY).with_file_name(format!("aproxy-tui{}", std::env::consts::EXE_SUFFIX));
+    assert!(tui.is_file());
+    config(
+        &h,
+        json!({"base_url":"https://visible.test","listen_addr":"127.0.0.1:0","plugin":[{"name":"aproxy-tui","command":tui,"args":["start"]}]}),
+    );
+    run(&h, &["config", "check"], 0);
+    assert_eq!(run(&h, &["plugin", "list"], 0)["commands"], json!([]));
+    let first = run(&h, &["start"], 0)["port"].to_string();
+    h.stop_on_drop(first.parse().unwrap());
+    let second = run(&h, &["start"], 0)["port"].to_string();
+    h.stop_on_drop(second.parse().unwrap());
+    assert_eq!(
+        run(&h, &["tui"], 0)["instances"].as_array().unwrap().len(),
+        2
+    );
+    run(&h, &["stop", &first], 0);
+    config(
+        &h,
+        json!({"base_url":"https://unrelated.test","listen_addr":format!("127.0.0.1:{first}")}),
+    );
+    run(&h, &["start"], 0);
+    let visible = run(&h, &["tui"], 0);
+    assert_eq!(visible["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        visible["instances"][0]["instance"]["listen_addr"],
+        format!("127.0.0.1:{second}")
+    );
+    run(&h, &["stop", &second], 0);
+    assert_eq!(run(&h, &["tui"], 0)["instances"], json!([]));
+}

@@ -265,6 +265,14 @@ pub enum Commands {
     #[command(visible_alias = "upgrade")]
     Install(InstallArgs),
 
+    #[command(about = help::plugin(current()))]
+    Plugin {
+        #[arg(long, global = true, help = help::json(current()))]
+        json: bool,
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
+
     #[command(about = help::skill(current()))]
     Skill {
         /// 对 skill 文档执行的操作，不改动二进制。
@@ -431,6 +439,24 @@ pub struct InstallArgs {
     #[arg(help = help::handover(current()))]
     #[arg(long, hide = true, value_name = "PID", requires = "continue_")]
     pub handover_from: Option<u32>,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum PluginCmd {
+    #[command(about = help::plugin_list(current()))]
+    List,
+    #[command(about = help::plugin_register(current()))]
+    Register {
+        name: String,
+        #[arg(long, value_name = "OWNER")]
+        plugin: String,
+        #[arg(value_name = "ABSOLUTE-PROGRAM")]
+        program: PathBuf,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    #[command(about = help::plugin_unregister(current()))]
+    Unregister { name: String },
 }
 
 /// 文档的版本随二进制，不提供独立选版或切换通道的入口。

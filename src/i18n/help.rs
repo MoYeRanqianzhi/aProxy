@@ -162,6 +162,10 @@ message!(skill_install(), en: "Install the skills for the running version. The u
 
 message!(skill_proxy(), en: "Proxy URL for this download only; overrides the download proxy in settings", zh: "仅本次下载使用的代理 URL，优先于设置中的下载代理");
 
+message!(plugin(), en: "Manage third-party commands registered by startup plugins", zh: "管理启动插件注册的第三方命令");
+message!(plugin_list(), en: "List registered commands without running them", zh: "列出已注册的命令，不运行插件");
+message!(plugin_register(), en: "Register a command for this home. Arguments after -- precede user arguments", zh: "为当前 home 注册命令。-- 后的参数将放在用户参数之前");
+message!(plugin_unregister(), en: "Remove a command registration, leaving plugin data and configuration intact", zh: "注销命令，保留插件数据和配置");
 message!(skill_list(), en: "List installed skills, versions, locations and files", zh: "列出已安装的 skill、版本、位置和文件");
 
 message!(skill_show(), en: "Read and verify a file from the manifest. Defaults to SKILL.md", zh: "读取并核对清单中的文件，默认读取 SKILL.md");

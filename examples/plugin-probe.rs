@@ -3,6 +3,13 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("command") {
+        println!(
+            "{}",
+            json!({"args":std::env::args().skip(2).collect::<Vec<_>>(),"home":std::env::var_os("APROXY_HOME").map(std::path::PathBuf::from)})
+        );
+        std::process::exit(19);
+    }
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).unwrap();
     let req: Value = serde_json::from_str(&line).unwrap();

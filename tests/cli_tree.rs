@@ -301,6 +301,11 @@ help:
 install: --from --adopt --no-path --no-shortcut --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --no-agent-skills --check --json -h --help
 logs: -n --lines -f --follow -h --help
 migrate: --dry-run --json -h --help
+plugin: --json -h --help
+plugin help:
+plugin list: --json -h --help
+plugin register: --json --plugin -h --help
+plugin unregister: --json -h --help
 restart: --idle-threshold-secs --format --force --json --reason --note -h --help
 restore: --json --reason --note -h --help
 restore-at-login: --home -h --help

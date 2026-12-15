@@ -13,6 +13,7 @@ pub(crate) mod find;
 pub(crate) mod install;
 pub(crate) mod logs;
 pub(crate) mod migrate;
+pub(crate) mod plugin;
 pub(crate) mod restart;
 pub(crate) mod restore;
 pub(crate) mod settings;
@@ -61,7 +62,8 @@ impl JsonOutput {
                 cmd:
                     aproxy::cli::SkillCmd::Show { .. } | aproxy::cli::SkillCmd::VerifyPackage { .. },
             } => false,
-            Commands::Stop { json, .. }
+            Commands::Plugin { json, .. }
+            | Commands::Stop { json, .. }
             | Commands::Restart { json, .. }
             | Commands::Restore { json, .. }
             | Commands::Migrate { json, .. }

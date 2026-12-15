@@ -90,6 +90,9 @@ reasons! {
     PluginName,
         en: "use a unique plugin name matching [a-z0-9][a-z0-9_-]{{0,31}}, not a device name",
         zh: "插件名必须唯一，符合 [a-z0-9][a-z0-9_-]{{0,31}}，且不能是设备名";
+    PluginProgram { reason: String },
+        en: "plugin program check: {reason}",
+        zh: "插件程序检查：{reason}";
     PluginTimeout,
         en: "plugin timeout_secs must be at least 1",
         zh: "插件 timeout_secs 至少为 1";

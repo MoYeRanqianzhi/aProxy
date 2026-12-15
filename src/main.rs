@@ -70,8 +70,12 @@ pub(crate) fn main() -> std::process::ExitCode {
         let launch = app && args.len() == 1;
         args.chain(launch.then(|| std::ffi::OsString::from("desktop")))
     };
-    let cli = Cli::from_arg_matches_mut(&mut aproxy::cli::command_tree().get_matches_from(args))
-        .unwrap_or_else(|e| e.exit());
+    let mut tree = aproxy::cli::command_tree();
+    if let Some(code) = commands::plugin::dispatch(&mut tree) {
+        return code;
+    }
+    let cli =
+        Cli::from_arg_matches_mut(&mut tree.get_matches_from(args)).unwrap_or_else(|e| e.exit());
     // `-V`/`--version` 与别的参数写在一起（`aproxy -V start`）时走到这里，输出同一行。
     // 这种写法要靠 clap 才分得清 `-V` 是版本参数还是别的参数的取值，所以排在解析之后；
     // 安装器只用单独的 `--version`，由上面第一句兑现「先于一切副作用」
@@ -464,6 +468,7 @@ async fn run(cli: Cli) -> u8 {
         Some(Commands::Settings { cmd }) => commands::settings::handle_settings_cmd(cmd).await,
         Some(Commands::Install(args)) => commands::install::handle_install_cmd(args).await,
         Some(Commands::Skill { cmd }) => return commands::skill::run(cmd).await,
+        Some(Commands::Plugin { cmd, json }) => commands::plugin::manage(&home, cmd, json),
         Some(Commands::Desktop { .. }) => {
             unreachable!("desktop was dispatched before the runtime was built")
         }
@@ -539,6 +544,7 @@ fn resumes_install(command: &Commands) -> bool {
         | Commands::Doctor { .. }
         | Commands::Install(_)
         | Commands::Skill { .. }
+        | Commands::Plugin { .. }
         | Commands::Desktop { .. }
         | Commands::Serve { .. }
         | Commands::Watchdog { .. } => false,

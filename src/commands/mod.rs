@@ -452,9 +452,14 @@ pub(crate) fn resolve_cfg_path(explicit: Option<&std::path::Path>) -> Result<Pat
             None => std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()),
         });
     }
-    match app_settings::load().default_config {
+    default_cfg_path(app_settings::load().default_config.as_deref())
+}
+
+/// 选中的路径和链路里标注的来源必须出自同一份设置，不能再读一次猜来源。
+fn default_cfg_path(default_config: Option<&str>) -> Result<PathBuf, Failure> {
+    match default_config {
         Some(p) => {
-            let path = app_settings::expand_path(&p);
+            let path = app_settings::expand_path(p);
             if path.is_file() {
                 Ok(path)
             } else {

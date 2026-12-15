@@ -1582,10 +1582,22 @@ fn config_chain_catalog_usage_and_loading() {
         .lines()
         .map(|l| l.split_once(": ").unwrap().0)
         .collect();
-    assert_eq!(names, ["overrides", "formats"]);
+    assert_eq!(
+        names,
+        [
+            "overrides",
+            "formats",
+            "source",
+            "programs",
+            "spec",
+            "network",
+            "headers",
+            "retry"
+        ]
+    );
     let catalog = document(&run(&h, &["config", "show", "--chain", "--json"]));
     assert_keys(&catalog, &["schema", "chains"]);
-    assert_eq!(catalog["chains"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog["chains"].as_array().unwrap().len(), names.len());
     // clap 默认拿枚举的 Rust 文档作长帮助；与目录逐行对照，不能串到另一种语言。
     for lang in ["en", "zh-CN"] {
         let output = |flag| {
@@ -1605,16 +1617,16 @@ fn config_chain_catalog_usage_and_loading() {
             assert!(help.contains(description), "{help}");
         }
     }
-    for (row, name) in catalog["chains"].as_array().unwrap().iter().zip(names) {
+    for (row, name) in catalog["chains"].as_array().unwrap().iter().zip(&names) {
         assert_keys(row, &["name", "description"]);
-        assert_eq!(row["name"], name);
+        assert_eq!(row["name"], *name);
         assert!(!row["description"].as_str().unwrap().is_empty());
     }
     for flags in [vec![], vec!["--config", "missing-explicit.toml"]] {
         let mut args = vec!["config", "show", "--json"];
         args.extend(flags);
         let plain = failed_document(&h, &args, 4);
-        for chain in ["overrides", "formats"] {
+        for chain in &names {
             let mut args = args.clone();
             args.extend(["--chain", chain]);
             assert_eq!(failed_document(&h, &args, 4), plain);
@@ -1628,11 +1640,198 @@ fn config_chain_catalog_usage_and_loading() {
     )
     .unwrap();
     let plain = failed_document(&h, &["config", "show", "--json"], 3);
-    for chain in ["formats", "overrides"] {
+    for chain in names {
         let (doc, err) = failed_document(&h, &["config", "show", "--chain", chain, "--json"], 3);
         assert_eq!(doc["diagnostics"], plain.0["diagnostics"]);
         assert_eq!(err, plain.1);
     }
+}
+
+/// 同一路径可以从四个不同入口选中；默认文件不存在时也可能有合法的全局默认。
+#[test]
+fn config_chain_source_records_the_branch_not_just_the_filename() {
+    let h = TestHome::new();
+    let path = h.path().join("config.toml");
+    let show = |target: Option<&str>| {
+        let mut args = vec!["config", "show", "--chain", "source", "--json"];
+        if let Some(target) = target {
+            args.extend(["--config", target]);
+        }
+        document(&run(&h, &args))
+    };
+    h.settings(r#"{"defaults":{"base_url":"http://127.0.0.1"}}"#);
+    let absent = show(None);
+    assert_eq!(absent["source"], "home");
+    assert_eq!(absent["file_present"], false);
+    fs::write(&path, "base_url='http://127.0.0.1'").unwrap();
+    h.settings(&json!({"default_config":path,"aliases":{"work":path}}).to_string());
+    assert_eq!(show(None)["source"], "default_config");
+    let alias = show(Some("work"));
+    assert_eq!(alias["source"], "alias");
+    assert_eq!(alias["alias"], "work");
+    let explicit = show(path.to_str());
+    assert_eq!(explicit["source"], "path");
+    assert_eq!(explicit["file"], alias["file"]);
+    assert_eq!(explicit["file_present"], true);
+}
+
+/// 伪程序只有路径，没有能完成握手的代码。程序、网络、头与重试视图均不得执行它或暴露值。
+#[test]
+fn config_chain_programs_network_headers_and_retry_are_static_and_redacted() {
+    let h = TestHome::new();
+    let tool = format!("chain-tool{}", std::env::consts::EXE_SUFFIX);
+    let bin = h.path().join("bin");
+    let other = h.path().join("tools");
+    for dir in [&bin, &other] {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(&tool);
+        fs::write(&path, b"not a real program").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    fs::write(
+        h.path().join("config.toml"),
+        format!(
+            r#"
+base_url='https://user:hidden-base@example.org/v1'
+listen_addr='127.0.0.1:0'
+proxy='http://user:hidden-proxy@127.0.0.1:9'
+api_key='hidden-api'
+override_headers={{Authorization='hidden-auth'}}
+extra_headers={{authorization='hidden-extra', X-Custom='hidden-custom'}}
+[retry]
+max_backoff_secs=7
+rules=[{{status=[429],max_attempts=0}},{{max_attempts=2}}]
+[[format]]
+name='route'
+command='chain-tool'
+stages=['request','retry','decide']
+args=['hidden-arg']
+env={{PATH={}, PRIVATE='hidden-env'}}
+[[format]]
+name='unavailable'
+command='not-installed-for-this-test'
+stages=['decide']
+"#,
+            json!(other)
+        ),
+    )
+    .unwrap();
+    let show = |chain| {
+        let args = ["config", "show", "--chain", chain];
+        let call = |json: bool| {
+            let mut cmd = h.cmd();
+            cmd.env("HTTPS_PROXY", "http://user:hidden-envproxy@127.0.0.1:9")
+                .args(args);
+            if json {
+                cmd.arg("--json");
+            } else {
+                cmd.env("APROXY_LANG", "zh-CN");
+            }
+            let out = cmd.output().report_exit().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("hidden-"));
+            out
+        };
+        assert!(
+            String::from_utf8(call(false).stdout)
+                .unwrap()
+                .contains("配置文件")
+        );
+        let doc = document(&call(true));
+        assert_eq!(doc["chain"], chain);
+        assert_eq!(doc["diagnostics"], json!([]));
+        doc
+    };
+    let programs = show("programs");
+    assert_eq!(programs["programs"][0]["resolved"], json!(bin.join(&tool)));
+    assert_eq!(
+        programs["programs"][0]["shadowed"],
+        json!([other.join(&tool)])
+    );
+    assert!(programs["programs"][1]["resolved"].is_null());
+    let network = show("network");
+    assert_eq!(network["proxy_source"], "toml");
+    assert_eq!(network["base_url"], "https://***@example.org/v1");
+    assert_eq!(network["request"], json!(["route"]));
+    assert!(
+        network["runtime"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("assigned_port"))
+    );
+    assert_eq!(
+        show("headers")["headers"],
+        json!([
+            {"name":"authorization","source":"override_headers","action":"replace"},
+            {"name":"x-api-key","source":"api_key","action":"replace"},
+            {"name":"x-custom","source":"extra_headers","action":"if_missing"}
+        ])
+    );
+    let retry = show("retry");
+    assert_eq!(retry["decide"], json!(["route", "unavailable"]));
+    assert_eq!(retry["rules"][0]["max_attempts"], 0);
+    assert_eq!(retry["rules"][1]["max_attempts"], 2);
+    assert_eq!(retry["first_delays_secs"], json!([0, 0, 0, 5, 7, 7, 7, 7]));
+}
+
+/// 记录按配置路径而非监听端口筛选；文件改为固定端口时，钉住的端口不再占优。
+#[test]
+fn config_chain_spec_is_read_only_and_does_not_invent_live_state() {
+    let h = TestHome::new();
+    let dir = h.path().join("run");
+    fs::create_dir_all(&dir).unwrap();
+    let path = h.path().join("config.toml");
+    let write = |port| {
+        fs::write(
+            &path,
+            format!("base_url='http://127.0.0.1'\nlisten_addr='127.0.0.1:{port}'"),
+        )
+        .unwrap()
+    };
+    write(0);
+    let mut saved = aproxy::spec::capture(
+        Some(&path),
+        aproxy::config::Overrides {
+            api_key: Some("hidden-api".into()),
+            proxy: Some("http://user:hidden-proxy@localhost:80".into()),
+            ..Default::default()
+        },
+        &h.path().join("a.log"),
+    );
+    saved.env = std::collections::BTreeMap::from([
+        ("PATH".into(), Some("hidden-env".into())),
+        ("HTTP_PROXY".into(), None),
+    ]);
+    saved.pinned_port = Some(34567);
+    aproxy::spec::write_restore_in(&dir, "34567", &saved).unwrap();
+    saved.config_path = None;
+    aproxy::spec::write_restore_in(&dir, "34568", &saved).unwrap();
+    let before = aproxy::spec::list_restore_in(&dir);
+    let show = || {
+        let doc = document(&run(&h, &["config", "show", "--chain", "spec", "--json"]));
+        assert!(!doc.to_string().contains("hidden-"));
+        assert_eq!(doc["live_state_checked"], false);
+        assert_eq!(doc["records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            doc["records"][0]["environment_set"],
+            json!({"HTTP_PROXY":false,"PATH":true})
+        );
+        doc["records"][0].clone()
+    };
+    assert_eq!(show()["listen_addr"], "127.0.0.1:34567");
+    write(34569);
+    let changed = show();
+    assert_eq!(changed["listen_addr"], "127.0.0.1:34569");
+    assert_eq!(changed["pinned_port_applied"], false);
+    assert_eq!(aproxy::spec::list_restore_in(&dir), before);
 }
 
 /// 实际命令的每个键都与 --effective 的独立出口对照；头的大小写、目标绑定与环境是三种不同的合并规则。

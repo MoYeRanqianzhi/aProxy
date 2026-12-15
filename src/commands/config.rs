@@ -54,7 +54,6 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
     let ConfigArgs { config, cmd } = args;
     // 给了 --config：别名优先；不是别名就当路径，文件可以还不存在（对一个新路径 set，就是
     // 在建一份新实例的配置）。没给：默认配置文件
-    let explicit = config.is_some();
     let json = match &cmd {
         ConfigCmd::Check { json }
         | ConfigCmd::Show { json, .. }
@@ -62,19 +61,29 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
         | ConfigCmd::Set { json, .. }
         | ConfigCmd::Unset { json, .. } => *json,
     };
-    let path = match config.as_deref() {
-        Some(target) => settings::resolve_alias(target)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| settings::expand_path(target)),
-        None => super::require_cfg_path(super::resolve_cfg_path(None), json),
+    let (path, selection) = match config.as_deref() {
+        Some(target) => match settings::resolve_alias(target) {
+            Some(file) => (PathBuf::from(file), chain::Selection::Alias(target)),
+            None => (settings::expand_path(target), chain::Selection::Path),
+        },
+        None => {
+            let default = settings::load().default_config;
+            let path = super::require_cfg_path(super::default_cfg_path(default.as_deref()), json);
+            let selected = if default.is_some() {
+                chain::Selection::DefaultConfig
+            } else {
+                chain::Selection::Home
+            };
+            (path, selected)
+        }
     };
     match cmd {
-        ConfigCmd::Check { json } => check(&path, explicit, json),
+        ConfigCmd::Check { json } => check(&path, config.is_some(), json),
         ConfigCmd::Show {
             effective,
             chain,
             json,
-        } => show(&path, explicit, effective, chain.flatten(), json),
+        } => show(&path, selection, effective, chain.flatten(), json),
         ConfigCmd::Get { key, json } => get(&path, &key, json),
         ConfigCmd::Set { key, value, json } => {
             let value = parse_value(&key, &value, json);
@@ -171,9 +180,23 @@ fn check(path: &Path, explicit: bool, json: bool) {
 
 /// `config show`：文件里写了的值；`--effective` 时是生效的值、各自的来源与没有继承的凭据。
 /// 文件有 error 级诊断时照样显示，然后以 3 退出。
-fn show(path: &Path, explicit: bool, effective: bool, chain: Option<ConfigChain>, json: bool) {
-    let (text, resolved, trace) =
-        read_view(path, explicit, chain == Some(ConfigChain::Overrides), json);
+fn show(
+    path: &Path,
+    selection: chain::Selection<'_>,
+    effective: bool,
+    chain: Option<ConfigChain>,
+    json: bool,
+) {
+    let explicit = matches!(
+        selection,
+        chain::Selection::Alias(_) | chain::Selection::Path
+    );
+    let (text, resolved, trace) = read_view(
+        path,
+        explicit,
+        matches!(chain, Some(ConfigChain::Overrides | ConfigChain::Network)),
+        json,
+    );
     if let Some(chain) = chain {
         match chain {
             ConfigChain::Overrides => chain::overrides(
@@ -184,6 +207,12 @@ fn show(path: &Path, explicit: bool, effective: bool, chain: Option<ConfigChain>
                 json,
             ),
             ConfigChain::Formats => chain::formats(path, &resolved, json),
+            ConfigChain::Source => chain::source(path, &resolved, selection, text.is_some(), json),
+            ConfigChain::Programs => chain::programs(path, &resolved, json),
+            ConfigChain::Spec => chain::spec(path, &resolved, text.is_some(), json),
+            ConfigChain::Network => chain::network(path, &resolved, trace, json),
+            ConfigChain::Headers => chain::headers(path, &resolved, json),
+            ConfigChain::Retry => chain::retry(path, &resolved, json),
         }
         return show_diagnostics(&resolved);
     }

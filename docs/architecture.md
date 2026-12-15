@@ -546,6 +546,10 @@ settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌�
 401。密钥头按名字识别（`aproxy_ipc::redact::is_secret_header`）；名字不常见的凭据头不会被识别，
 会随每个目标继承，文档因此建议这类头写进各实例的 config.toml。
 
+`config check` 与 `config show` 走同一个文件快照和启动分层解析器，不带 `start` 的覆盖参数。前者报告静态校验结论，
+后者的 `--chain` 只解释来源和顺序：`programs` 用与启动相同的查找过程继续列出遮挡项，`spec` 只读本 home 的
+期望状态记录而不联系实例，`network` 和 `headers` 标明依赖实际请求的部分。所有链路都不执行配置里的命令。
+
 `config.toml` 人类可读可写、可多份（多开各自指定）；`settings.json` 是整个 home 的程序状态，
 **全局唯一**，分节存放：`schema`、`language`、`aliases`、`default_config`、`config_dirs`、
 `defaults`、`watchdog`、`logs`、`instances`、`update`、`ui`（保留不用：只查它是对象、写入时原样保留；

@@ -6,6 +6,7 @@
 ## [Unreleased]
 
 - `aproxy config check [--config 别名或路径] [--json]` 检查单份配置的语法和合并默认值后的启动配置，不启动实例或外部程序。
+- `aproxy config show --chain` 新增 `source`、`programs`、`spec`、`network`、`headers`、`retry` 六种只读视图，支持 `--json`。
 
 ## [aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0) - 2026-12-15
 

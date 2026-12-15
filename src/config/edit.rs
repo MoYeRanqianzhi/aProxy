@@ -41,8 +41,18 @@ pub fn lock_path_in(home: &Path) -> PathBuf {
 /// 数组表（`format`、`retry.rules`）只能整体读写，路径里不能带下标。
 #[derive(Debug, Clone)]
 pub enum Change {
-    Set { key: String, value: Value },
-    Unset { key: String },
+    Set {
+        key: String,
+        value: Value,
+    },
+    /// 已有表的顺序或个别列变化时，保留原表的注释、引号与子表。空列表要显式写成 `[]`。
+    Tables {
+        key: String,
+        tables: ArrayOfTables,
+    },
+    Unset {
+        key: String,
+    },
 }
 
 impl Change {
@@ -208,7 +218,15 @@ pub fn apply_to_text(
             Change::Set { key, value } => {
                 let segments = plain_path(key)?;
                 let value = keep_placeholders(value, before.as_ref(), key, path)?;
-                set(&mut document, &segments, value);
+                set(&mut document, &segments, into_item(one_line(value)));
+            }
+            Change::Tables { key, tables } => {
+                let item = if tables.is_empty() {
+                    Item::Value(Value::Array(toml_edit::Array::new()))
+                } else {
+                    Item::ArrayOfTables(tables.clone())
+                };
+                set(&mut document, &plain_path(key)?, item);
             }
             Change::Unset { key } => unset(&mut document, &plain_path(key)?),
         }
@@ -269,7 +287,7 @@ fn plain_path(key: &str) -> Result<Vec<KeySegment>, EditError> {
 }
 
 /// 设置一个键。路径上的表不管写成 `[x]`、点号键还是内联表都能走进去；缺的表新建成 `[x]`。
-fn set(document: &mut DocumentMut, path: &[KeySegment], value: Value) {
+fn set(document: &mut DocumentMut, path: &[KeySegment], item: Item) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
@@ -286,16 +304,15 @@ fn set(document: &mut DocumentMut, path: &[KeySegment], value: Value) {
             .and_then(Item::as_table_like_mut)
             .expect("the preceding step established a table");
     }
-    let value = one_line(value);
-    match table.get_mut(&last.name) {
+    match (table.get_mut(&last.name), item) {
         // 原来就是一个值：换掉值，留着它前后的空白与行尾注释
-        Some(Item::Value(existing)) if !is_table_array(&value) => {
+        (Some(Item::Value(existing)), Item::Value(value)) => {
             let decor = existing.decor().clone();
             *existing = value;
             *existing.decor_mut() = decor;
         }
-        _ => {
-            table.insert(&last.name, into_item(value));
+        (_, item) => {
+            table.insert(&last.name, item);
         }
     }
 }

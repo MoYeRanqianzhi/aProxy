@@ -442,7 +442,7 @@ fn value_from_text(kind: view::KeyKind, raw: &str) -> Result<toml_edit::Value, S
 /// 会引入新错误的改动不写入；文件里原有的、与这次改动无关的错误不挡路，可以逐项修。
 async fn write(path: &Path, change: Change, json: bool) {
     let key = match &change {
-        Change::Set { key, .. } | Change::Unset { key } => key.clone(),
+        Change::Set { key, .. } | Change::Tables { key, .. } | Change::Unset { key } => key.clone(),
     };
     let applied = match config::edit::apply(
         path,

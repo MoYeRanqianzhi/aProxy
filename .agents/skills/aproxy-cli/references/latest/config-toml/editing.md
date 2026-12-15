@@ -13,7 +13,7 @@ Part of [config-toml.md](../config-toml.md), which lists the other parts. Where 
 - **Create or change a file with `aproxy config`, or by hand.** `aproxy config set KEY VALUE`
   writes one key and creates the file if needed; `aproxy config --config PATH set KEY VALUE`
   targets another file, and `aproxy config unset KEY` removes one key. Any dotted key path can be
-  set (the common ones: commands.md, `config`); array tables (`format`, `retry.rules`) can only be
+  set (the common ones: commands.md, `config`); array tables (`format`, `plugin`, `retry.rules`) can only be
   set or removed as a whole. A write changes only the target key and keeps comments, key order and
   everything else in the file. Writes are serialized across
   processes by a lock, and a change that would introduce a new error is refused with exit 3 while
@@ -68,7 +68,9 @@ max_attempts = 3
 
 Highest first:
 
-1. **`start` override flags** `--base-url`, `--listen-addr`, `--proxy`, `--api-key` and
+1. **[Startup plugin replies](plugins.md)**, last reply first. They cannot change `listen_addr`,
+   `log_file` or `plugin`. `show --effective` and `get` do not execute plugins or show replies.
+2. **`start` override flags** `--base-url`, `--listen-addr`, `--proxy`, `--api-key` and
    `--log-file`, given to `aproxy start`, as in `aproxy start --listen-addr 127.0.0.1:12399 work`
    (syntax: commands.md, "Options for start"). They are never written to a file, but they become
    part of the instance's launch
@@ -77,19 +79,20 @@ Highest first:
    `--api-key`: the flag is visible in the shell history and is stored in plain text in the
    desired-state record (owner-only), even though it no longer appears on the instance's command
    line; `--api-key -` reads the key from stdin instead.
-2. **config.toml.**
-3. **The `defaults` section of settings.json.** It can hold any key of this file except
-   `listen_addr`, `log_file` and `format`, under the same name and nesting, written as JSON
+3. **config.toml.**
+4. **The `defaults` section of settings.json.** It can hold any key of this file except
+   `listen_addr`, `log_file`, `format` and `plugin`, under the same name and nesting, written as JSON
    (settings-json.md, "defaults"). A key present in config.toml always wins, even when its value
    equals the built-in default; an explicit empty array in the toml (for example
    `allowed_hosts = []`) also counts as set where the key is an array.
-4. **The built-in default.**
+5. **The built-in default.**
 
 Scalars and arrays take the highest layer that sets them, as a whole. Arrays are replaced, not
 merged: a `retry.rules` or `allowed_hosts` written in config.toml replaces the `defaults` value
 whole. The two header tables are the exception: they merge by header name (case-insensitive) across
 config.toml and `defaults`, with config.toml winning a conflict. `listen_addr`, `log_file` and
-`format` are per-instance and have no settings.json layer.
+`format` have no `defaults` layer. The `plugin` list adds to top-level `plugins` in settings.json
+rather than replacing it.
 
 **Credentials in `defaults` follow their target.** `defaults.api_key` and the secret headers in
 `defaults.extra_headers` / `defaults.override_headers` are used only when this instance's final

@@ -28,8 +28,8 @@ The full procedure, what each review point means and how to settle it with the u
 ## config
 
 ```
-aproxy config [--config ALIAS|PATH] check [--json]
-aproxy config [--config ALIAS|PATH] show [--effective] [--json]
+aproxy config [--config ALIAS|PATH] check [--formats] [--json]
+aproxy config [--config ALIAS|PATH] show [--effective | --preview] [--json]
 aproxy config [--config ALIAS|PATH] show --chain [NAME] [--json]
 aproxy config [--config ALIAS|PATH] get KEY [--json]
 aproxy config [--config ALIAS|PATH] set KEY VALUE|- [--json]
@@ -43,11 +43,15 @@ creates the file and its parent directories; `get` exits 4 when the file does no
 `show` or `check` when `--config` named the missing file explicitly (the default path may legitimately be
 absent before the first configuration).
 
-- **`check`** validates one configuration with its defaults, without `start` overrides. Use it
-  before restarting. Exit 0 means the static checks passed, not that the port, external programs
-  or upstream work: none is tried. Configuration errors exit 3. Once the file is read, `--json`
-  gives `file`, `valid`, `diagnostics` and `not_checked`, not the configuration values. For older
-  builds without `check`, inspect the diagnostics and exit status of `show --effective`.
+- **`check`** validates one configuration with its defaults, without `start` overrides. It runs
+  declared [startup plugins](../config-toml/plugins.md) in `dry_run` mode. Add `--formats` to
+  start the resulting format programs for handshakes too. Only do this with trusted programs.
+  It does not test the port or upstream. Configuration errors exit 3. Look at `diagnostics`,
+  `not_checked` and any `plugins` or `formats` in `--json`, or `error` if a program failed.
+  For a static check, inspect the diagnostics and exit status of `show --effective`.
+- **`show --preview`** runs plugins in `dry_run` mode and shows the merged configuration and
+  format stage order without starting the formats. Use `--json` for `sources`, `withheld`,
+  `plugins` and `stages`. Check for this option in `show --help` on older builds.
 - **`show`** prints the values written in the file, with secrets masked. `--effective` also fills in
   the keys the file does not write from the settings.json global defaults and the built-in
   defaults, marks each value's source (`config.toml`, `settings.json global default`, `environment`,
@@ -58,7 +62,7 @@ absent before the first configuration).
   and contacts no instance. Omit the name to list the views this binary supports. For a verdict
   on one file use `check`; for the wider setup use `doctor`.
   - `source`: which file the command chose and why (alias, path, `default_config` or home).
-  - `programs`: the executable selected for each command and other runnable files it shadows.
+  - `programs`: the executable selected for each format or startup plugin and other runnable files it shadows.
     A path is resolved against the home without fallback. Check `is_file` separately: this is
     not a handshake. A saved relaunch can use a different PATH from the current terminal.
   - `spec`: saved restart, restore and watchdog records for that file, not live instances.
@@ -103,7 +107,7 @@ The keys the CLI most often writes, as spelled in config.toml:
 | `proxy_username`, `proxy_password` | proxy credentials; take precedence over those in the URL |
 
 - Quote a header name that contains dots: `aproxy config set extra_headers."x.y" v`. Any other key
-  is a dotted key path such as `timeouts.connect_secs`; array tables (`format`, `retry.rules`) can
+  is a dotted key path such as `timeouts.connect_secs`; array tables (`format`, `plugin`, `retry.rules`) can
   only be set or removed as a whole.
 - **Values are TOML.** `true`, `30`, `["a"]`, `{ k = 1 }` are read as TOML; a key whose type is a
   string accepts raw text without quotes (`aproxy config set base_url https://api.example.com`),
@@ -118,9 +122,9 @@ The keys the CLI most often writes, as spelled in config.toml:
 - **Running instances do not pick up changes.** `set` prints the `aproxy restart <port>` command for
   every running instance that uses this file on stderr, and `--json` returns the ports in
   `instances_to_restart`; run the restart for the change to take effect.
-- **`show` and `get` read the file, not a running instance:** one-off `start` options and edits not
-  yet applied are invisible to them. `show --effective` reports what an instance started from this
-  file would use.
+- **`show` and `get` read the file, not a running instance.** They include edits saved to disk
+  even before a restart, but not launch overrides. `show --effective` stops before plugin replies.
+  Use `status PORT --chain` to see the actual handoffs and format order.
 - **Secrets are never printed.** `show` and `get` print a secret as `<secret>` or, at 24 characters
   or more, `<secret sk-a…f3a9>`; `--json` prints `{"secret":true}` with a `"hint"`. Writing that
   placeholder back through `set` keeps the stored value. Credentials in settings.json `defaults`
@@ -130,12 +134,13 @@ The keys the CLI most often writes, as spelled in config.toml:
   and both targets, and warns with `default_credential_withheld` when the instance has no credential
   of its own. settings-json.md, "Credentials in defaults follow their target", explains the
   comparison and which header names count as credentials.
-- Format `args` values after `--api-key`, `--api_key`, `--apikey`, `--key`, `--token`,
-  `--secret` or `--password` are masked in `show`; `env` is shown as names only, never values.
+- Format and plugin `args` values after `--api-key`, `--api_key`, `--apikey`, `--key`, `--token`,
+  `--secret` or `--password` are masked in `show`, as are `env` values. Keep the entry name
+  when writing placeholders back. Keep a plugin URL placeholder in the same argument position.
 - Most fields (timeouts, retry, disk cache, `delivery`, `[keepalive]`, `[history]`, allow-lists,
   `log_file`, `[[format]]`, size limits) have no shortcut of their own: edit config.toml
   (config-toml.md) or the settings.json global default (settings-json.md), or use `set` with the TOML key path.
-- **`--json`** is accepted by all four subcommands and prints one JSON document on stdout with
+- **`--json`** is accepted by all five subcommands and prints one JSON document on stdout with
   `"schema":1`. `set` and `unset` return
   `{"schema":1,"file","key","value","changed","instances_to_restart":[ports]}`.
 - **Exit codes:** 0 done; 1 write conflict or I/O failure; 2 a malformed key path or a value that is
@@ -180,10 +185,10 @@ one value as JSON, or `null` for a key that is neither stored nor built in.
   when the value was already there. Exit 0 for those and for a successful `show`/`get`;
   2 for a malformed key path or a value that is not valid JSON; 3 when the file cannot be read or the
   change would make it invalid (nothing is written); 1 when the file cannot be written.
-- **Running instances read settings.json only when they start.** After a change under `defaults`,
+- **Instances apply global defaults and startup plugins at start.** After changing `defaults` or `plugins`,
   `set` and `unset` list every running instance on stderr (`Restart these running instances to apply the change:`,
   then one `aproxy restart <port>` line each).
-  Changes outside `defaults` need no restart.
+  Changing `plugin_skip_checks` affects future handoffs, not a running instance.
 - **`--json`** prints one document on stdout: `show` gives
   `{"schema":1,"file","values","diagnostics"}` (the document comes first even when the file has
   errors, then the exit code is 3); `get` gives `{"schema":1,"key","value"}`; `set` and `unset` give

@@ -139,10 +139,11 @@ home 本身同样只让属主访问——里面有明文密钥（config.toml、s
 | `src/history.rs` | 请求历史：记录（最近 1000 条）、体的保留与预算、已知密钥的替换、读取（列表、详情、分块读体）、事件与订阅者；转发路径经 `Recorder` 与 `BodyWriter` 往里写，控制通道的读 op 从这里取。见「请求历史」 |
 | `src/decode.rs` | 检查用解码：按 `content-encoding`（gzip/deflate/br/zstd，多层逆序）解出一份**仅供检查/预览**的副本，转发字节不受影响 |
 | `src/retry.rs` | 重试判定：状态码、错误 JSON（含流式 NDJSON/SSE 形态） |
-| `src/config/` | 代理配置：`file.rs` 严格解析 config.toml（未知键即错误、带行列诊断）、`resolve.rs` 分层解析（命令行 > toml > settings 的 `defaults` > 内置）、`edit.rs` 只改目标键的写回（`~/.aproxy/config.toml`，可多份平行并存） |
+| `src/config/` | 代理配置：`file.rs` 严格解析 config.toml（未知键即错误、带行列诊断）、`resolve.rs` 分层解析（插件交接前：命令行 > toml > settings 的 `defaults` > 内置）、`edit.rs` 只改目标键的写回（`~/.aproxy/config.toml`，可多份平行并存） |
+| `src/plugin.rs`、`src/plugin/`、`aproxy-tui/` | 启动时外部程序交接、配置分层与命令注册；独立的终端示例只在打开时读取登记过的运行实例 |
 | `src/settings/` | 内部配置（`~/.aproxy/settings.json`，整个 home 唯一）：`mod.rs` 内存结构与加载（无效文件沿用上一次有效值）、`file.rs` 严格解析（未知键/类型不对/更高 schema 都是带键路径的错误；`defaults` 段复用 config.toml 解析器）、`edit.rs` 按键路径打补丁的写回（密钥占位、读出口打码、按含密钥文件私有落盘） |
 | `src/daemon.rs` | 守护编排：IPC（ping/shutdown/观测，`shutdown.keep_restore` 与 `features`）、实例注册表、分离拉起（`spawn_detached_with`：Windows 作业对象脱出、unix setsid；工作目录与代理环境按规格设置）、孤儿清理 |
-| `src/spawn.rs` | 按拉起规格拉起并等就绪（`spawn_from_spec`）：start、restart、restore、安装的滚动重启、看护者重拉共用；规格经交接文件交给 `__serve`，按新 pid 认就绪，启动即死时立即返回并附上 startup.log 的新增内容；就绪时限 30 秒 |
+| `src/spawn.rs` | 按拉起规格拉起并等就绪（`spawn_from_spec`）：start、restart、restore、安装的滚动重启、看护者重拉共用；规格经交接文件交给 `__serve`，按新 pid 认就绪，启动即死时立即返回并附上 startup.log 的新增内容；基础就绪时限 30 秒，观察到插件交接时加上各插件的时限 |
 | `src/process.rs` | 进程原语（平台层）：创建时间、存活与退出、镜像路径、按 pid + 创建时间核验身份（`record_identity`）与核验后终止、看护者等待进程死亡用的同步句柄 |
 | `src/watchdog.rs` | 看门狗：看护者记录与选举、实例心跳、收养与处决、重拉退避状态机、`logs/watchdog.log` |
 | `src/fsx.rs` | 原子写（`write_atomic`）：注册表、期望状态记录、安装状态、看护者记录共用；`write_atomic_private` 给含密钥的文件用（settings.json、config.toml、拉起规格、期望状态记录），临时文件创建的那一刻就带最终权限（unix 0600、Windows 只含本用户/SYSTEM/Administrators 的 DACL）。home 的访问权限也在这里：`create_dir_all` 与原子写在往 home 里写之前先保证 home 只让属主访问（`secure_home_in`），`access_of` 给 doctor 读权限 |
@@ -533,16 +534,16 @@ magic number，连「这是压缩体」都认不出；2026-09-14 的 Cloudflare 
 
 ## 配置分层
 
-四级优先级：
+优先级从高到低，同一组插件后执行的优先：
 
 ```
-CLI 覆盖参数（`start` 的 `--base-url` 等，仅本次） > config.toml 显式值 > settings.json 的 defaults 段 > 内置默认
+本地插件回复 > 全局插件回复 > CLI 覆盖参数 > config.toml 显式值 > settings.json 的 defaults 段 > 内置默认
 ```
 
 settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌套，以 JSON 写出），所以除
-`listen_addr`、`log_file`、`format` 这三个只能属于单个实例的键外，每个键都有全局默认层；这三
-个键写进 `defaults` 是 `config_unknown_key`。标量与数组整体取最高层（toml 里写空数组也算显式
-设置），两张头表按头名跨层合并、toml 优先。
+`listen_addr`、`log_file`、`format`、`plugin` 外，每个键都有全局默认层。全局插件单独声明在顶层 `plugins`，
+与 `[[plugin]]` 顺序拼接，不能从插件回复改写。标量与其余数组整体取最高层（toml 里写空数组也算显式
+设置），两张头表按头名跨层合并，同名取高层值。`listen_addr`、`log_file` 在交接之前已确定，插件不能改写。
 
 `defaults` 里的凭据不按普通层继承，而是**跟随它的目标**：`api_key` 与 `extra_headers`/
 `override_headers` 里的密钥头，只在这份配置最终的 `base_url` 与 `defaults.base_url` 指向同一目
@@ -553,13 +554,18 @@ settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌�
 401。密钥头按名字识别（`aproxy_ipc::redact::is_secret_header`）；名字不常见的凭据头不会被识别，
 会随每个目标继承，文档因此建议这类头写进各实例的 config.toml。
 
-`config check` 与 `config show` 走同一个文件快照和启动分层解析器，不带 `start` 的覆盖参数。前者报告静态校验结论，
+`config check` 与 `config show` 走同一个文件快照和启动分层解析器，不带 `start` 的覆盖参数。前者还试运行插件，可用 `--formats` 探测 format 握手；
 后者的 `--chain` 只解释来源和顺序：`programs` 用与启动相同的查找过程继续列出遮挡项，`spec` 只读本 home 的
-期望状态记录而不联系实例，`network` 和 `headers` 标明依赖实际请求的部分。所有链路都不执行配置里的命令。
+期望状态记录而不联系实例，`network` 和 `headers` 标明依赖实际请求的部分。静态链路不执行配置里的命令。
+
+`src/plugin/` 负责[插件协议 1](plugins.md)。实例先绑定监听地址并发布 `starting` IPC，再逐个执行全局与本地插件。
+每层从启动时捕获的原始输入重算配置，而非拿上一层的生效值当文件读，避免切换上游后继续继承旧目标的默认凭据。
+控制端点不换，交接完成后换成最终状态，沿用原运行标识和停机信号。插件不进请求路径、看门狗或安装台账。
+`config show --preview` 以 `dry_run` 走同一套合并逻辑。`status --chain` 只读实际运行的 IPC 快照。
 
 `config.toml` 人类可读可写、可多份（多开各自指定）；`settings.json` 是整个 home 的程序状态，
 **全局唯一**，分节存放：`schema`、`language`、`aliases`、`default_config`、`config_dirs`、
-`defaults`、`watchdog`、`logs`、`instances`、`update`、`ui`（保留不用：只查它是对象、写入时原样保留；
+`defaults`、`plugins`、`plugin_skip_checks`、`watchdog`、`logs`、`instances`、`update`、`ui`（保留不用：只查它是对象、写入时原样保留；
 界面偏好存在 `<home>/desktop/` 下，不在这里）。它被严格解析：
 未知键、类型不对、取值非法、更高 `schema` 都是 error 级诊断；没有自动迁移，0.1.x 的平铺字段
 按未知键（`watchdog` 布尔值则按类型不对）报错。写入走 config.toml 同一把写锁与原子写，只打补丁目标键，并因可能含明文密钥而以

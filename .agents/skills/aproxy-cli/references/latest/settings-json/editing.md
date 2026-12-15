@@ -61,7 +61,8 @@ for a command that meets them depends on what the command is for:
 | `aproxy settings …`, `aproxy doctor` | Run normally: they are how the file is inspected and repaired. `doctor` lists the errors; `settings show` still prints the effective values, then the errors, and exits 3 |
 | `aproxy status`, `aproxy stop`, `aproxy install` / `upgrade`, `aproxy skill …` | Run on built-in defaults and print the errors as `[WARN]` lines. Aliases are unavailable: address instances by port or `all`. Exit with the command's normal code |
 | `aproxy migrate`, `aproxy install --force`, `aproxy desktop` | Dispatched before this check, so they print none of these lines. `migrate` reads the files itself, because converting them is its job; `install --force` never reads settings.json, so a broken file cannot block the repair; `desktop` opens the window, which reads the home on its own and shows the problem there |
-| every other command: `start`, `restart`, `logs`, `find`, `restore`, `config`, `alias` | Print the errors as `[ERROR]` lines with repair hints and exit 3, without doing anything. A started instance never runs with settings it did not get |
+| registered commands such as `tui` | A separate program handles its own settings and errors. Dispatch does not validate settings.json |
+| every other built-in command: `start`, `restart`, `logs`, `find`, `restore`, `config`, `alias`, `plugin` | Print the errors as `[ERROR]` lines with repair hints and exit 3, without doing anything. A started instance never runs with settings it did not get |
 
 The warning form ends with:
 

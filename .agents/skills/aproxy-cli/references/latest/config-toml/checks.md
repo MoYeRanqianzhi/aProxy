@@ -14,9 +14,9 @@ reads `Configuration errors:` followed by one line per error:
 
 Parts that do not apply are omitted (`<file>: <message> [<code>]` when there is no position, and
 no `<key>:` when the problem is the file itself). When the bad value came from settings.json, the
-line names settings.json and the key under `defaults.` instead of the toml file. Use `aproxy config
-check` for a static verdict, or `aproxy config show` to inspect the values too. Both exit 3 on
-configuration errors.
+line names settings.json and the key under `defaults.` instead of the toml file. For a static
+verdict use `aproxy config show --effective` (exit 3 on configuration errors). `aproxy config
+check` also executes declared [startup plugins](plugins.md); `--formats` adds format handshakes.
 
 | Code | Meaning and fix |
 |---|---|
@@ -43,4 +43,5 @@ Applied every time the file is loaded:
   withheld from an instance whose target differs (see [Precedence](editing.md#precedence)).
 - A format's `name` and `command` are trimmed; a leading `~` in `command` is expanded; blank
   `command` is reported as an error (a format entry is not silently dropped).
-- Arrays replace lower layers as a whole; the two header tables merge per name.
+- Arrays replace lower layers as a whole; the two header tables merge per name. The startup
+  plugin list is separate: global `plugins` run first, then local `[[plugin]]` entries.

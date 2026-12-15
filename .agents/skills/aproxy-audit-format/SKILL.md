@@ -1,9 +1,27 @@
 ---
 name: aproxy-audit-format
-description: Audit a format program for aProxy - the script or binary a [[format]] entry in config.toml starts and hands requests to - for security risks and conformance to format protocol 1 and aProxy's data standard, with a risk verdict backed by evidence. Covers open versus closed source, release digests and attestations, network access, child processes, files and environment variables it reads, where it sends requests, rewriting of prompts, tool calls and model output, the stages and body access it asks for, credentials in state, reports or logs, data outside its data directory, control methods that hand out native powers, and programs posing as the official aproxy-format. Use whenever someone asks whether a third-party format program (a transform or plugin a [[format]] entry starts) or an aproxy-format binary is safe, trustworthy or compliant, before adding it to config.toml or after, or when an author checks their own format before publishing. To write or configure a format, use aproxy-format.
+description: Audit an aProxy native program - a [[format]] request transform or [[plugin]] startup program - for security risks and conformance to its protocol and aProxy's data standard, with a risk verdict backed by evidence. Covers open versus closed source, release digests and attestations, network access, child processes, files and environment variables it reads, where it sends requests, rewriting of prompts, tool calls and model output, the stages and body access it asks for, credentials in state, reports or logs, data outside its data directory, control methods that hand out native powers, and programs posing as the official aproxy-format. Use whenever someone asks whether a third-party format, startup plugin, registered command or aproxy-format binary is trustworthy or compliant, before adding it or after, or when an author checks their own program before publishing. To write a format, use aproxy-format. For JavaScript desktop extensions, use aproxy-audit-extension.
 ---
 
-# Audit an aProxy format program
+# Audit an aProxy format or startup plugin
+
+Identify the entry first. For `[[plugin]]`, top-level `settings.json` `plugins` and registered
+commands, apply the native program, provenance, data handling and reporting guidance below. Use
+the following startup-specific checks **instead of** expecting format stages or body access:
+
+- Inspect `aproxy config show --chain programs` and `aproxy plugin list --json` without executing
+  the entry. A command owner is self-reported. Check the actual file and fixed arguments, including
+  any interpreter or script. Do not invoke a registered command even with `--help`. Avoid
+  `aproxy config check`, `config show --preview` and `config check --formats` too: these can
+  execute native code.
+- Trace the four-line startup reply: identity, configuration layer, result details, success or
+  failure. Compare overrides to the stated purpose, particularly changes to the upstream, credentials,
+  retries or format list. Review each supplied format separately. A dry run should have no side effects.
+- Check that the program only acts on declaring configurations and verifies the live run identity
+  before using IPC. A registered command is available across the home, not permission to act on
+  all runs. Inspect persistent children and data outside `<home>/data/plugins/NAME/`. Report any
+  attempt to add itself to global `plugins` or `plugin_skip_checks` without the user's agreement.
+  In the report give the declaration scope, overrides and registered commands in place of stages.
 
 A format program is a native program, a script or a compiled binary, that aProxy starts for a
 `[[format]]` entry in config.toml and talks to over stdin and stdout. Nothing confines it. It runs

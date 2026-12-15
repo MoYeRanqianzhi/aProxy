@@ -49,7 +49,7 @@ alias name, case-insensitively; `--port` matches the configured listen port.
 `base_url` is masked; `listen_addr` and `base_url` are `null` for a file that does not parse.
 `errors` lists the file's error-level diagnostics (each with `code`, `file`, `key`, `line`,
 `column`, `message`), resolved the way `start` would resolve it, settings.json `defaults` included,
-so an empty `errors` means the config would pass `start`'s config check.
+so an empty `errors` means the static configuration checks passed, not that a plugin will answer.
 
 ## doctor
 
@@ -63,6 +63,11 @@ every `*.toml` directly inside the config directories, each resolved the way `st
 settings.json `defaults` included; the permissions of the home and of each config; and records in
 `run/` that cannot be read. Run it after editing configuration by hand, and when `start`, `restart`
 or `status` report something you cannot explain.
+
+On builds with `aproxy plugin --help`, `doctor` checks plugin paths and command registrations
+without running programs. Under `plugin_failed`, distinguish a missing or blocked startup program
+(error), a stale command binding (warning) and an explicit check exception (info). This does not
+test the startup protocol. See [Startup plugins](../config-toml/plugins.md) before a dry run.
 
 Each finding is one line, `[ERROR]`, `[WARN]` or `[INFO]` followed by
 `file:line:col: key: message [code]` (line, column and key appear when known; the message is in
@@ -87,8 +92,8 @@ to run (settings-json.md, "When settings.json is invalid").
 {"schema":1,"files":[{"file":"C:\\Users\\me\\.aproxy\\settings.json","kind":"settings","diagnostics":[]},{"file":"C:\\Users\\me\\.aproxy\\config.toml","kind":"config","diagnostics":[{"code":"config_unknown_key","severity":"error","file":"C:\\Users\\me\\.aproxy\\config.toml","key":"retyr","line":3,"column":1,"message":"unknown key retyr","details":{}}]}],"summary":{"errors":1,"warnings":0}}
 ```
 
-`files` lists every file checked, in the order settings, configs (by path), home, unreadable
-records (`kind` is `settings`, `config`, `home` or `record`); a file without findings has an empty
+`files` lists every file checked (`kind` is `settings`, `config`, `home`, `plugin_commands` or
+`record`); a file without findings has an empty
 `diagnostics`, so the list also tells you what was covered. A diagnostic has `code`, `severity`
 (`error`, `warning`, `info`), `file`, `message` and `details`, plus `key`, `line` and `column` when
 known. `"gc_paused":{"reason":"unreadable_records"}` appears while log cleanup is paused. The exit

@@ -103,7 +103,7 @@ Every page, in full: see the [screenshot gallery](https://github.com/MoYeRanqian
   instance is one `config.toml`, and the whole home keeps its program state in
   a single `settings.json`.
 
-### Programmable: everything else is a format program or an extension
+### Programmable: format programs, startup plugins and desktop extensions
 
 > "The Way gives birth to one, one to two, two to three, and three to the ten thousand things." — *Tao Te Ching*
 
@@ -125,6 +125,8 @@ Every page, in full: see the [screenshot gallery](https://github.com/MoYeRanqian
   and non-streaming**), key rotation with cooldown, multi-channel routing and
   failover by model, retry policy by status code and response body, and an
   automatic per-request choice between true streaming and unlimited retries.
+- **Startup plugins** — Supply configuration, a preset chain of format programs, or a different
+  interface over local IPC. The [aproxy-tui example](docs/plugins.md) shows only enrolled runs.
 - **Desktop extensions and themes** — An extension is JavaScript running in the
   window that can add pages and panels and read and write instances and
   configuration; a theme changes colours, style sheets, images and fonts. See
@@ -588,7 +590,10 @@ finishes as usual.
 | `aproxy alias add\|remove\|list` | Manage config aliases (stored in settings.json) |
 | `aproxy doctor` | Check settings.json and every config by the rules `start` applies, plus home and config permissions and unreadable records; exits 3 when it finds an error |
 | `aproxy find [keyword]` | Discover all configs in configured directories; `--aliased/--unaliased --port PORT` filters |
-| `aproxy config check [--config ALIAS\|PATH] [--json]` | Check syntax and startup settings after applying defaults. Exit 3 on configuration errors, 4 for a missing explicit file. Does not bind a port, run programs or contact the upstream |
+| `aproxy config check [--config ALIAS\|PATH] [--formats] [--json]` | Validate configuration and dry-run declared plugins. Add `--formats` to start the resulting format programs for handshakes. Does not bind the proxy port or send upstream requests |
+| `aproxy config show --preview` | Dry-run plugins and show merged values and stage order. Add `--json` for per-key sources. Plain `show` and `--effective` never run plugins |
+| `aproxy status [PORT\|ALIAS] --chain` | Show live plugin handoffs and actual format stage order without rerunning programs |
+| `aproxy plugin list\|register\|unregister` | Inspect or change third-party command registrations in this home. Built-ins and their aliases take precedence |
 | `aproxy config show\|get\|set\|unset` | `show` prints values from the file; `--effective` includes global and built-in defaults with their sources. `set`/`unset` change one key at a time |
 | `aproxy config show --chain [NAME]` | Omit NAME to list the views: `source` file selection, `overrides` value precedence, `programs` executable lookup and shadowing, `formats` stage order, `spec` saved relaunch options, `network` route, `headers` header names and precedence, `retry` delivery, rules and backoff. Read-only; no programs are started. Saved options are not live status |
 | `aproxy settings show\|get\|set\|unset` | View or modify the global settings (`~/.aproxy/settings.json`): aliases, `defaults` global defaults, watchdog, logs, install updates; works even when settings.json has errors, to repair it |
@@ -793,6 +798,34 @@ the **first** attempt:
 - Ordinary `"stream": false` requests have no keepalive channel, nor do
   requests delivered in `forward` mode or instances with
   `keepalive.interval_secs = 0`.
+
+### Startup plugins and aproxy-tui
+
+On a build with `aproxy plugin --help`, add `[[plugin]]` to the individual configurations you want
+to enroll. Build the sample terminal dashboard separately:
+
+```sh
+cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins
+```
+
+Use the newly built `target/release/aproxy`. Put `aproxy-tui` (`aproxy-tui.exe` on Windows) from
+that directory in `<home>/bin/` or set `command` to its absolute path. Append to your config:
+
+```toml
+[[plugin]]
+name = "aproxy-tui"
+command = "aproxy-tui"
+args = ["start"]
+```
+
+Start or restart the instance, then run `aproxy tui`. Select with ↑/↓, refresh with `r`, quit with
+`q`. Use `--once` for a table or `--json` for a snapshot. The dashboard needs no background service
+and never handles proxy requests. A dry run does not register the command.
+
+Top-level `plugins` in `settings.json` runs before the local list on every configuration. Names must
+be unique. Later plugins can override earlier values, even `start` flags. Plugins run with your
+account's privileges, **including during dry runs**. Inspect an unfamiliar setup with `config show
+--chain programs` first. See [the plugin guide](docs/plugins.md) for protocol, scope and removal.
 
 ### Format programs and the official aproxy-format
 

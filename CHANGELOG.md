@@ -5,7 +5,9 @@
 
 ## [Unreleased]
 
-- `aproxy config check [--config 别名或路径] [--json]` 检查单份配置的语法和合并默认值后的启动配置，不启动实例或外部程序。
+- 新增原生启动插件协议 1：全局 `plugins` 和实例 `[[plugin]]` 依次交接，支持配置覆盖、format 预设、IPC、命令注册和桌面编辑。交接失败会阻止启动。
+- 新增独立示例插件 `aproxy-tui`：`aproxy tui` 在终端显示启用它的实例，支持一次性表格及 JSON 快照。
+- `aproxy config check` 校验单份配置并试运行声明的插件；加 `--formats` 探测 format 握手。`config show --preview` 展示插件合并结果，`status [目标] --chain` 展示实际运行的链路。
 - `aproxy config show --chain` 新增 `source`、`programs`、`spec`、`network`、`headers`、`retry` 六种只读视图，支持 `--json`。
 - 桌面端可直接编辑实例的投递方式、退避上限、历史正文预算、请求与响应上限、磁盘缓存、Host 和 Origin 列表及日志路径。
   重试规则和 Format 程序可增删、修改和排序。保存前检查整份配置，保存后列出需要重启的实例，不自动重启。

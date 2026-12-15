@@ -79,13 +79,14 @@
 - **本体不含任何转换逻辑** —— 协议转换、多 key 轮换、按模型路由、重试策略，全部由外部的 format 程序提供（见下一节）。不需要的能力不配置，就不加载、不占资源。
 - **少即是多** —— 一个可执行文件，无界面版本约 7.7 MB；一个实例就是一份 `config.toml`，整个 home 的程序状态只有一份 `settings.json`。
 
-### 可编程：其余能力全靠 format 程序与扩展
+### 可编程：format 程序、启动插件与桌面扩展
 
 > 道生一，一生二，二生三，三生万物。——《道德经》
 
 - **七个时刻全部可编程** —— 化而欲作，吾将镇之以无名之朴。发往上游之前、重试之前、一次尝试失败之后、响应交付之前、流式响应逐块经过时、每一拍心跳、请求结束之后，aProxy 都可以把决定交给外部的 format 程序。程序可以是任何可执行文件、用任何语言写，一行 JSON 一问一答。改写请求、换 key 换渠道、决定重试还是停止、等多久，都由你的程序说了算：能写成代码的转发与重试策略都能接进来，在这个意义上，aProxy 的行为是图灵完备的。
 - **串成一条链，坏了有熔断** —— 多个程序按配置顺序串成链，官方与自己写的可以混用。程序连续出错就熔断：判断类程序被跳过，请求回到无限重试。
 - **官方 `aproxy-format` 开箱即用** —— OpenAI Chat、OpenAI Responses 与 Anthropic Messages 之间的协议转换（**流式与非流式**），多 key 轮换与冷却，按模型的多渠道路由与故障切换，按状态码与响应体的重试策略，按请求在真流式与无限重试之间自动选择。
+- **启动插件** —— 一个独立程序就能为某些实例提供配置、预设整条 format 链，或通过本地 IPC 做另一套界面。示例 [aproxy-tui](docs/plugins.md) 只展示启用了它的实例。
 - **桌面扩展与主题** —— 扩展是在窗口里运行的 JavaScript，可以加页面和面板、读写实例与配置；主题换颜色、样式表、图片与字体。写法见 [docs/extensions.md](docs/extensions.md)。
 
 ### 高性能
@@ -355,7 +356,10 @@ npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # 只装一个
 | `aproxy alias add\|remove\|list` | 管理配置别名（存于 settings.json） |
 | `aproxy doctor` | 配置体检：settings.json 与每份配置都按 `start` 的规则检查，另查 home 与配置文件的权限、读不懂的记录；有 error 时以 3 结束 |
 | `aproxy find [关键字]` | 从配置目录发现全部配置；`--aliased/--unaliased --port PORT` 过滤 |
-| `aproxy config check [--config 别名或路径] [--json]` | 静态检查一份配置的语法和合并默认值后的启动参数。配置错误退出 3，显式指定的文件不存在退出 4。不占用端口、不运行外部程序、不连接上游 |
+| `aproxy config check [--config 别名或路径] [--formats] [--json]` | 校验配置并试运行声明的插件。加 `--formats` 还会启动合并后的 format 程序做握手。不绑定代理端口、不发送上游请求 |
+| `aproxy config show --preview` | 试运行插件，查看合并后的值和 format 阶段顺序。加 `--json` 查看逐键来源。普通 `show` 和 `--effective` 不执行插件 |
+| `aproxy status [端口或别名] --chain` | 从运行中实例读取插件交接结果与实际的 format 链，不重跑外部程序 |
+| `aproxy plugin list\|register\|unregister` | 查看、注册或注销当前 home 的第三方命令。内置命令及其别名始终优先 |
 | `aproxy config show\|get\|set\|unset` | `show` 打印文件里写的值，`--effective` 补上全局默认、内置默认并注明来源；`set`/`unset` 每次改一个键 |
 | `aproxy config show --chain [名称]` | 不写名称列出全部链路。`source` 选中文件的原因，`overrides` 每个值的覆盖关系，`programs` 程序路径与同名遮挡，`formats` 阶段顺序，`spec` 重拉时复用的规格，`network` 网络路径，`headers` 头名与覆盖顺序，`retry` 投递、规则与退避。只读、不运行程序；保存的规格不等于在线状态 |
 | `aproxy settings show\|get\|set\|unset` | 查看或修改全局设置（`~/.aproxy/settings.json`）：别名、`defaults` 全局默认、看护者、日志、安装更新；settings.json 有错误时也能用，用来修复它 |
@@ -470,6 +474,27 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 - 提交之后，无论是在等首字节、上游在途、缓冲上游流还是退避，都按 `keepalive.interval_secs` 发 SSE 注释心跳；响应体仍是缓冲完整、校验无误后才回放，失败尝试的数据不会混入。
 - 为避免往压缩流里插入明文心跳，保活适用的请求发往上游时 `accept-encoding` 一律改为 `identity`——这是对「完全透传」的一个有意例外，代价只是上游到本机这一段多传一些字节；不适用保活的请求不改写。
 - `"stream": false` 的普通请求没有保活通道；以 `forward` 方式投递的请求与 `keepalive.interval_secs = 0` 同样没有。
+
+### 启动插件与 aproxy-tui
+
+在支持 `aproxy plugin --help` 的版本上，用 `[[plugin]]` 为单份配置启用插件。示例终端看板需单独构建：
+
+```sh
+cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins
+```
+
+使用新构建的 `target/release/aproxy`，将同目录的 `aproxy-tui`（Windows 上为 `aproxy-tui.exe`）放进 `<home>/bin/`，或把下面的 `command` 换成可执行文件的绝对路径。把这段追加到想查看的实例配置中：
+
+```toml
+[[plugin]]
+name = "aproxy-tui"
+command = "aproxy-tui"
+args = ["start"]
+```
+
+启动或重启这份配置后，运行 `aproxy tui`。用 ↑/↓ 选实例，`r` 刷新，`q` 退出；`aproxy tui --once` 输出一次表格，`--json` 输出一次快照。它不常驻，也不接触代理请求。试运行不会注册命令。
+
+`settings.json` 顶层 `plugins` 数组对所有配置生效，先于本地条目执行。同名报错，后执行的插件可以覆盖之前的配置值，包括 `start` 的覆盖参数。插件是以当前用户身份运行的程序，**试运行也会执行代码**。只添加可信程序；检查陌生配置先用 `config show --chain programs`。协议、命令注册、作用范围和卸载见 [插件文档](docs/plugins.md)。
 
 ### format 程序与官方 aproxy-format
 

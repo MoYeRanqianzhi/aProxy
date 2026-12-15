@@ -6,7 +6,15 @@ Part of [commands.md](../commands.md), which lists the other parts. Reading what
 
 ```
 aproxy status [--idle | --busy] [--json]
+aproxy status [PORT|ALIAS] --chain [--json]
 ```
+
+Use `--chain` to see the live plugin handoffs and format order for a target or all responding
+instances. It does not rerun programs or infer the chain from the current file. `--json` gives
+`instances[]` with `port`, `instance_id`, `state`, `plugins`, `formats` and `stages`. A successful
+handoff does not mean the plugin process is still running. Older instances may not report plugins.
+
+Without `--chain`, `status` works as follows.
 
 Takes a read-only inventory of the home: every instance in the registry, desired-state records of
 instances that are not running, records this version cannot read, the watchdog, and other aProxy

@@ -844,6 +844,72 @@ async fn stream_error_data_triggers_retry() {
     assert_eq!(counter.load(Ordering::SeqCst), 2);
 }
 
+/// HTTP 成功不等于生成成功。第一次只在事件里报错；第二次正常结束，
+/// 不得再重试，更不能把两次尝试的内容拼给客户端。
+#[tokio::test]
+async fn retry_failed_sse_events_in_memory_and_on_disk() {
+    const GOOD: &str = "data: {\"type\":\"response.completed\",\"response\":{\"error\":null}}\n\n";
+    let mut missed = Vec::new();
+    for (name, event) in [
+        ("bom", "\u{feff}data: {\"error\":\"busy\"}\n\n"),
+        ("cr", ": ping\r\rdata: {\"type\":\"error\"}\r\r"),
+        (
+            "multi",
+            "data: {\r\ndata: \"error\":\"busy\"\r\ndata: }\r\n\r\n",
+        ),
+        (
+            "failed",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}\n\n",
+        ),
+    ] {
+        for disk in [false, true] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            // 用注释把失败响应撑过落盘阈值，BOM 必须始终位于整个流开头。
+            let mut first = event.to_owned();
+            if disk {
+                first.push_str(&": padding\n".repeat(110_000));
+            }
+            let first = Bytes::from(first);
+            let upstream = Router::new().route(
+                "/stream",
+                any(move || {
+                    let body = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first.clone()
+                    } else {
+                        Bytes::from_static(GOOD.as_bytes())
+                    };
+                    async move { ([("content-type", "text/event-stream")], body) }
+                }),
+            );
+            let (url, server) = bind_random_router(upstream).await;
+            let spool = tempfile::tempdir().unwrap();
+            let mut cfg = proxy_config_for(&url);
+            cfg.spool_dir_override = Some(spool.path().to_owned());
+            let (proxy, instance) =
+                bind_random_router(aproxy::proxy::router(AppState::new(cfg))).await;
+            let reply = local_client()
+                .get(format!("{proxy}/stream"))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), 200);
+            let bytes = reply.bytes().await.unwrap();
+            let calls = attempts.load(Ordering::SeqCst);
+            if calls != 2 || bytes != GOOD {
+                missed.push((name, disk, calls, bytes.len()));
+            }
+            instance.abort();
+            server.abort();
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "事件、是否落盘、上游次数、收到字节：{missed:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 5. 普通成功透传：状态与头完整透传
 // ---------------------------------------------------------------------------

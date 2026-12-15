@@ -460,6 +460,17 @@ forward 请求的请求侧 format 失败且没有升级为 retry）、`upstream_
 仅转发模式整体旁路本节：不缓冲完整请求体、不进重试循环、不发心跳——
 见下一节。
 
+## 流内错误：按事件检查，按原始字节回放
+
+内存与落盘路径都用 `aproxy-ipc/src/inspection.rs` 判定 SSE 事件和 NDJSON 行。SSE 只略过流首的一个 UTF-8 BOM，
+把 CR、LF、CRLF 都当作行尾，同一事件里的 `data:` 行用换行连接，再判断 JSON 顶层的非 null `error` 或
+`type: "error"`。`type: "response.failed"` 还检查 `response.status` 是否为 `failed` 或 `response.error` 是否非 null；
+不递归搜索任意嵌套错误，也不把 `response.incomplete` 本身当作失败。
+
+跨块残行最多留末尾 512 KiB。跨行拼接另有 512 KiB 预算，超出时退回逐行检查，下一个事件恢复拼接；
+省略事件间空行、把多个独立 JSON 连在一起的上游也能逐行检查。这些边界只影响判定，不裁剪发给客户端的字节。
+`forward` 只旁路记录流内错误，不重试已经交付的内容。
+
 ## 压缩响应体：检查解码、转发不解码
 
 agent 客户端普遍发 `accept-encoding: gzip, deflate, br, zstd`，而上游字节必须
@@ -468,13 +479,12 @@ agent 客户端普遍发 `accept-encoding: gzip, deflate, br, zstd`，而上游�
 必然失败（HTTP 200 携带 error JSON 不再触发重试）、`is_stream_error_body` 的
 SSE 行扫描全失效（流尾 error 事件检测不到）、预览只剩 hex 摘要（brotli 没有
 magic number，连「这是压缩体」都认不出；2026-09-14 的 Cloudflare brotli 404
-页事故即此）。`src/decode.rs` 因此解出一份**副本**喂给检查路径，两条路径互不
+页事故即此）。`aproxy-ipc/src/decode.rs` 因此解出一份**副本**喂给检查路径，两条路径互不
 影响：**检查解码、转发不解码**。
 
 已知边界：解码只接在内存判定路径（`should_retry_response`）上。磁盘路径
 （响应 >1 MiB）的增量扫描器（`proxy::StreamErrorScanner`）吃的仍是原始字节，
-压缩体上不判内容（仍按状态码判），只为日志预览解一份头部快照——>1 MiB 的压缩
-错误体现实中不存在，为它改造成流式解码的收益与风险不成比例。
+不能可靠识别压缩流中的错误事件（仍按状态码判），只为日志预览解一份头部快照。
 
 ## 仅转发模式（delivery = "forward"）
 

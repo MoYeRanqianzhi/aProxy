@@ -49,7 +49,7 @@ Forward-only mode replaces steps 3 to 8 with plain streaming; see Forward-only m
 | Connect, send or read error, including `timeouts.connect_secs`, `timeouts.first_byte_secs` or `timeouts.read_idle_secs` expiring, and a body cut off midway | Retry |
 | Status 400-599, every 4xx included | Retry |
 | Status 2xx/3xx whose body is a JSON object with a non-null `error` field or `"type": "error"` | Retry |
-| Streaming body in which any SSE `data:` payload or NDJSON line is such an error object | Retry |
+| SSE event or NDJSON line containing such an error object, or a failed `response.failed` event as described below | Retry |
 | Response larger than `max_response_mb` | Stop with `502` `x-aproxy-error: response_too_large` (`details.limit_bytes`) |
 | Local disk write or read failed after the response spilled to disk | Stop with `507` `x-aproxy-error: local_storage_failed` (`details.op` names the step) |
 | A failure that came with a response and matches a `[[retry.rules]]` entry whose `max_attempts` is reached | Pass that response through (see Retry rules) |
@@ -107,9 +107,14 @@ none; rules written in config.toml replace that array as a whole.
 
 - A response counts as streaming when its content type is `text/event-stream` or
   `application/x-ndjson`, or when a body of at most 1 MiB contains `data:` lines.
-- Streaming bodies are checked line by line: any SSE `data:` payload other than `[DONE]`, or any
-  NDJSON line, that is an error object marks the attempt failed. Other bodies of at most 1 MiB are
-  checked as one JSON document.
+- Check the JSON in each SSE event or NDJSON line, not the text of the generated answer. A non-null
+  top-level `error` or `"type":"error"` marks the attempt failed. `[DONE]` is not an error. Other
+  bodies of at most 1 MiB are checked as one JSON document.
+- From 0.2.1-alpha.1, a `"type":"response.failed"` event also counts when `response.status` is
+  `failed` or `response.error` is non-null. `response.incomplete` alone does not trigger a retry.
+  The SSE check ignores one leading UTF-8 BOM, accepts CR, LF or CRLF, and joins `data:` lines
+  within an event. If assembling an event would exceed 512 KiB, it checks individual lines until
+  the next blank line. This limit affects detection only, not the bytes replayed to the client.
 - Compressed bodies (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`, stacked encodings too) are decoded
   into a separate copy of up to 8 MiB for checking and for log previews. The client still receives the
   original bytes.
@@ -175,7 +180,7 @@ it gives up the retry guarantee aProxy exists for.
 - Response stream breaks after bytes were written: no upgrade is possible. The connection ends
   there, and aProxy injects nothing the upstream did not send; only a `stream` program may write a
   closing event in the client's protocol.
-- A 200 whose body is an error object is passed on unchanged but recorded as a failed request
+- A 200 carrying an error object or error event is passed on unchanged but recorded as a failed request
   (`upstream_error_body`), so the request history and `notify` programs see it as a failure.
 - Not used: `keepalive.*`, `retry.*`, and the `heartbeat` and `retry` stages. Responses reach
   `response` and `stream` programs only when they are 2xx; a `response` program makes aProxy gather

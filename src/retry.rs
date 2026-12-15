@@ -264,9 +264,13 @@ mod tests {
 
     #[test]
     fn stream_error_body_bom() {
-        // 以 BOM 开头的 body：不 panic，判定为无错误即可
+        // 只有流开头的 BOM 是签名，不能吞掉后续事件里的同一字符。
         let body = b"\xEF\xBB\xBFdata: {\"error\":\"x\"}\n";
-        assert!(!is_stream_error_body(body));
+        assert!(is_streaming_response(&Default::default(), body));
+        assert!(is_stream_error_body(body));
+        assert!(!is_stream_error_body(
+            b"\n\xEF\xBB\xBFdata: {\"error\":1}\n"
+        ));
     }
 
     #[test]

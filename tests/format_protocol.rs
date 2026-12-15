@@ -5675,6 +5675,11 @@ async fn forward_200_error_body_is_recorded_as_upstream_error() {
     for (encoding, bytes) in [
         ("identity", plain.to_vec()),
         ("gzip", gz.finish().unwrap()),
+        // 没有流式 Content-Type 时也要认出首行，并且只在旁路判错，不改写或重试。
+        (
+            "identity",
+            b"\xef\xbb\xbfdata: {\rdata: \"error\":1}\r\r".to_vec(),
+        ),
         ("identity", large),
     ] {
         let home = TestHome::new();

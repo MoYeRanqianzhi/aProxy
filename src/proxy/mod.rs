@@ -13,8 +13,8 @@
 //!   2. 缓冲完成后，再做“是否可重试”的判定：
 //!      - HTTP 状态码可重试（4xx / 5xx，`is_retryable_status`）
 //!      - 非流式：`is_error_body` 命中（任意状态码下只要 body 语义为报错就重试）
-//!      - 流式：`is_stream_error_body` 命中（扫描 SSE data 行 / NDJSON）。
-//!        磁盘模式用增量行扫描（`StreamErrorScanner`，语义与行级判定一致）；
+//!      - 流式：`is_stream_error_body` 命中（扫描 SSE 事件 / NDJSON 行）。
+//!        磁盘模式用同一个 `StreamErrorScanner` 按传输块增量判定；
 //!        「整体 body 单 JSON 兜底」仅在内存模式执行——错误 JSON 均为 KB 级，
 //!        不会溢写到磁盘。
 //!   3. 仅当整轮缓冲成功且判定为不可重试时，才将缓冲体回放给客户端；

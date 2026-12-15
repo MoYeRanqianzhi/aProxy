@@ -150,6 +150,7 @@ export function cardOf(inst: Instance, logs: SimEntry[], restorePending: boolean
       keepaliveIntervalSecs: inst.keepalive.interval,
       keepaliveTrigger: inst.keepalive.trigger === 'body_stream' ? 'body-stream' : inst.keepalive.trigger,
       retryRuleCount: inst.boundedPaths.length,
+      plugins: readable && inst.port === 12345 ? [{ name: 'aproxy-tui', global: false, accepted: true, skipped: false }] : [],
     },
   };
 }

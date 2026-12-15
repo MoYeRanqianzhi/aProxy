@@ -49,12 +49,14 @@ export function draftRow(key: RowsKey, item?: Cell, from?: number): DraftRow {
     return c?.kind === 'list' ? c.items : [];
   };
   const values: Record<string, string> = {};
-  const names = key === 'retry.rules' ? ['path', 'body', 'max_attempts'] : ['command', 'name', 'process', ...Object.keys(PROGRAM_LIMITS)];
+  const names = key === 'retry.rules' ? ['path', 'body', 'max_attempts']
+    : key === 'plugin' ? ['command', 'name', 'timeout_secs']
+    : ['command', 'name', 'process', ...Object.keys(PROGRAM_LIMITS)];
   for (const name of names) values[name] = plain(get(name));
   if (key === 'retry.rules') {
     values.status = get('status') ? list('status').map(plain).join(', ') || '[]' : '';
     if (!item) values.max_attempts = '0';
-  } else {
+  } else if (key === 'format') {
     const required = get('required');
     values.required = required?.kind === 'bool' ? String(required.value) : '';
   }
@@ -83,7 +85,11 @@ export function rowError(key: RowsKey, row: DraftRow, before?: DraftRow): Messag
     return;
   }
   if (!v.command.trim()) return 'cfg.err.command';
-  if (!row.stages.length) return 'cfg.err.stages';
+  if (key === 'format' && !row.stages.length) return 'cfg.err.stages';
+  if (key === 'plugin') {
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(v.name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(v.name)) return 'cfg.err.pluginName';
+    if (v.timeout_secs && (!isUint(v.timeout_secs) || Number(v.timeout_secs) < 1)) return 'cfg.err.pluginTimeout';
+  }
   if (Object.keys(PROGRAM_LIMITS).some((k) => v[k] && v[k] !== before?.values[k] && !isUint(v[k]))) return 'cfg.err.int';
   if (row.args.some((a) => marked(a.value) && (a.from === undefined || a.value !== before?.args[a.from].value))) return 'cfg.err.marked';
   const flags = argumentFlags(row.args.map((a) => a.flag ? `${a.flag}=${a.value}` : a.value));

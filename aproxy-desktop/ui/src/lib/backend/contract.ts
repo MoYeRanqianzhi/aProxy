@@ -101,6 +101,8 @@ export interface CardMeta {
   keepaliveIntervalSecs: number;
   keepaliveTrigger: Trigger;
   retryRuleCount: number;
+  /** 这次启动的插件交接，不代表外部进程仍在运行。旧实例或没有插件时省略。 */
+  plugins?: { name: string; global: boolean; accepted: boolean; skipped: boolean }[];
 }
 
 /** 这次运行的计数：实例重启后从头算 */
@@ -352,7 +354,7 @@ export type SecondsKey =
 
 export type SizeKey = 'max_request_mb' | 'max_response_mb' | 'history.body_budget_mb';
 export type ListKey = 'allowed_hosts' | 'allowed_origins';
-export type RowsKey = 'retry.rules' | 'format';
+export type RowsKey = 'retry.rules' | 'format' | 'plugin';
 export type DeliveryMode = 'retry' | 'forward';
 
 /** 保留参数时传原下标，隐藏的值不用也不能从窗口拼回来。env 只带改了的变量，null 表示删除。 */

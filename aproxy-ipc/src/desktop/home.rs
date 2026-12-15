@@ -39,6 +39,23 @@ pub struct CardMeta {
     pub keepalive_trigger: Word,
     /// Number of effective retry rules.
     pub retry_rule_count: u32,
+    /// Startup order for this run only. No executable paths, args, env or raw overrides.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginView>,
+}
+
+/// The handoff is evidence about startup, not the liveness of an external process.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginView {
+    /// Display name of the declaration.
+    pub name: String,
+    /// Global declaration from settings, rather than the instance file.
+    pub global: bool,
+    /// A validated success reply was received.
+    pub accepted: bool,
+    /// Program checks were explicitly skipped for this name.
+    pub skipped: bool,
 }
 
 // Only compile-time literals are ever assigned to classification fields.
@@ -218,6 +235,18 @@ impl Projection<'_> {
                     _ => "unknown",
                 },
                 retry_rule_count: b.retry_rules,
+                plugins: status
+                    .plugins
+                    .iter()
+                    .filter_map(|p| {
+                        Some(PluginView {
+                            name: self.text(p["name"].as_str()?),
+                            global: p["source"] == "settings",
+                            accepted: p["status"] == "success",
+                            skipped: p["check"] == "skipped",
+                        })
+                    })
+                    .collect(),
             },
         ))
     }

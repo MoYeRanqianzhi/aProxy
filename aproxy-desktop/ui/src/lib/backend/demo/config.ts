@@ -79,6 +79,7 @@ export function docFor(inst: Instance, formats: FormatView[]): Doc {
   if (inst.proxy) doc.text.proxy = inst.proxy;
   if (inst.boundedPaths.length) doc.rows['retry.rules'] = inst.boundedPaths.map((path) => ({ path, max_attempts: 3 }));
   if (formats.length) doc.rows.format = formats.map((f) => ({ name: f.name, command: f.program ?? f.name, stages: f.stages, process: f.process, required: f.required }));
+  if (inst.port === 12345) doc.rows.plugin = [{ name: 'aproxy-tui', command: 'aproxy-tui', args: ['start'] }];
   if (inst.transform) {
     doc.text.api_key = 'demo';
     doc.headers.extra_headers.push(['http-referer', 'https://github.com/MoYeRanQianZhi/aProxy']);
@@ -130,7 +131,7 @@ function fieldsOf(doc: Doc): ConfigField[] {
   for (const key of ['allowed_hosts', 'allowed_origins'] as const) {
     add(key, { kind: 'list', items: (doc.lists[key] ?? []).map(text) }, doc.lists[key] ? 'toml' : 'default');
   }
-  for (const key of ['retry.rules', 'format'] as const) {
+  for (const key of ['retry.rules', 'format', 'plugin'] as const) {
     const items = (doc.rows[key] ?? []).map((row): Cell => ({
       kind: 'map', entries: Object.entries(row).map(([name, v]) => ({ name, value: column(name, v) })),
     }));
@@ -181,7 +182,7 @@ export function applyEdits(doc: Doc, changes: Edit[]): Doc {
       case 'unset':
         if (c.key === 'keepalive.trigger') next.trigger = null;
         else if (c.key === 'delivery' || c.key === 'disk_cache') delete next[c.key];
-        else if (c.key === 'retry.rules' || c.key === 'format') delete next.rows[c.key];
+        else if (c.key === 'retry.rules' || c.key === 'format' || c.key === 'plugin') delete next.rows[c.key];
         else if (c.key === 'allowed_hosts' || c.key === 'allowed_origins') delete next.lists[c.key];
         else {
           delete next.numbers[c.key as NumberKey];
@@ -234,7 +235,9 @@ export function validate(doc: Doc, file: string, occupied: (port: number) => boo
   const bad = (key: string, code: Issue['code']) => diagnostics.push({ code, severity: 'error', key, file, line: null, column: null });
 
   const base = doc.text.base_url;
-  if (base === undefined || base === '') bad('base_url', 'config_missing_key');
+  if (base === undefined || base === '') {
+    if (!doc.rows.plugin?.length) bad('base_url', 'config_missing_key');
+  }
   else {
     try {
       if (!/^https?:$/.test(new URL(base).protocol)) bad('base_url', 'config_invalid_value');
@@ -261,6 +264,12 @@ export function validate(doc: Doc, file: string, occupied: (port: number) => boo
     }
   }
 
+  const plugins = new Set<string>();
+  for (const [index, row] of (doc.rows.plugin ?? []).entries()) {
+    const name = String(row.name ?? '');
+    if (!name || plugins.has(name)) bad(`plugin[${index}].name`, 'config_conflict');
+    plugins.add(name);
+  }
   const occupiedPort = port !== null && occupied(port) ? port : null;
   return {
     canSave: occupiedPort === null && !diagnostics.some((d) => d.severity === 'error'),

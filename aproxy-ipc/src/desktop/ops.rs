@@ -244,6 +244,9 @@ pub enum RowsKey {
     RetryRules,
     #[serde(rename = "format")]
     Format,
+    /// Local startup plugins, never the inherited entries from settings.
+    #[serde(rename = "plugin")]
+    Plugin,
 }
 
 /// Position in the new array is the requested order. Reuse a row by its original

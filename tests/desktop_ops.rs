@@ -548,6 +548,57 @@ async fn instance_form_can_create_both_chains_and_edit_inline_or_dotted_rules() 
 }
 
 #[tokio::test]
+async fn plugin_rows_do_not_copy_global_entries_or_replace_private_operands() {
+    use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, InstanceOps};
+    let home = TestHome::new();
+    home.settings(
+        r#"{"plugins":[{"name":"shared","command":"global","env":{"TOKEN":"global-secret"}}]}"#,
+    );
+    let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "base_url='https://example.invalid'\n[[plugin]]\nname='local'\ncommand='exec'\nargs=['--key','original-secret']\n[plugin.env]\nKEY='hidden-value'\n").unwrap();
+    let target = ConfigTarget::Default {
+        id: host.list_configs().await.unwrap()[0].target.id.clone(),
+    };
+    let view = host.read_config(target.clone()).await.unwrap();
+    let field = view.fields.iter().find(|f| f.key == "plugin").unwrap();
+    let shown = json!(field).to_string();
+    for hidden in ["shared", "original-secret", "hidden-value", "global-secret"] {
+        assert!(!shown.contains(hidden));
+    }
+    let patch = |name: &str| -> Vec<Edit> {
+        serde_json::from_value(
+            json!([{"op":"rows","key":"plugin","revision":field.revision,"rows":[
+                {"fields":{"name":name,"command":"aproxy-tui","args":["start"]}},
+                {"from":0,"fields":{"timeout_secs":12}}
+            ]}]),
+        )
+        .unwrap()
+    };
+    let bad = host
+        .validate_config(target.clone(), patch("shared"))
+        .await
+        .unwrap();
+    assert!(!bad.can_save);
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|i| i.key.as_deref() == Some("plugin[0].name"))
+    );
+    host.write_config(target, patch("aproxy-tui"), false)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    let file = aproxy::config::view::file_value(&text).unwrap();
+    assert_eq!(file["plugin"].as_array().unwrap().len(), 2);
+    assert_eq!(file["plugin"][0]["name"], "aproxy-tui");
+    assert_eq!(file["plugin"][1]["env"]["KEY"], "hidden-value");
+    assert_eq!(file["plugin"][1]["args"][1], "original-secret");
+    assert_eq!(file["plugin"][1]["timeout_secs"], 12);
+    assert!(!home.path().join("data/plugins").exists());
+}
+
+#[tokio::test]
 async fn ordered_format_edits_keep_hidden_arguments_comments_and_env_with_their_program() {
     use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, Fault, InstanceOps};
     let home = TestHome::new();

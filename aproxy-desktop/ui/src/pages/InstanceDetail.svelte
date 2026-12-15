@@ -278,6 +278,13 @@
           class="launch-reason">{launch.label}</span>{#if launch.note}<span class="launch-note">{launch.note}</span>{/if}
       </p>
     {/if}
+    {#each inst.metadata?.plugins ?? [] as plugin}
+      <p class="launch">
+        <Icon name="play" size={14} /><span class="launch-label">{t(plugin.global ? 'cfg.globalPlugin' : 'cfg.group.plugin')}</span>
+        <code class="mono">{plugin.name}</code>
+        <span class="launch-note">{t(plugin.accepted ? 'cfg.accepted' : 'cfg.pending')}{plugin.skipped ? ` · ${t('cfg.skipped')}` : ''}</span>
+      </p>
+    {/each}
     <div class="actions">
       <button class="btn sm" onclick={openLogs}><Icon name="list" size={14} />{t('inst.openLogs')}</button>
       <button class="btn sm" disabled={!inst.run} onclick={() => ui.go('config', inst.port)}><Icon name="sliders" size={14} />{t('inst.editConfig')}</button>

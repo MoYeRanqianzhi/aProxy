@@ -10,6 +10,7 @@ export const PROGRAM_LIMITS = {
 };
 export const marked = (s: string) => s.includes('***') || s.includes('<secret>') || s.includes('<secret ');
 export const isUint = (s: string) => /^\d+$/.test(s) && Number.isSafeInteger(Number(s));
+export const validPluginName = (s: string) => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(s);
 
 /** 新填的参数也按 Rust 的 SECRET_ARG_FLAGS 遮住。null 是普通参数，空串是独立的密钥操作数，
  * 非空的旗标名表示 --key=value。扫描时不把操作数本身当成下一个旗标。 */
@@ -87,7 +88,7 @@ export function rowError(key: RowsKey, row: DraftRow, before?: DraftRow): Messag
   if (!v.command.trim()) return 'cfg.err.command';
   if (key === 'format' && !row.stages.length) return 'cfg.err.stages';
   if (key === 'plugin') {
-    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(v.name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(v.name)) return 'cfg.err.pluginName';
+    if (!validPluginName(v.name)) return 'cfg.err.pluginName';
     if (v.timeout_secs && (!isUint(v.timeout_secs) || Number(v.timeout_secs) < 1)) return 'cfg.err.pluginTimeout';
   }
   if (Object.keys(PROGRAM_LIMITS).some((k) => v[k] && v[k] !== before?.values[k] && !isUint(v[k]))) return 'cfg.err.int';

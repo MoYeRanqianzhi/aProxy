@@ -444,6 +444,7 @@ export interface Saved {
 
 export interface SettingsView {
   watchdogEnabled: boolean;
+  pluginSkipChecks: string[];
   readOnly: { key: string; value: Cell }[];
   diagnostics: Issue[];
 }
@@ -1011,6 +1012,7 @@ export interface Commands {
   write_config: [{ target: ConfigTarget; changes: Edit[]; acknowledgeExternalAcl: boolean }, Saved];
   read_settings: [None, SettingsView];
   set_watchdog: [{ enabled: boolean }, boolean];
+  set_plugin_check: [{ name: string; skip: boolean }, string[]];
   read_desktop_state: [None, DesktopState];
   set_preferences: [{ changes: Partial<Preferences> }, Preferences];
   set_pinned: [{ ref: Ref; pinned: boolean }, Bookmark[]];

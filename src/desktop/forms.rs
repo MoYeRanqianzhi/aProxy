@@ -55,7 +55,6 @@ const SETTINGS_KEYS: &[&str] = &[
     "default_config",
     "config_dirs",
     "plugins",
-    "plugin_skip_checks",
     "defaults",
     "watchdog.heartbeat_secs",
     "watchdog.stale_after_cycles",
@@ -701,6 +700,12 @@ impl ConfigOps for DesktopHome {
             let s = l.secrets(None);
             Ok(SettingsView {
                 watchdog_enabled: l.settings.watchdog,
+                plugin_skip_checks: l
+                    .settings
+                    .plugin_skip_checks
+                    .iter()
+                    .map(|name| s.replace(name))
+                    .collect(),
                 read_only: SETTINGS_KEYS
                     .iter()
                     .map(|k| Setting {
@@ -727,6 +732,50 @@ impl ConfigOps for DesktopHome {
             })
             .await
             .map_err(|_| Fault::DesktopUnavailable {})?
+        })
+    }
+    fn set_plugin_check(&self, name: String, skip: bool) -> Task<'_, Vec<String>> {
+        Box::pin(async move {
+            if !config::file::valid_plugin_name(&name) {
+                return Err(Fault::DesktopBadInput {});
+            }
+            let home = self.home.clone();
+            tokio::task::spawn_blocking(move || {
+                // 多个窗口和 CLI 共用名单。拿到写锁后只改指定名字，不能用窗口上次看到的
+                // 整张表覆盖刚加的例外，也不能把解析失败时得到的部分名单落盘。
+                edit::rewrite_locked(
+                    &settings::settings_path_in(&home),
+                    &home,
+                    true,
+                    || {},
+                    |old, file| {
+                        let (settings, diagnostics) =
+                            settings::file::parse(old.unwrap_or("{}"), file);
+                        if diagnostics.iter().any(|d| d.is_error()) {
+                            return Err(EditError::Invalid(diagnostics));
+                        }
+                        let mut names = settings.plugin_skip_checks;
+                        if names.contains(&name) == skip {
+                            return Ok(old.unwrap_or_default().to_owned());
+                        }
+                        if skip {
+                            names.push(name.clone());
+                        } else {
+                            names.retain(|n| n != &name);
+                        }
+                        let change = if names.is_empty() {
+                            settings::edit::Change::unset("plugin_skip_checks")
+                        } else {
+                            settings::edit::Change::set("plugin_skip_checks", names)
+                        };
+                        settings::edit::apply_to_text(old, file, &[change])
+                    },
+                )
+                .map_err(|e| FormError::from(e).0)
+            })
+            .await
+            .map_err(|_| Fault::DesktopUnavailable {})??;
+            Ok(self.read_settings().await?.plugin_skip_checks)
         })
     }
 }

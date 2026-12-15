@@ -857,6 +857,26 @@ pub(crate) async fn set_watchdog(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PluginCheck {
+    name: String,
+    skip: bool,
+}
+
+/// 例外只影响下次交接，不重启实例，也不改动本次交接记录。
+#[tauri::command]
+pub(crate) async fn set_plugin_check(
+    request: Request<'_>,
+    ops: State<'_, Arc<dyn DesktopOps>>,
+    b: State<'_, Arc<Bridge>>,
+) -> R<Vec<String>> {
+    let a: PluginCheck = args(&request)?;
+    let result = ops.set_plugin_check(a.name, a.skip).await?;
+    b.offer(DesktopEvent::SettingsChanged);
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrefArgs {
     changes: PreferencesPatch,
 }

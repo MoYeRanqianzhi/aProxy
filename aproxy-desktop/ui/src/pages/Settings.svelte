@@ -9,6 +9,7 @@
   import { t } from '../lib/i18n';
   import { ui } from '../lib/state.svelte';
   import { store } from '../lib/store.svelte';
+  import { validPluginName } from '../lib/configRows';
   import { toFailure } from '../lib/backend/link';
   import { faultText } from '../lib/faults';
   import { overlays, copyText } from '../lib/overlays.svelte';
@@ -88,6 +89,34 @@
 
   /** settings.json 里写错的地方：这时开关显示的不一定是文件里想写的值，要提醒一句 */
   const settingsProblems = $derived(store.settings?.diagnostics.filter((d) => d.severity === 'error').length ?? 0);
+
+  // 例外只按名字识别，在这里单独确认作用范围，不和实例配置一起保存。
+  let pluginName = $state('');
+  let writingCheck = $state(false);
+  const skipped = $derived(store.settings?.pluginSkipChecks ?? []);
+  const invalidName = $derived(!!pluginName && !validPluginName(pluginName));
+  const canAdd = $derived(!!store.settings && !writingCheck && !!pluginName && !invalidName && !skipped.includes(pluginName));
+
+  async function setException(name: string, skip: boolean) {
+    writingCheck = true;
+    try {
+      await store.setPluginCheck(name, skip);
+      if (skip) pluginName = '';
+    } catch (raw) {
+      overlays.toast(faultText(toFailure(raw)), 'coral');
+    } finally {
+      writingCheck = false;
+    }
+  }
+
+  function confirmException() {
+    if (!canAdd) return;
+    const name = pluginName;
+    overlays.ask({
+      title: t('set.skipTitle', { name }), body: t('set.skipBody'),
+      danger: true, okLabel: t('set.addException'), onOk: () => setException(name, true),
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // 吉祥物
@@ -249,6 +278,25 @@
   </div>
 </section>
 
+<section class="panel group" id="plugin-checks">
+  <h2><Icon name="play" size={17} />{t('set.pluginChecks')}</h2>
+  <div class="row stack">
+    <span class="desc">{t('set.pluginChecks.desc')}</span>
+    <form onsubmit={(event) => { event.preventDefault(); confirmException(); }}>
+      <input class="input mono" class:invalid={invalidName} aria-invalid={invalidName} aria-label={t('set.pluginName')} placeholder={t('set.pluginName')}
+        spellcheck="false" autocomplete="off" bind:value={pluginName} disabled={writingCheck || !store.settings} />
+      <button class="btn sm" type="submit" disabled={!canAdd}>{t('set.addException')}</button>
+    </form>
+    {#if invalidName}<span class="note warn">{t('cfg.err.pluginName')}</span>{/if}
+  </div>
+  {#each skipped as name}
+    <div class="row">
+      <code class="mono">{name}</code>
+      <button class="btn sm" disabled={writingCheck || !validPluginName(name)} onclick={() => setException(name, false)}>{t('cfg.remove')}</button>
+    </div>
+  {/each}
+</section>
+
 <PackagesPanel />
 
 <section class="panel group about">
@@ -309,6 +357,18 @@
     flex-direction: column;
     align-items: stretch;
     gap: 12px;
+  }
+  #plugin-checks form {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  #plugin-checks input {
+    min-width: 0;
+    max-width: 36ch;
+  }
+  #plugin-checks code {
+    overflow-wrap: anywhere;
   }
   .txt {
     display: grid;

@@ -451,6 +451,11 @@ class Store {
     if (this.settings) this.settings = { ...this.settings, watchdogEnabled: now };
   }
 
+  async setPluginCheck(name: string, skip: boolean) {
+    const pluginSkipChecks = await link.call('set_plugin_check', { name, skip });
+    if (this.settings) this.settings = { ...this.settings, pluginSkipChecks };
+  }
+
   async setAutostart(enabled: boolean) {
     this.autostart = await link.call('set_autostart', { enabled });
   }

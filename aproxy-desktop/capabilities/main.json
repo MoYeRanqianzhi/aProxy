@@ -44,6 +44,7 @@
     "allow-write-config",
     "allow-read-settings",
     "allow-set-watchdog",
+    "allow-set-plugin-check",
     "allow-read-desktop-state",
     "allow-set-preferences",
     "allow-set-pinned",

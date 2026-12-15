@@ -521,6 +521,8 @@ pub struct Setting {
 pub struct SettingsView {
     /// Effective watchdog setting.
     pub watchdog_enabled: bool,
+    /// Names exempt from the home-wide inline command check on a future plugin handoff.
+    pub plugin_skip_checks: Vec<String>,
     /// Settings not writable from the window.
     pub read_only: Vec<Setting>,
     /// Issues encountered while reading.
@@ -945,6 +947,8 @@ pub trait ConfigOps: InstanceOps {
     fn read_settings(&self) -> Task<'_, SettingsView>;
     /// Set only `watchdog.enabled` through settings edit; result is stored switch, not a claim a watchdog process is running.
     fn set_watchdog(&self, enabled: bool) -> Task<'_, bool>;
+    /// Change the exception for a single name without rewriting other names from a stale view.
+    fn set_plugin_check(&self, name: String, skip: bool) -> Task<'_, Vec<String>>;
 }
 /// Interface state, installation and login operations of the same injected home.
 pub trait StateOps: ConfigOps {

@@ -548,6 +548,51 @@ async fn instance_form_can_create_both_chains_and_edit_inline_or_dotted_rules() 
 }
 
 #[tokio::test]
+async fn plugin_check_edits_change_only_one_name_in_current_settings() {
+    use aproxy_ipc::desktop::{ConfigOps, Fault};
+    let home = TestHome::new();
+    let host = DesktopHome::new(home.path().into(), env!("CARGO_BIN_EXE_aproxy").into()).unwrap();
+    let path = home.path().join("settings.json");
+    assert!(
+        host.read_settings()
+            .await
+            .unwrap()
+            .plugin_skip_checks
+            .is_empty()
+    );
+    home.settings(r#"{"plugin_skip_checks":["external"],"ui":{"custom":true}}"#);
+    for _ in 0..2 {
+        assert_eq!(
+            host.set_plugin_check("local".into(), true).await.unwrap(),
+            ["external", "local"]
+        );
+    }
+    assert!(matches!(
+        host.set_plugin_check("bad.name".into(), true).await,
+        Err(Fault::DesktopBadInput {})
+    ));
+    assert_eq!(
+        host.set_plugin_check("local".into(), false).await.unwrap(),
+        ["external"]
+    );
+    assert!(
+        host.set_plugin_check("external".into(), false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored, json!({"schema":1,"ui":{"custom":true}}));
+    let broken = r#"{"plugin_skip_checks":["external",null]}"#;
+    home.settings(broken);
+    assert!(matches!(
+        host.set_plugin_check("local".into(), true).await,
+        Err(Fault::DesktopConfig { .. })
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}
+
+#[tokio::test]
 async fn plugin_rows_do_not_copy_global_entries_or_replace_private_operands() {
     use aproxy_ipc::desktop::{ConfigOps, ConfigTarget, Edit, InstanceOps};
     let home = TestHome::new();

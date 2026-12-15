@@ -186,7 +186,7 @@ const docs = new Map<number, Doc>();
 
 function docOf(inst: Instance): Doc {
   let doc = docs.get(inst.port);
-  if (!doc) docs.set(inst.port, (doc = docFor(inst)));
+  if (!doc) docs.set(inst.port, (doc = docFor(inst, formats.get(inst.port) ?? [])));
   return doc;
 }
 
@@ -228,8 +228,20 @@ function loadConfig(inst: Instance) {
   if (doc.text.base_url !== undefined) inst.baseUrl = doc.text.base_url;
   if (doc.text.listen_addr !== undefined) inst.listen = doc.text.listen_addr;
   inst.proxy = doc.text.proxy || null;
-  inst.keepalive.interval = doc.secs['keepalive.interval_secs'] ?? 15;
+  inst.keepalive.interval = doc.numbers['keepalive.interval_secs'] ?? 15;
   inst.keepalive.trigger = doc.trigger === 'body-stream' ? 'body_stream' : (doc.trigger ?? 'any');
+  inst.forwardOnly = doc.delivery === 'forward';
+  inst.diskCache = doc.disk_cache ?? true;
+  inst.backoffCap = doc.numbers['retry.max_backoff_secs'] ?? 320;
+  inst.boundedPaths = (doc.rows['retry.rules'] ?? []).map((r) => String(r.path ?? '.*'));
+  const previous = formats.get(inst.port) ?? [];
+  formats.set(inst.port, (doc.rows.format ?? []).map((r) => {
+    const program = String(r.command);
+    const name = String(r.name ?? program.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, ''));
+    const old = previous.find((f) => f.name === name && f.program === program);
+    return { name, program, version: old?.version ?? null, process: r.process === 'persistent' ? 'persistent' : 'spawn',
+      stages: r.stages as string[], required: r.required !== false, breaker: 'closed', control: old?.control ?? false, restartedAt: null };
+  }));
 }
 
 async function bringUp(inst: Instance, reason: 'start' | 'restore'): Promise<Run> {
@@ -344,7 +356,7 @@ function demoFormats(): Map<number, FormatView[]> {
     ...extra,
   });
   return new Map([
-    [12345, [entry('keys', 'aproxy-format', { control: true }), entry('convert', 'aproxy-format', { stages: ['request', 'response', 'stream'] })]],
+    [12345, [entry('keys', 'aproxy-format', { control: true }), entry('convert', 'aproxy-format', { stages: ['request', 'stream'] })]],
     [12346, [entry('route', 'my-router', { version: '1.4.2', process: 'spawn', required: true, breaker: 'open' })]],
   ]);
 }

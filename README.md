@@ -506,6 +506,11 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 
 **投递方式与 format**：`delivery` 只是每个请求的起点。`request` 阶段的程序可以把单个请求改成 `forward` 或 `retry`；`forward` 请求在一个字节都没写给客户端之前失败时，声明了 `decide` 的程序可以让它当场转为 `retry`。所以推荐保持默认的 `retry`，由官方的 `adaptive` 把没失败过的请求改成真流式的 `forward`：它不可用时，一切回到无限重试。把 `delivery` 配成 `"forward"` 时，请求体直接流向上游（链上有程序要请求体或声明了 `decide` 时除外，那时先读完），响应经过声明了 `stream` 的程序边收边转；声明 `response` 的程序要整个响应，那一层会失去真流式。只配了请求侧的转换、没有配 `stream` 或 `response` 时，客户端收到的仍是上游协议的响应。
 
+**单独安装**：[aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0) 使用协议 1，`aproxy install` 不会安装或升级它。
+核对 SHA256 后把对应平台的文件放到 `~/.aproxy/bin/aproxy-format`（Windows 加 `.exe`，Unix 需 `chmod +x`）。
+也可用 `cargo install aproxy-format --locked` 或 `npm install -g @meowo/aproxy-format`；Windows 的 npm `.cmd` 不能作为 `command`。
+用 `aproxy-format keys --help` 验证。0.1.x 的 `run` 与旧信封不兼容，请先[迁移配置](.agents/skills/aproxy-format/references/0.1.x-to-0.2.x/moving.md)。
+
 **官方 `aproxy-format`** 把常用的功能做成角色，一个子命令一个角色，各占一个 `[[format]]` 条目，也能与自己写的程序混用：
 
 | 角色 | 做什么 | `args` 的最小写法 | `stages` |

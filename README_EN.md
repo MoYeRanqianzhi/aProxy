@@ -849,6 +849,12 @@ on the fly by programs that declare `stream`; a program that declares
 only request-side conversion configured and neither `stream` nor `response`,
 the client still receives the upstream's protocol.
 
+**Install separately.** [aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0)
+speaks protocol 1. `aproxy install` neither installs nor upgrades it. Verify the SHA256 and save the matching binary as
+`~/.aproxy/bin/aproxy-format` (add `.exe` on Windows; `chmod +x` on Unix). Alternatively, use `cargo install aproxy-format --locked`
+or `npm install -g @meowo/aproxy-format`. On Windows the npm `.cmd` launcher cannot be a `command`; use the `.exe`.
+Check with `aproxy-format keys --help`. The 0.1.x `run` command and envelope are incompatible; [migrate the configuration](.agents/skills/aproxy-format/references/0.1.x-to-0.2.x/moving.md) first.
+
 **The official `aproxy-format`** packages the common functions as roles, one
 subcommand per role, each in its own `[[format]]` entry, freely mixed with
 programs of your own:

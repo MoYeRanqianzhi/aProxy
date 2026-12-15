@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0) - 2026-12-15
+
+这是独立发布的官方程序，不随 `aproxy install` 升级。适用于 aProxy 0.2.x 的 `[[format]]` 与协议 1。
+原 `run` 改为 `convert`、`keys`、`route`、`policy`、`adaptive`、`rewrite`、`heartbeat` 七个角色，支持流式协议转换。
+新增 `init`、`check`、`try`、`translate` 离线工具。从 0.1.x 升级请先[迁移配置](.agents/skills/aproxy-format/references/0.1.x-to-0.2.x/moving.md)。
+
 ## [0.2.1-alpha.1] - 2026-12-15
 
 这是预发布版。0.2.0 默认不会升级到此版本；要试用，请运行 `aproxy install 0.2.1-alpha.1`。安装后默认跟随预发布通道。

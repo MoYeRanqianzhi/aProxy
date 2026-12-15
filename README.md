@@ -435,6 +435,8 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 # max_backoff_secs = 320                # 重试退避封顶（0 = 所有重试零延迟）
 # [[retry.rules]]                      # 第 N 次带响应的失败命中规则且 N >= max_attempts 即透传（0 = 不限，可作豁免）
 # path = '/v1/messages/count_tokens(\?.*)?'   # 对「路径?查询串」整体的正则，自动锚定两端
+# status = [400, 404]                  # 可选，只匹配这些上游状态码
+# body = 'not found|not supported'     # 可选，在失败响应的完整正文中搜索正则，不自动锚定
 # max_attempts = 3
 
 [history]
@@ -449,6 +451,9 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 # env = { RELAY_KEY_A = "sk-a", RELAY_KEY_B = "sk-b" }   # 追加的环境变量（值不在 config show 中显示）
 ```
 
+重试规则只处理已经判为失败的响应，按顺序取第一条满足全部条件的规则。`body` 不会把正常回答里的关键词当成错误。
+需要匹配正文时，若原始体或解码后超过 8 MiB、编码损坏、无法读全或不是 UTF-8，就不套用后面的宽规则，以免跳过可能的豁免。
+`body` 是开发版新增项；aProxy 0.2.0、0.2.1-alpha.1 和 `aproxy-format` 0.2.0 的离线 `check`、`try` 会拒绝含它的配置。
 
 运行数据在 `~/.aproxy/`：`run/`（实例记录 `<端口>.instance.json`、期望状态记录 `<端口>.restore.json`、看护者记录 `watchdog.json`；启动瞬间还有短暂存在的拉起规格交接文件）、`logs/`（守护日志，按启动随机命名、自动清理与轮转，地址经 IPC 向实例询问；可用 `log_file` 自定义去向）、
 `spool/<pid>-<短哈希>/`（磁盘缓存临时文件，每个实例进程一个目录；实例停止时删掉，崩溃留下的由下一个启动的实例或看门狗清理）、

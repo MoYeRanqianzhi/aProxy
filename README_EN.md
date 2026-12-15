@@ -712,6 +712,8 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # max_backoff_secs = 320                # retry backoff cap (0 = retry instantly)
 # [[retry.rules]]                      # attempt N with an upstream response stops once N >= max_attempts (0 = no limit, an exemption)
 # path = '/v1/messages/count_tokens(\?.*)?'   # regex over path?query, anchored at both ends
+# status = [400, 404]                  # optional: match only these upstream status codes
+# body = 'not found|not supported'     # optional: search the complete failure body with an unanchored regex
 # max_attempts = 3
 
 [history]
@@ -725,6 +727,13 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # stages = ["request", "retry"]          # request / retry / decide / response / stream / heartbeat / notify
 # env = { RELAY_KEY_A = "sk-a", RELAY_KEY_B = "sk-b" }   # extra environment variables (values are never shown by config show)
 ```
+
+The first rule whose conditions all match wins. Rules apply only to responses already classified as
+failures: `body` never turns a successful answer into an error. When a rule needs the body, both the
+original and decoded bytes must fit in 8 MiB. If either exceeds the limit or aProxy cannot read the
+complete UTF-8 text, it leaves the attempt uncapped rather than risk skipping an exemption and
+applying a broader rule. `body` is new in development builds. aProxy 0.2.0,
+0.2.1-alpha.1 and the offline `check` and `try` tools in `aproxy-format` 0.2.0 reject it.
 
 Runtime data lives in `~/.aproxy/`: `run/` (instance records `<port>.instance.json`, desired-state
 records `<port>.restore.json`, the watchdog record `watchdog.json`, and a short-lived launch-spec

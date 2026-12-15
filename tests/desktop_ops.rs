@@ -287,6 +287,9 @@ api_key = 'private-"\long-key' # private
 proxy = 'http://proxy-user:private-password@localhost:8080'
 [extra_headers]
 'x.team' = 'private-header' # keep header comment
+[[retry.rules]]
+body = 'model unavailable|private-header'
+max_attempts = 1
 "#;
     std::fs::write(&p, old).unwrap();
     home.settings(r#"{"ui":{"raw":"ui-private-text"},"watchdog":{"enabled":false}}"#);
@@ -311,6 +314,10 @@ proxy = 'http://proxy-user:private-password@localhost:8080'
     };
     assert!(read.fields.iter().any(|f| f.key == "api_key"
         && matches!(f.value, aproxy_ipc::desktop::Cell::Secret { set: true })));
+    // 只读规则要显示完整的匹配条件，同时不能把规则里出现的已知凭据送到窗口。
+    let rule = read.fields.iter().find(|f| f.key == "retry.rules").unwrap();
+    assert!(!rule.editable);
+    assert!(json!(rule.value).to_string().contains("model unavailable|"));
     assert_safe(json!(read));
     assert_safe(json!(host.read_settings().await.unwrap()));
     let patch = || -> Vec<Edit> {

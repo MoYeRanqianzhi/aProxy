@@ -79,6 +79,7 @@ upstream that is down; for fast recovery prefer a small cap such as 10.
 |---|---|---|---|
 | `path` | string (regex) | unset = any path | Matched against the client's `path?query` as a whole; anchored at both ends automatically |
 | `status` | array of integers | unset = any status | HTTP status codes 100-599 |
+| `body` | non-empty string (regex) | unset = no body condition | Search the complete failure body; unlike `path`, the regex is not automatically anchored |
 | `max_attempts` | integer | required | Attempt N that fails with an upstream response and matches this rule stops when N ≥ `max_attempts`; `0` = no limit |
 
 - Rules are matched in order. The first rule whose matchers all hold decides; a rule with
@@ -95,8 +96,17 @@ upstream that is down; for fast recovery prefer a small cap such as 10.
   before any format program. Write a literal `?` as `\?`; escape regex metacharacters when you
   mean the character. Matching is case-sensitive. Logs mask query values (`?beta=***`), but
   matching sees the real ones.
-- A `body` matcher is reserved for a later release: writing it reports `config_not_supported`.
-  An invalid regex, a status outside 100-599, or a missing `max_attempts` reports an error and the
+- Use `body` to distinguish permanent and transient errors with the same status. For example,
+  `status = [400]` and `body = 'model not found|unsupported model'` on the same rule require both
+  conditions. Use `^$` to match an empty body. Matching is case-sensitive unless you use `(?i)`.
+  A successful response containing the words does not become a failure.
+- The pattern sees complete UTF-8 text after decoding `Content-Encoding`, not a parsed JSON field or
+  a log preview. Both the original and decoded body must fit in 8 MiB. If either is too large, the
+  body cannot be read or decoded in full, or it is not UTF-8, the rule list leaves this attempt
+  uncapped: a later rule cannot safely override a possible exemption.
+- Check the version before adding `body`. aProxy 0.2.0 and 0.2.1-alpha.1 and the offline `check`
+  and `try` commands in aproxy-format 0.2.0 reject this key with `config_not_supported`.
+- An invalid regex, a status outside 100-599, or a missing `max_attempts` reports an error and the
   whole rule is dropped, because a rule with a matcher silently removed would be wider than
   written.
 - An empty rule list (the default) means every request retries without limit. The settings.json

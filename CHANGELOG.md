@@ -7,6 +7,8 @@
 
 - `aproxy config check [--config 别名或路径] [--json]` 检查单份配置的语法和合并默认值后的启动配置，不启动实例或外部程序。
 - `aproxy config show --chain` 新增 `source`、`programs`、`spec`、`network`、`headers`、`retry` 六种只读视图，支持 `--json`。
+- `[[retry.rules]]` 和 `defaults.retry.rules` 新增可选 `body` 正则，只在已判定失败的完整上游响应中搜索。
+  原始体或解码后超过 8 MiB、读不全或无法解成 UTF-8 时保留重试，不用片段决定停止。默认规则仍为空，重试不限次。
 
 ## [aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0) - 2026-12-15
 

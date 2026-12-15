@@ -14,8 +14,9 @@ reads `Configuration errors:` followed by one line per error:
 
 Parts that do not apply are omitted (`<file>: <message> [<code>]` when there is no position, and
 no `<key>:` when the problem is the file itself). When the bad value came from settings.json, the
-line names settings.json and the key under `defaults.` instead of the toml file. `aproxy config
-show` prints the same diagnostics on stderr and exits 3.
+line names settings.json and the key under `defaults.` instead of the toml file. Use `aproxy config
+check` for a static verdict, or `aproxy config show` to inspect the values too. Both exit 3 on
+configuration errors.
 
 | Code | Meaning and fix |
 |---|---|
@@ -25,7 +26,7 @@ show` prints the same diagnostics on stderr and exits 3.
 | `config_invalid_value` | A value outside its allowed set: `delivery` not `forward`/`retry`, `keepalive.trigger = "always"`, an invalid regex, a status outside 100-599, `pool_max = 0`, `breaker_cooldown_secs = 0`, a bad `base_url`, or a `keepalive.heartbeat` that breaks SSE framing. |
 | `config_missing_key` | A required key is absent: `base_url` at start, `max_attempts` in a retry rule, `command` or `stages` in a format. |
 | `config_conflict` | Two settings cannot hold together: two formats with the same name, one format declaring both `response` and `stream`, `stream` or `notify` without `process = "persistent"`, or a request format after a `retry` format without declaring `retry`. |
-| `config_not_supported` | A shape this version parses but does not implement: the retry-rule `body` matcher, or the format stage `admit`. |
+| `config_not_supported` | A recognized but unsupported feature, such as the format stage `admit`. aProxy 0.2.0 and 0.2.1-alpha.1 also report this for `retry.rules` with `body`. |
 
 Other start checks that are not file diagnostics: the file named by `--config` must exist
 (`Configuration file not found: <path>`, code `target_not_found`, exit 4), and the listen address

@@ -27,12 +27,13 @@
 //! - 解码输出超 [`MAX_DECODED`] 视为失控，返回 `None`（防解压炸弹）
 //! - 返回 `None` 的语义一律是「请用原始字节」，调用方无需区分失败原因
 //!
-//! 唯一的例外是 [`decode_strict`]：保活通道已向客户端提交了不带
+//! 不能使用前缀的场合走 [`decode_strict`]：保活通道已向客户端提交了不带
 //! content-encoding 的响应头，而上游无视 `accept-encoding: identity` 仍回了压缩体
 //! ——此时原样转发必坏，只能完整解码后回放。它与 `for_inspection` 契约相反：
-//! 截断/损坏即失败、流式处理不封顶 8 MiB（上限由调用方按 spool 上限给出）。
+//! 截断/损坏即失败、流式处理（上限由调用方给出）。重试规则也要求完整正文，
+//! 但只在失败已确定且确实需要正文时检查，原始体与解码结果均受 8 MiB 限制。
 //!
-//! 已知边界：**磁盘模式（响应 > 1 MiB）的重试判定不做解码**——增量扫描器
+//! 已知边界：**磁盘模式（响应 > 1 MiB）的错误检测不做解码**——增量扫描器
 //! （`proxy::StreamErrorScanner`）吃的是原始字节流，为它改造成流式解码的收益与
 //! 风险不成比例（> 1 MiB 的压缩错误体现实中不存在）。该路径只解头部快照用于
 //! 预览，判定仍以状态码为准。
@@ -67,7 +68,7 @@ use std::io::Read;
 /// `BrotliDecompressStream` 的输入/输出缓冲循环，为一个「仅用于检查」的副本
 /// 冒这个险不划算。影响面有限：仅当上游主动发这种流时生效，单个 brotli 响应
 /// 最多让进程多占约 1 GiB 且随解码结束释放；上游是用户自己配置的 API 端点。
-const MAX_DECODED: usize = 8 * 1024 * 1024;
+pub const MAX_DECODED: usize = 8 * 1024 * 1024;
 
 /// brotli 解码器的内部窗口缓冲（`Decompressor::new` 的参数，与文件 IO 块同量级）
 const BROTLI_BUF: usize = 4096;
@@ -327,6 +328,77 @@ fn decode_reader<R: Read>(reader: R) -> Option<Vec<u8>> {
     }
 }
 
+/// 只有真实的编码层才需要解码，identity 和空层不改变字节。
+fn has_coding(encoding: &str) -> bool {
+    encoding
+        .split(',')
+        .map(str::trim)
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
+/// 代理与离线试算共用的规则正文。没有编码时直接借用内存里的原件；绝不在
+/// 有损 UTF-8、压缩体原始字节或预览片段上判定一次重试是否应该终止。
+pub fn retry_body_text<'a>(
+    encoding: &str,
+    raw: &'a [u8],
+    cancelled: impl Fn() -> bool,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if raw.len() > MAX_DECODED || cancelled() {
+        return None;
+    }
+    if !has_coding(encoding) {
+        return std::str::from_utf8(raw)
+            .ok()
+            .map(std::borrow::Cow::Borrowed);
+    }
+    read_retry_body(encoding, raw, raw.len() as u64, cancelled).map(std::borrow::Cow::Owned)
+}
+
+/// 磁盘 spool 直接流进解码器，内存里只留一份明文。既要读完声明的字节数，
+/// 也要确认所有编码层都正常结束；和预览不同，任一条件不成立就没有匹配依据。
+pub fn read_retry_body(
+    encoding: &str,
+    input: impl Read,
+    len: u64,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    if len > MAX_DECODED as u64 || cancelled() {
+        return None;
+    }
+    struct Text<F> {
+        bytes: Vec<u8>,
+        cancelled: F,
+    }
+    impl<F: Fn() -> bool> std::io::Write for Text<F> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // 严格解码要多读一字节来区分恰好到顶与超限，不能让这一个字节
+            // 触发 Vec 再扩一倍。客户端离开后也不再收集后面的块。
+            if (self.cancelled)() || buf.len() > MAX_DECODED - self.bytes.len() {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut input = input.take(len);
+    let mut text = Text {
+        bytes: Vec::with_capacity(if has_coding(encoding) {
+            8192
+        } else {
+            len as usize
+        }),
+        cancelled,
+    };
+    decode_strict(encoding, &mut input, &mut text, MAX_DECODED as u64).ok()?;
+    if input.limit() != 0 {
+        return None;
+    }
+    String::from_utf8(text.bytes).ok()
+}
+
 /// 正文预览的总预算；先保留开头，剩余预算给结尾。
 pub const PREVIEW_BYTES: usize = 1024 * 1024;
 /// 预览中始终可见的前缀，独立于输入采用的编码与 spool 形式。
@@ -388,12 +460,7 @@ fn read_preview_capped(
 ) -> Option<(Vec<u8>, u64, bool)> {
     use std::io::SeekFrom;
     // 没有实际编码的响应可直接定位头尾，不必顺序读取被跳过的中间部分。
-    let needs_decode = encoding.is_some_and(|value| {
-        value
-            .split(',')
-            .map(str::trim)
-            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
-    });
+    let needs_decode = encoding.is_some_and(has_coding);
     let mut preview = Preview {
         head: Vec::new(),
         tail: Default::default(),
@@ -445,6 +512,36 @@ mod tests {
 
     fn zstd(data: &[u8]) -> Vec<u8> {
         ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn retry_body_requires_complete_text_within_both_limits() {
+        let bytes = SAMPLE.as_bytes();
+        assert!(matches!(
+            retry_body_text("identity", bytes, || false),
+            Some(std::borrow::Cow::Borrowed(SAMPLE))
+        ));
+        assert_eq!(retry_body_text("", b"", || false).as_deref(), Some(""));
+        let compressed = brotli(&gzip(bytes));
+        assert_eq!(
+            retry_body_text("gzip, br", &compressed, || false).as_deref(),
+            Some(SAMPLE)
+        );
+        assert!(read_retry_body("", bytes, bytes.len() as u64 + 1, || false).is_none());
+        assert!(retry_body_text("", &[0xff], || false).is_none());
+        assert!(retry_body_text("unknown", bytes, || false).is_none());
+        assert!(retry_body_text("gzip", &gzip(bytes)[..11], || false).is_none());
+        assert!(retry_body_text("gzip, br", &compressed, || true).is_none());
+        let mut large = vec![b'a'; MAX_DECODED];
+        assert_eq!(
+            retry_body_text("gzip", &gzip(&large), || false)
+                .unwrap()
+                .len(),
+            MAX_DECODED
+        );
+        large.push(b'b');
+        assert!(retry_body_text("", &large, || false).is_none());
+        assert!(retry_body_text("gzip", &gzip(&large), || false).is_none());
     }
 
     #[test]

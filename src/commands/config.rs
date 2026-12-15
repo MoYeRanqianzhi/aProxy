@@ -709,7 +709,15 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
             0 => text::exempt(current()).to_string(),
             n => text::after(current(), n),
         };
-        println!("  {}. path = {path}  status = {status}  {limit}", index + 1);
+        let body = rule
+            .body
+            .as_ref()
+            .map(|pattern| format!("  body = {}", json!(pattern)))
+            .unwrap_or_default();
+        println!(
+            "  {}. path = {path}  status = {status}{body}  {limit}",
+            index + 1
+        );
     }
 
     // 每条配置只展示一次，阶段顺序按文件列出；凭据不参与展示。

@@ -1548,6 +1548,79 @@ fn config_check_uses_startup_layers_without_starting_anything() {
     assert!(!empty.path().exists());
 }
 
+/// 设置层可以提供整张表，本地写回按表替换；各个只读出口不得丢失限制匹配范围的 body。
+#[test]
+fn retry_body_rules_round_trip_through_config_and_settings() {
+    let h = TestHome::new();
+    let path = h.path().join("config.toml");
+    fs::write(&path, "base_url='http://127.0.0.1:1'\n").unwrap();
+    let inherited = json!([{"body":"overloaded", "status":[503], "max_attempts":0}]);
+    let own = json!([{"body":r"not\s+found", "path":"/model", "max_attempts":2}]);
+    for (scope, key, raw, rules) in [
+        (
+            "settings",
+            "defaults.retry.rules",
+            inherited.to_string(),
+            &inherited,
+        ),
+        (
+            "config",
+            "retry.rules",
+            r"[{body='not\s+found',path='/model',max_attempts=2}]".into(),
+            &own,
+        ),
+    ] {
+        run(&h, &[scope, "set", key, &raw, "--json"]);
+        let doc = |args: &[&str]| document(&run(&h, args));
+        assert_eq!(doc(&["config", "check", "--json"])["valid"], true);
+        assert_eq!(
+            &doc(&["config", "get", "retry.rules", "--json"])["value"],
+            rules
+        );
+        assert_eq!(
+            &doc(&["config", "show", "--effective", "--json"])["values"]["retry"]["rules"],
+            rules
+        );
+        assert_eq!(
+            &doc(&["config", "show", "--chain", "retry", "--json"])["rules"],
+            rules
+        );
+        let out = run(&h, &["config", "show", "--effective"]);
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains(&format!("body = {}", rules[0]["body"]))
+        );
+    }
+    assert_eq!(
+        document(&run(&h, &["config", "show", "--json"]))["values"]["retry"]["rules"],
+        own
+    );
+    let before = fs::read(&path).unwrap();
+    failed_document(
+        &h,
+        &[
+            "config",
+            "set",
+            "retry.rules",
+            "[{body='(',max_attempts=1}]",
+            "--json",
+        ],
+        3,
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::write(
+        &path,
+        "base_url='http://127.0.0.1:1'\n[[retry.rules]]\nbody='(private-marker'\nmax_attempts=1",
+    )
+    .unwrap();
+    let (invalid, stderr) = failed_document(&h, &["config", "check", "--json"], 3);
+    assert_eq!(invalid["diagnostics"][0]["code"], "config_invalid_value");
+    assert_eq!(invalid["diagnostics"][0]["key"], "retry.rules[0].body");
+    assert!(!invalid.to_string().contains("private-marker"));
+    assert!(!stderr.contains("private-marker"));
+}
+
 /// 目录与 clap 的用法诊断不依赖文件；真正选择一条链才按 show 的规则加载配置。
 #[test]
 fn config_chain_catalog_usage_and_loading() {

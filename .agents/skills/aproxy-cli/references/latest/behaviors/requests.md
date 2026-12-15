@@ -81,7 +81,8 @@ matters more than load on the upstream.
 
 `[[retry.rules]]` (config-toml.md) stop retrying for failures that will not improve. A rule matches
 on `path` (a regex over the client's `path?query`, anchored at both ends, before any format
-program), `status` (a list of HTTP status codes), or both; `max_attempts` is required.
+program), `status` (a list of HTTP status codes), and `body` (a regex search in the complete
+failure body). Each condition is optional; `max_attempts` is required.
 
 - Rules are checked in order. The first rule whose matchers all hold decides; a `max_attempts = 0`
   rule is an exemption and keeps retrying, so place it before a wider rule.
@@ -97,8 +98,10 @@ program), `status` (a list of HTTP status codes), or both; `max_attempts` is req
   terminal SSE frame with code `retry_exhausted` instead, because the real status line can no longer
   be sent.
 - An invalid regex, a status outside 100-599, or a missing `max_attempts` reports an error and drops
-  the whole rule, because a rule with a matcher silently removed is wider than written. A `body`
-  matcher is reserved and reports `config_not_supported`.
+  the whole rule, because a rule with a matcher silently removed is wider than written.
+- `body` never decides whether a response is a failure. If a rule needs it and complete UTF-8
+  text is unavailable, the rule list leaves the attempt uncapped rather than skipping a possible
+  exemption. See [Retry rules](../config-toml/retry-and-keepalive.md#retry) for size and version limits.
 
 The log says `retry attempt limit reached`. Use rules for endpoints a particular upstream never supports; troubleshooting.md
 has the Claude Code `count_tokens` case.

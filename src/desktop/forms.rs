@@ -158,7 +158,10 @@ fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
                 .filter_map(|(name, v)| {
                     if (k == "format" && !FORMAT_KEYS.contains(&name.as_str()))
                         || (k == "retry.rules"
-                            && !matches!(name.as_str(), "path" | "status" | "max_attempts"))
+                            && !matches!(
+                                name.as_str(),
+                                "path" | "status" | "body" | "max_attempts"
+                            ))
                         || (k == "update.download_chain" && name != "url")
                     {
                         return None;

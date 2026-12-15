@@ -79,8 +79,8 @@ reasons! {
         en: "keepalive.trigger = \"always\" cannot be set in the config file: it would break non-streaming clients. Only a format can ask for it, per request",
         zh: "配置文件不能设置 keepalive.trigger = \"always\"，否则非流式客户端无法工作。只有 format 才能按请求指定此值";
     BodyMatcher,
-        en: "the body matcher of retry rules is not implemented in this version",
-        zh: "此版本尚不支持重试规则的 body 匹配器";
+        en: "body must be a non-empty regular expression",
+        zh: "body 必须是非空的有效正则表达式";
     RetryLimit,
         en: "a retry rule needs max_attempts (0 means no limit)",
         zh: "重试规则需要 max_attempts（0 表示不限制）";

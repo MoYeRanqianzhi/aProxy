@@ -969,6 +969,7 @@ export type DiagCode =
   | 'forward_default_unguarded'
   | 'forward_response_buffered'
   | 'settings_schema_too_new'
+  | 'plugin_failed'
   | 'format_handshake_failed'
   | 'format_stage_unsupported'
   | 'file_permissions_too_open'

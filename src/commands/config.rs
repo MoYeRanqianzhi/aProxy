@@ -20,7 +20,7 @@ use super::print_doc;
 use aproxy_ipc::redact::placeholder_text;
 
 mod chain;
-pub(crate) use chain::list_chains;
+pub(crate) use chain::{list_chains, print_stages, stage_order};
 
 /// 转换器 args 的展示打码：密钥旗标之后的值（或 `--flag=值` 的值）写成占位的文本形式；
 /// 其余参数走 URL 脱敏出口（参数里出现的 `user:pass@host`、`?key=` 一并遮掉，普通参数原样）。
@@ -210,7 +210,16 @@ async fn check(path: &Path, explicit: bool, formats: bool, json: bool) {
         print_doc(doc);
     } else {
         println!("{}", text::file(current(), path.display()));
-        if resolved.is_valid() {
+        if resolved.is_valid() && (checked.is_some() || formats) {
+            println!(
+                "{}",
+                text::programs_checked(
+                    current(),
+                    checked.as_ref().map_or(0, Vec::len),
+                    handshakes.as_ref().map_or(0, Vec::len)
+                )
+            );
+        } else if resolved.is_valid() {
             println!("{}", text::checked(current()));
         }
     }
@@ -233,7 +242,9 @@ async fn preview(path: &Path, explicit: bool, json: bool) {
         .unwrap_or_else(|e| super::Failure::handshake(&e).exit(json));
     let mut values = view::effective_value(&resolved, None);
     values["format"] = json!(resolved.config.formats);
-    let values = view::redacted(values);
+    let mut values = view::redacted(values);
+    view::redact_arg_urls(&mut values);
+    let stages = stage_order(values["format"].as_array().unwrap());
     if json {
         let sources = if session.plugins.is_empty() {
             json!(resolved.sources)
@@ -241,9 +252,12 @@ async fn preview(path: &Path, explicit: bool, json: bool) {
             json!(session.sources)
         };
         print_doc(
-            json!({"file":path.display().to_string(), "values":values,"sources":sources,"plugins":session.plugins,"withheld":resolved.withheld,"diagnostics":resolved.diagnostics}),
+            json!({"file":path.display().to_string(), "values":values,"sources":sources,"plugins":session.plugins,"stages":stages,"withheld":resolved.withheld,"diagnostics":resolved.diagnostics}),
         );
     } else {
+        if !resolved.config.formats.is_empty() {
+            print_stages(&stages);
+        }
         print!("{}", view::to_document(&view::for_display(values)));
         for plugin in session.plugins {
             println!("# plugin {}: {}", plugin["name"], plugin["overrides"]);

@@ -13,7 +13,16 @@ use crate::util::humanize_duration;
 
 /// 清点一次并按请求输出文字或 JSON，使两种格式都以同一份只读清点结果为准。
 /// idle/busy 按运行中实例的最近活动时间与 settings.idle_timeout_secs 判定。
-pub(crate) async fn handle_status_cmd(idle_only: bool, busy_only: bool, json: bool) {
+pub(crate) async fn handle_status_cmd(
+    target: Option<&str>,
+    chain: bool,
+    idle_only: bool,
+    busy_only: bool,
+    json: bool,
+) {
+    if chain {
+        return live_chain(target, enumerate().await, json);
+    }
     let idle_threshold_secs = aproxy::settings::load().idle_timeout_secs;
     let enumeration = enumerate().await;
     let now = daemon::now_millis();
@@ -138,6 +147,57 @@ pub(crate) async fn handle_status_cmd(idle_only: bool, busy_only: bool, json: bo
                 process.pid, process.role, process.version
             );
         }
+    }
+}
+
+/// 不执行命令或重读配置。别名可能对应多次启动，逐一保留本次清点采到的运行标识。
+fn live_chain(target: Option<&str>, enumeration: Enumeration, json: bool) {
+    use aproxy::ops::target::{config_path_key, resolve_config_target};
+    use serde_json::json;
+    let port = target.and_then(|s| s.parse::<u16>().ok());
+    let path = target
+        .filter(|_| port.is_none())
+        .and_then(resolve_config_target)
+        .map(|p| config_path_key(&p.to_string_lossy()));
+    let mut instances = Vec::new();
+    let mut found = false;
+    for entry in enumeration.instances {
+        let (Some(record), Some(status)) = (entry.instance, entry.status) else {
+            continue;
+        };
+        if target.is_some()
+            && port != Some(entry.port)
+            && !path.as_ref().is_some_and(|p| {
+                record
+                    .config_path
+                    .as_deref()
+                    .is_some_and(|s| config_path_key(s) == *p)
+            })
+        {
+            continue;
+        }
+        found = true;
+        let stages = super::config::stage_order(&status.formats);
+        if json {
+            instances.push(json!({"port":entry.port,"instance_id":record.instance_id,"state":status.state,"plugins":status.plugins,"formats":status.formats,"stages":stages}));
+        } else {
+            println!("{} [{}]", record.listen_addr, record.instance_id);
+            for plugin in status.plugins {
+                println!(
+                    "  plugin {}: {} ({})",
+                    plugin["name"], plugin["status"], plugin["source"]
+                );
+            }
+            super::config::print_stages(&stages);
+        }
+    }
+    if !found && let Some(target) = target {
+        super::stop::unknown_target(target).exit(json);
+    }
+    if json {
+        super::print_doc(json!({"instances":instances}));
+    } else if !found {
+        println!("{}", text::running(current(), 0));
     }
 }
 

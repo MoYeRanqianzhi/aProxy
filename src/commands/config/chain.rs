@@ -104,17 +104,36 @@ pub(super) fn source(
 /// 只列实际解析命中的路径。不列整个 PATH、参数或环境值；显式路径尚不存在时也保留原解析结果。
 pub(super) fn programs(path: &Path, resolved: &Resolved, json: bool) {
     let home = config::config_dir();
-    let entries = resolved.config.formats.iter().map(|entry| {
-        let (chosen, shadowed) = aproxy_ipc::program::resolve_with_shadowed(&entry.command, &home, &entry.env);
+    let program = |name: &str, command: &str, env: &BTreeMap<String, String>| {
+        let (chosen, shadowed) = aproxy_ipc::program::resolve_with_shadowed(command, &home, env);
         let display = |p: &std::path::PathBuf| p.display().to_string();
-        json!({"name":entry.name, "command":entry.command, "resolved":chosen.as_ref().map(display),
+        json!({"name":name, "command":command, "resolved":chosen.as_ref().map(display),
             "is_file":chosen.is_some_and(|p|p.is_file()), "shadowed":shadowed.iter().map(display).collect::<Vec<_>>()})
-    }).collect::<Vec<_>>();
+    };
+    let entries = resolved
+        .config
+        .formats
+        .iter()
+        .map(|e| program(&e.name, &e.command, &e.env))
+        .collect::<Vec<_>>();
+    let mut data = json!({"programs":entries});
+    if !resolved.config.plugins.is_empty() {
+        data["plugins"] = resolved
+            .config
+            .plugins
+            .iter()
+            .map(|e| {
+                let mut item = program(&e.name, &e.command, &e.env);
+                item["source"] = aproxy::plugin::source(e).into();
+                item
+            })
+            .collect();
+    }
     facts(
         ConfigChain::Programs,
         path,
         resolved,
-        json!({"programs":entries}),
+        data,
         text::program_search(current()),
         json,
     );
@@ -346,6 +365,9 @@ fn key_order(values: &Value, resolved: &Resolved) -> Vec<String> {
                 .map(|n| format!("{table}.{}", config::quote_key(&n))),
         );
     }
+    if values.get("plugin").is_some() {
+        keys.push("plugin".into());
+    }
     keys
 }
 
@@ -484,6 +506,51 @@ fn entry_view(entry: &FormatEntry) -> Value {
     out
 }
 
+/// 配置文档、试运行和在线 IPC 已经各自提供了有序的 name 与 stages；三种出口
+/// 共用方向规则，不靠重新读磁盘猜在线实例用的是哪份格式链。
+pub(crate) fn stage_order(entries: &[Value]) -> BTreeMap<&'static str, Vec<&str>> {
+    use Stage::*;
+    [Request, Retry, Decide, Response, Stream, Heartbeat, Notify]
+        .into_iter()
+        .map(|stage| {
+            let mut names = entries
+                .iter()
+                .filter(|e| {
+                    e["stages"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|s| s == stage.as_str()))
+                })
+                .filter_map(|e| e["name"].as_str())
+                .collect::<Vec<_>>();
+            if matches!(stage, Response | Stream | Heartbeat) {
+                names.reverse();
+            }
+            (stage.as_str(), names)
+        })
+        .collect()
+}
+
+pub(crate) fn print_stages(stages: &BTreeMap<&str, Vec<&str>>) {
+    use Stage::*;
+    let lang = current();
+    let order = [Request, Retry, Decide, Response, Stream, Heartbeat, Notify];
+    println!("{}", text::stage_order(lang));
+    let mut idle = Vec::new();
+    for stage in order.map(|s| s.as_str()) {
+        let names = &stages[stage];
+        if names.is_empty() {
+            idle.push(stage);
+        } else if stage == "notify" {
+            println!("{}", text::observers(lang, &names.join(", ")));
+        } else {
+            println!("{stage}: {}", names.join(" → "));
+        }
+    }
+    if !idle.is_empty() {
+        println!("{}", text::no_stage_program(lang, &idle.join(", ")));
+    }
+}
+
 /// 顺序和协议事实只算一次。notify 列的是观察者，不是一串传递内容的变换。
 pub(super) fn formats(path: &Path, resolved: &Resolved, json: bool) {
     use Stage::*;
@@ -494,15 +561,7 @@ pub(super) fn formats(path: &Path, resolved: &Resolved, json: bool) {
         return;
     }
     let entries: Vec<_> = formats.iter().map(entry_view).collect();
-    let names = |stage| {
-        let mut names = participants(resolved, stage);
-        if matches!(stage, Response | Stream | Heartbeat) {
-            names.reverse();
-        }
-        names
-    };
-    let order = [Request, Retry, Decide, Response, Stream, Heartbeat, Notify];
-    let stages: BTreeMap<_, _> = order.into_iter().map(|s| (s.as_str(), names(s))).collect();
+    let stages = stage_order(&entries);
     let mut before_retry = Vec::new();
     let mut first_only = Vec::new();
     for entry in formats.iter().filter(|e| e.has_stage(Request)) {
@@ -543,7 +602,7 @@ pub(super) fn formats(path: &Path, resolved: &Resolved, json: bool) {
         return;
     }
     println!("{}", text::file(lang, path.display()));
-    for entry in entries {
+    for entry in &entries {
         println!("{}", text::format_entry(lang, &entry["name"].to_string()));
         for (key, value) in entry.as_object().unwrap() {
             if key != "name" {
@@ -551,21 +610,7 @@ pub(super) fn formats(path: &Path, resolved: &Resolved, json: bool) {
             }
         }
     }
-    println!("{}", text::stage_order(lang));
-    let mut idle = Vec::new();
-    for stage in order.map(|s| s.as_str()) {
-        let names = &stages[stage];
-        if names.is_empty() {
-            idle.push(stage);
-        } else if stage == "notify" {
-            println!("{}", text::observers(lang, &names.join(", ")));
-        } else {
-            println!("{stage}: {}", names.join(" → "));
-        }
-    }
-    if !idle.is_empty() {
-        println!("{}", text::no_stage_program(lang, &idle.join(", ")));
-    }
+    print_stages(&stages);
     let list = |names: &[&str]| {
         if names.is_empty() {
             "—".into()

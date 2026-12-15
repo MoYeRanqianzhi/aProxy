@@ -169,8 +169,8 @@ pub fn redacted(mut value: Value) -> Value {
 /// 就地把一张 config.toml 形状的表里的密钥换成占位对象：
 /// - `api_key`、`proxy_password`；两张头表里名字像鉴权的头；
 /// - `base_url`、`proxy` 里的 userinfo 与查询串的值（打码，不是占位：其余部分要看得见）；
-/// - `[[format]]` 的 `env` 的每个值，`args` 里密钥旗标之后的值。`--flag=值` 这种写在一个
-///   参数里的，值的部分换成占位的文本形式。
+/// - `[[format]]` 和 `[[plugin]]` 的 `env` 的每个值，`args` 里密钥旗标之后的值。`--flag=值`
+///   这种写在一个参数里的，值的部分换成占位的文本形式。插件的 URL 参数也用可写回的占位。
 ///
 /// 类型不对的值（校验会报出来的）不动。
 pub fn redact_table(table: &mut Map<String, Value>) {
@@ -195,7 +195,7 @@ pub fn redact_table(table: &mut Map<String, Value>) {
     }
     for key in ["format", "plugin"] {
         if let Some(entries) = table.get_mut(key) {
-            redact_programs(entries);
+            redact_programs(entries, key == "plugin");
         }
     }
 }
@@ -206,10 +206,9 @@ fn mask_secret(value: &mut Value) {
     }
 }
 
-/// 实例、全局插件和 format 使用相同的参数脱敏与写回规则。
-pub(crate) fn redact_programs(entries: &mut Value) {
-    let formats = entries.as_array_mut();
-    for entry in formats.into_iter().flatten() {
+/// 全局插件和本地插件的占位相同。原有 format JSON 的普通参数保持原样以便写回。
+pub(crate) fn redact_programs(entries: &mut Value, plugin: bool) {
+    for entry in entries.as_array_mut().into_iter().flatten() {
         if let Some(env) = entry.get_mut("env").and_then(Value::as_object_mut) {
             env.values_mut().for_each(mask_secret);
         }
@@ -229,6 +228,11 @@ pub(crate) fn redact_programs(entries: &mut Value) {
                     && is_secret_flag(flag)
                 {
                     *text = format!("{flag}={}", redact::placeholder_text(secret));
+                } else if plugin {
+                    let masked = redact::url(text);
+                    if masked != *text {
+                        *arg = json!({"secret":true, "url":masked});
+                    }
                 }
             }
         }
@@ -319,7 +323,7 @@ pub fn restore_placeholders(
     }
 }
 
-/// 一个 `[[format]]` 条目：`args` 有自己的对应规则，其余的键照常。
+/// 一个 format 或插件条目：`args` 有自己的对应规则，其余的键照常。
 fn restore_format_entry(
     entry: Value,
     old: Option<&Value>,
@@ -388,7 +392,22 @@ fn restore_args(
         let child = format!("{key}[{index}]");
         let after = pending.take();
         if redact::is_placeholder(&arg) {
-            // 占位对象只能跟在一个密钥旗标后面
+            // URL 没有可用来跟踪移动的密钥旗标。只沿用同名插件、同一位置、打码后仍然
+            // 一致的原文；参数顺序变动时不能猜，更不能把 `***` 当成真的口令写回去。
+            if let Some(masked) = arg.get("url").and_then(Value::as_str) {
+                let original = old
+                    .and_then(|a| a.get(index))
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        after.is_none()
+                            && key.starts_with("plugin")
+                            && *s != masked
+                            && redact::url(s) == masked
+                    })
+                    .ok_or_else(|| unmatched(&child, file))?;
+                out.push(Value::String(original.to_owned()));
+                continue;
+            }
             let flag = after.ok_or_else(|| unmatched(&child, file))?;
             let nth = seen_separate.get(&flag).copied().unwrap_or(1) - 1;
             out.push(pick(&old_separate, &flag, nth).ok_or_else(|| unmatched(&child, file))?);
@@ -535,7 +554,8 @@ pub fn override_values(resolved: &Resolved, file: Option<&Value>) -> Value {
     values
 }
 
-fn redact_arg_urls(value: &mut Value) {
+/// 在普通参数中额外遮住 URL 凭据，供链路、预览和终端显示使用。
+pub fn redact_arg_urls(value: &mut Value) {
     for key in ["format", "plugin"] {
         for entry in value
             .get_mut(key)

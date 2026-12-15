@@ -76,6 +76,10 @@ fn declared_plugins_are_sequential_and_only_the_instance_runs_the_real_handoff()
     );
     let port = doc["port"].to_string();
     let current = run(&h, &["status"], 0);
+    let live = run(&h, &["status", &port, "--chain"], 0);
+    assert_eq!(live["instances"][0]["plugins"][1]["name"], "local");
+    let edited = run(&h, &["settings", "unset", "plugins"], 0);
+    assert_eq!(edited["instances_to_restart"], json!([doc["port"]]));
     run(&h, &["stop", &port], 0);
     assert_eq!(
         doc["instance"]["instance"]["base_url"],
@@ -145,6 +149,7 @@ fn format_keep_retains_hidden_values_and_target_changes_recheck_global_credentia
     );
     let d = run(&h, &["config", "show", "--preview"], 0);
     assert_eq!(d["sources"]["format.preset/b"], "plugin:preset");
+    assert_eq!(d["stages"]["request"], json!(["preset/b", "user/a"]));
     assert_eq!(d["sources"]["format.user/a"], "toml");
     assert_eq!(d["values"]["format"][1]["env"]["K"]["secret"], true);
     assert_eq!(d["withheld"][0]["key"], "api_key");
@@ -174,13 +179,78 @@ fn invalid_layers_stop_before_any_later_plugin() {
 }
 
 #[test]
+fn conflicting_presets_identify_the_original_entry_in_either_order() {
+    let h = TestHome::new();
+    let new = json!({"name":"suite/one","command":"preset","stages":["request"]});
+    let keep = json!({"keep":"suite/one"});
+    for (rows, first, second) in [
+        (json!([new, keep]), "plugin:suite", "toml"),
+        (json!([keep, new]), "toml", "plugin:suite"),
+    ] {
+        config(
+            &h,
+            json!({"base_url":"https://a.test", "format":[new], "plugin":[entry("suite", "", json!({"format":rows}))]}),
+        );
+        let doc = run(&h, &["config", "check"], 3);
+        let conflict = &doc["error"]["details"]["conflict"];
+        assert_eq!(conflict["name"], "suite/one");
+        assert_eq!(conflict["first"]["source"], first);
+        assert_eq!(conflict["second"]["source"], second);
+    }
+}
+
+#[test]
+fn preset_is_probed_on_request_and_live_chain_is_not_rebuilt_from_disk() {
+    let h = TestHome::new();
+    h.settings(r#"{"watchdog":{"enabled":false}}"#);
+    let preset = entry(
+        "suite",
+        "",
+        json!({"format":[{"keep":"first"},{"name":"suite/second","command":common::format_echo_path(),"stages":["request","response"]}]}),
+    );
+    config(
+        &h,
+        json!({"listen_addr":"127.0.0.1:0","base_url":"https://a.test","plugin":[preset],"format":[{"name":"first","command":common::format_echo_path(),"stages":["request","response"]}]}),
+    );
+    let checked = run(&h, &["config", "check", "--formats"], 0);
+    assert_eq!(checked["formats"][1]["program"], "format-echo");
+    let plain = h
+        .cmd()
+        .args(["config", "check", "--formats"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("Plugin dry runs: 1; format handshakes: 2")
+    );
+    let static_doc = run(&h, &["config", "show", "--chain", "programs"], 0);
+    assert_eq!(static_doc["programs"].as_array().unwrap().len(), 1);
+    assert_eq!(static_doc["plugins"][0]["name"], "suite");
+    assert!(!h.path().join("data/plugins").exists());
+    let port = run(&h, &["start"], 0)["port"].to_string();
+    h.stop_on_drop(port.parse().unwrap());
+    config(&h, json!({"base_url":"https://later.test"}));
+    let doc = run(&h, &["status", "default", "--chain"], 0);
+    let live = &doc["instances"][0];
+    assert_eq!(live["formats"][1]["plugin"], "suite");
+    assert_eq!(live["stages"]["request"], json!(["first", "suite/second"]));
+    assert_eq!(live["stages"]["response"], json!(["suite/second", "first"]));
+}
+
+#[test]
 fn settings_are_additive_and_secret_placeholders_survive_reordering() {
     let h = TestHome::new();
-    let global = entry("shared", "", json!({"base_url":"https://secret.test"}));
+    let mut global = entry("shared", "", json!({"base_url":"https://secret.test"}));
+    let url = "https://user:private-password@a.test/?key=hidden-url-key";
+    global["args"] = json!(["", url]);
     let local = entry("local", "", json!({"history":{"body_budget_mb":9}}));
     h.settings(&json!({"plugins":[global,local]}).to_string());
     let mut shown = run(&h, &["settings", "get", "plugins"], 0);
     assert!(!shown.to_string().contains("secret.test"));
+    assert_eq!(
+        shown["value"][0]["args"][1],
+        json!({"secret":true,"url":"https://***@a.test/?key=***"})
+    );
     let entries = shown["value"].as_array_mut().unwrap();
     entries.reverse();
     run(
@@ -189,10 +259,16 @@ fn settings_are_additive_and_secret_placeholders_survive_reordering() {
         0,
     );
     config(&h, json!({"listen_addr":"127.0.0.1:0"}));
+    let stored: Value =
+        serde_json::from_slice(&fs::read(h.path().join("settings.json")).unwrap()).unwrap();
+    assert_eq!(stored["plugins"][1]["args"][1], url);
     let result = run(&h, &["config", "show", "--preview"], 0);
     assert_eq!(result["values"]["history"]["body_budget_mb"], 9);
     assert_eq!(result["values"]["base_url"], "https://secret.test");
     config(&h, json!({"plugin":[global]}));
+    let disk = run(&h, &["config", "show"], 3);
+    assert!(!disk.to_string().contains("private-password"));
+    assert!(!disk.to_string().contains("hidden-url-key"));
     let bad = run(&h, &["config", "show", "--preview"], 3);
     assert_eq!(bad["diagnostics"][0]["key"], "plugin[0].name");
 }
@@ -272,6 +348,34 @@ fn registered_commands_are_home_scoped_and_cannot_shadow_builtins() {
     assert_eq!(
         h.cmd().arg("sample").output().unwrap().status.code(),
         Some(2)
+    );
+    let moved = h
+        .path()
+        .join(format!("other{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(exe, &moved).unwrap();
+    run(
+        &h,
+        &[
+            "plugin",
+            "register",
+            "gone",
+            "--plugin",
+            "probe",
+            moved.to_str().unwrap(),
+        ],
+        0,
+    );
+    fs::remove_file(&moved).unwrap();
+    let report = run(&h, &["doctor"], 0);
+    let file = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "plugin_commands")
+        .unwrap();
+    assert_eq!(
+        file["diagnostics"][0]["details"]["kind"],
+        "program_not_found"
     );
 }
 

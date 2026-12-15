@@ -208,6 +208,7 @@ message!(config_file(), en: "Configuration alias or path to inspect or edit. Def
 
 message!(config_check(), en: "Check startup configuration and dry-run declared plugins. Does not bind a port or send requests", zh: "检查启动配置并试运行已声明的插件。不绑定端口，不发送请求");
 message!(check_formats(), en: "Also start each format for a handshake only", zh: "另外拉起每个 format，只做握手");
+message!(live_chain(), en: "Show the live plugin handoff and format stage order for one target or all running instances, without executing programs", zh: "显示指定或全部运行中实例的插件交接与 Format 阶段顺序，不重新执行程序");
 message!(preview(), en: "Run plugins in dry-run mode and show their merged configuration without starting an instance", zh: "试运行插件并显示叠加后的配置，不启动实例");
 
 message!(config_show(), en: "Print the values in the file. Credentials are shown as placeholders. Invalid files are shown with diagnostics and exit code 3", zh: "打印配置文件里写了的值。密钥显示成占位，不给明文。文件有错误时照样显示，附上诊断，退出码 3");

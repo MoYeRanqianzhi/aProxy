@@ -109,6 +109,8 @@ pub enum DiagCode {
     SettingsSchemaTooNew,
     /// The entry selector is reserved for all formats.
     FormatNameReserved,
+    /// Startup plugin handoff or program registration diagnostic.
+    PluginFailed,
     /// A format's handshake failed at startup.
     FormatHandshakeFailed,
     /// A format does not support a stage the config declares for it.

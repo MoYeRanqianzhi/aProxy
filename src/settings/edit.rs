@@ -231,7 +231,7 @@ fn restore_placeholders(
 /// settings（文件里的键，或补上内置默认之后的）。
 pub fn redacted(mut value: Value) -> Value {
     if let Some(entries) = value.get_mut("plugins") {
-        crate::config::view::redact_programs(entries);
+        crate::config::view::redact_programs(entries, true);
     }
     // `defaults` 里是 config.toml 的键，密钥的规则与 config.toml 是同一份
     if let Some(defaults) = value.get_mut("defaults").and_then(Value::as_object_mut) {

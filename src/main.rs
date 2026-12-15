@@ -407,9 +407,13 @@ async fn run(cli: Cli) -> u8 {
 
     // 子命令分派
     match cli.command {
-        Some(Commands::Status { idle, busy, json }) => {
-            commands::status::handle_status_cmd(idle, busy, json).await
-        }
+        Some(Commands::Status {
+            target,
+            chain,
+            idle,
+            busy,
+            json,
+        }) => commands::status::handle_status_cmd(target.as_deref(), chain, idle, busy, json).await,
         Some(Commands::Start(args)) => return commands::start::handle_start_cmd(args).await,
         Some(Commands::Stop {
             target,

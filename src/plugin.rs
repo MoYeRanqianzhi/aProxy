@@ -43,7 +43,7 @@ impl Failure {
             Lang::Zh => format!("插件 {name} 交接失败：{kind}"),
             _ => format!("Plugin {name} handoff failed: {kind}"),
         };
-        for key in ["line", "key", "code", "reason"] {
+        for key in ["line", "key", "code", "reason", "conflict"] {
             if let Some(v) = self.details.get(key) {
                 s.push_str(&format!("; {key}={v}"));
             }

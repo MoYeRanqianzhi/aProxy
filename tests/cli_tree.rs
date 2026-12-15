@@ -322,7 +322,7 @@ skill install: --download-proxy --no-agent-skills --json -h --help
 skill list: --json -h --help
 skill show: --files -h --help
 start: --config --base-url --listen-addr --proxy --api-key --log-file --foreground --json --reason --note -h --help
-status: --idle --busy --json -h --help
+status: --chain --idle --busy --json -h --help
 stop: --idle-threshold-secs --force --json -h --help"#;
     // 每个语言在独立进程里构建真正用于解析的树，含隐藏路径；clap 的 help 镜像不重复遍历。
     if std::env::var_os("APROXY_TEST_WALK_TREE").is_some() {

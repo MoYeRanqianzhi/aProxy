@@ -82,9 +82,9 @@ fn formats(
         return Err(Failure::config(&entry.name, "format", "config_type"));
     };
     let prefix = format!("{}/", entry.name);
-    let mut used = std::collections::BTreeSet::new();
+    let mut used = BTreeMap::new();
     for (i, row) in rows.iter_mut().enumerate() {
-        let name = if let Some(keep) = row.get("keep") {
+        let (name, source) = if let Some(keep) = row.get("keep") {
             let key = keep
                 .as_str()
                 .filter(|_| row.as_object().is_some_and(|r| r.len() == 1))
@@ -95,8 +95,12 @@ fn formats(
                 .iter()
                 .find(|f| f.name == key)
                 .ok_or_else(|| fail(i))?;
+            let source = owners
+                .get(&format!("format.{key}"))
+                .cloned()
+                .unwrap_or_else(|| "toml".into());
             *row = json!(original);
-            original.name.clone()
+            (original.name.clone(), source)
         } else {
             let key = row
                 .get("name")
@@ -108,14 +112,22 @@ fn formats(
             {
                 return Err(fail(i));
             }
-            owners.insert(format!("format.{key}"), format!("plugin:{}", entry.name));
-            key.to_owned()
+            (key.to_owned(), format!("plugin:{}", entry.name))
         };
-        if !used.insert(name) {
-            return Err(fail(i));
+        if let Some((first, prior)) = used.get(&name) {
+            let mut error = fail(i);
+            let safe = resolved.config.known_secrets().replace(&name);
+            error.details["conflict"] = json!({"name":safe.chars().take(128).collect::<String>(),
+                "first":{"index":first,"source":prior},"second":{"index":i,"source":source}});
+            return Err(error);
         }
+        used.insert(name, (i, source));
     }
-    owners.retain(|k, _| k.strip_prefix("format.").is_none_or(|n| used.contains(n)));
+    // 整张新列表校验完再替换来源，避免先出现的新条目覆盖后面 keep 所指的原始来源。
+    owners.retain(|k, _| !k.starts_with("format."));
+    for (name, (_, source)) in used {
+        owners.insert(format!("format.{name}"), source);
+    }
     Ok(())
 }
 
@@ -190,6 +202,11 @@ pub(super) fn apply(
     if let Some(s) = resolved.sources.get("plugin") {
         next.sources.insert("plugin".into(), *s);
     }
+    // 自动分配的端口在重拉规格中已钉住。重新解析文件会得到原先的 :0，
+    // 这里沿用已经绑定的配置值，不能让后续插件看到另一份监听配置。
+    next.config
+        .listen_addr
+        .clone_from(&resolved.config.listen_addr);
     next.config.plugins = std::mem::take(&mut resolved.config.plugins);
     *resolved = next;
     Ok(keys)

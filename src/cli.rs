@@ -136,6 +136,10 @@ pub struct StartArgs {
 pub enum Commands {
     #[command(about = help::status(current()))]
     Status {
+        #[arg(value_name = "PORT|ALIAS", requires = "chain")]
+        target: Option<String>,
+        #[arg(long, conflicts_with_all = ["idle", "busy"], help = help::live_chain(current()))]
+        chain: bool,
         #[arg(help = help::idle(current()))]
         #[arg(long, conflicts_with = "busy")]
         idle: bool,

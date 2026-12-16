@@ -818,8 +818,12 @@ command = "aproxy-tui"
 args = ["start"]
 ```
 
-Start or restart the instance, then run `aproxy tui`. Select with ↑/↓, refresh with `r`, quit with
-`q`. Use `--once` for a table or `--json` for a snapshot. The dashboard needs no background service
+Start or restart the instance, then run `aproxy tui`. The dashboard keeps your terminal background
+and refreshes every second. Click a row, scroll or press ↑/↓ to select an instance. Click the chart
+or press `Tab` to switch between live rates and historical counts. Click the footer buttons or use
+`r` to refresh and `q` to quit.
+
+Use `--once` for a table or `--json` for a snapshot. The dashboard needs no background service
 and never handles proxy requests. A dry run does not register the command.
 
 Top-level `plugins` in `settings.json` runs before the local list on every configuration. Names must

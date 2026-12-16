@@ -6,7 +6,7 @@
 ## [Unreleased]
 
 - 新增原生启动插件协议 1：全局 `plugins` 和实例 `[[plugin]]` 依次交接，支持配置覆盖、format 预设、IPC、命令注册和桌面编辑。交接失败会阻止启动。
-- 新增独立示例插件 `aproxy-tui`：`aproxy tui` 在终端显示启用它的实例，支持一次性表格及 JSON 快照。
+- 新增独立示例插件 `aproxy-tui`：`aproxy tui` 在终端显示启用它的实例，沿用终端背景，支持鼠标和键盘操作、实时速率与历史计数图表、一次性表格及 JSON 快照。
 - `aproxy config check` 校验单份配置并试运行声明的插件；加 `--formats` 探测 format 握手。`config show --preview` 展示插件合并结果，`status [目标] --chain` 展示实际运行的链路。
 - `aproxy config show --chain` 新增 `source`、`programs`、`spec`、`network`、`headers`、`retry` 六种只读视图，支持 `--json`。
 - 桌面端可直接编辑实例的投递方式、退避上限、历史正文预算、请求与响应上限、磁盘缓存、Host 和 Origin 列表及日志路径。

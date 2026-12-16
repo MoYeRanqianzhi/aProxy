@@ -217,7 +217,12 @@ fn run() -> io::Result<ExitCode> {
             "--json" => json = true,
             "-h" | "--help" => {
                 println!(
-                    "aproxy tui [--once | --json]\nShow live instances enrolled in aproxy-tui. Up/down: select; r: refresh; q: exit.\nUse aproxy-tui start only as a [[plugin]] entry."
+                    "aproxy tui [--once | --json]\n\
+                     Show live instances enrolled in aproxy-tui.\n\
+                     Click a row, scroll or use Up/Down (k/j) to select an instance.\n\
+                     Click the chart or press Tab to switch between live rates and history.\n\
+                     Click the footer buttons or press r to refresh and q or Esc to exit.\n\
+                     Use aproxy-tui start only as a [[plugin]] entry."
                 );
                 return Ok(ExitCode::SUCCESS);
             }

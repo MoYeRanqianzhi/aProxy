@@ -1,14 +1,21 @@
-//! 终端只负责渲染一个快照。每秒至多一次采样，慢 IPC 不阻塞按键或在后台排队。
+//! 交互视图只在打开时按秒采样。历史随运行身份走，不把端口当作实例的永久标识。
+mod dashboard;
+
 use super::{InstanceStatus, Path, io, sample};
-use aproxy_ipc::registry::port_of;
+use aproxy_ipc::{i18n, registry::port_of, wire::Activity};
 use crossterm::{
-    cursor::{Hide, MoveTo, Show},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute, queue,
-    style::{Color, Print, ResetColor, SetBackgroundColor, SetForegroundColor},
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+    cursor::Show,
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEventKind,
+    },
+    execute,
+    style::ResetColor,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use std::{
+    collections::{HashMap, VecDeque},
     io::Write,
     sync::mpsc,
     time::{Duration, Instant},
@@ -61,185 +68,168 @@ pub fn print_once(instances: &[InstanceStatus]) -> io::Result<()> {
 }
 
 /// 窗口进入原始模式后，正常退出、读写失败和展开栈都走同一条复原路径。
-struct Terminal;
-impl Drop for Terminal {
+struct RestoreTerminal;
+impl Drop for RestoreTerminal {
     fn drop(&mut self) {
+        // Windows 的鼠标捕获保存的是进入原始模式后的控制台状态，须按相反顺序撤销。
+        // 单独执行，捕获未成功时也要归还光标和主屏幕。
+        let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), ResetColor, Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
 
-fn trend(buckets: &[u64]) -> String {
-    let max = buckets.iter().copied().max().unwrap_or(0).max(1);
-    buckets
-        .iter()
-        .map(|&v| {
-            if v == 0 {
-                '·'
-            } else {
-                ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][((v as u128 * 7) / max as u128) as usize]
-            }
-        })
-        .collect()
+/// 只记录当前帧实际画出的操作区域。滚动偏移、双宽字符和缩放都由排版决定，
+/// 事件处理不再按行号或文字长度推算坐标。
+type HitMap = Vec<(Rect, Action)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Step(isize),
+    Select(usize),
+    ToggleRange,
+    Refresh,
+    Resize,
+    Quit,
 }
 
-fn draw(items: &[InstanceStatus], selected: usize, loaded: bool) -> io::Result<()> {
-    let (w, h) = terminal::size()?;
-    let mut out = io::stdout().lock();
-    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-    let mut line = |y: u16, color: Color, highlight: bool, text: &str| -> io::Result<()> {
-        if y >= h {
-            return Ok(());
-        }
-        queue!(out, MoveTo(0, y), SetForegroundColor(color))?;
-        if highlight {
-            queue!(out, SetBackgroundColor(Color::DarkCyan))?;
-        }
-        queue!(
-            out,
-            Print(fit(text, w.saturating_sub(1) as usize)),
-            ResetColor
-        )
-    };
-    let active: u64 = items.iter().map(|s| s.activity.in_flight).sum();
-    let retrying: u64 = items.iter().map(|s| s.activity.retrying).sum();
-    line(
-        0,
-        Color::Cyan,
-        false,
-        &format!(
-            " aProxy / TUI    {} live    {active} active    {retrying} retrying",
-            items.len()
-        ),
-    )?;
-    line(2, Color::DarkGrey, false, &format!("  {HEAD}"))?;
-    if items.is_empty() {
-        line(
-            4,
-            Color::White,
-            false,
-            if loaded {
-                "  No live instances enrolled. Start a config with [[plugin]] aproxy-tui."
-            } else {
-                "  Reading registered instances..."
-            },
-        )?;
-    } else {
-        let visible = h.saturating_sub(if h >= 15 { 12 } else { 5 }).max(1) as usize;
-        let offset = (selected + 1).saturating_sub(visible);
-        for (i, s) in items.iter().enumerate().skip(offset).take(visible) {
-            let chosen = i == selected;
-            let marker = if chosen { "> " } else { "  " };
-            line(
-                3 + (i - offset) as u16,
-                Color::White,
-                chosen,
-                &format!("{marker}{}", row(s)),
-            )?;
-        }
-        if h >= 15 {
-            let s = &items[selected];
-            let a = &s.activity;
-            let y = h - 8;
-            line(
-                y,
-                Color::Cyan,
-                false,
-                &format!(
-                    "  {}   {}   {}   PID {}   {} formats / {} plugins",
-                    s.instance.listen_addr,
-                    s.behavior.delivery,
-                    s.instance.launch_reason,
-                    s.instance.pid,
-                    s.formats.len(),
-                    s.plugins.len()
-                ),
-            )?;
-            line(
-                y + 1,
-                Color::White,
-                false,
-                &format!(
-                    "  Config    {}",
-                    s.instance.config_path.as_deref().unwrap_or("(defaults)")
-                ),
-            )?;
-            line(
-                y + 2,
-                Color::White,
-                false,
-                &format!("  Upstream  {}", s.instance.base_url),
-            )?;
-            line(
-                y + 3,
-                Color::Green,
-                false,
-                &format!("  Requests  {}", trend(&a.buckets.requests)),
-            )?;
-            line(
-                y + 4,
-                Color::Yellow,
-                false,
-                &format!("  Retries   {}", trend(&a.buckets.retries)),
-            )?;
-            line(
-                y + 5,
-                Color::DarkGrey,
-                false,
-                &format!(
-                    "  Last error: {}   |   {} s / bucket",
-                    a.last_error.as_ref().map_or("none", |e| e.code.as_str()),
-                    a.buckets.width_secs
-                ),
-            )?;
-        }
+fn action(event: Event, hits: &HitMap) -> Option<Action> {
+    match event {
+        Event::Resize(..) => Some(Action::Resize),
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => Some(Action::Quit),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Action::Quit)
+            }
+            KeyCode::Down | KeyCode::Char('j') => Some(Action::Step(1)),
+            KeyCode::Up | KeyCode::Char('k') => Some(Action::Step(-1)),
+            KeyCode::Tab => Some(Action::ToggleRange),
+            KeyCode::Char('r') => Some(Action::Refresh),
+            _ => None,
+        },
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => Some(Action::Step(-1)),
+            MouseEventKind::ScrollDown => Some(Action::Step(1)),
+            // 只响应按下，松开不再触发第二次切换，移动也不引起重画。
+            MouseEventKind::Down(MouseButton::Left) => hits.iter().find_map(|(rect, action)| {
+                rect.contains((mouse.column, mouse.row).into())
+                    .then_some(*action)
+            }),
+            _ => None,
+        },
+        _ => None,
     }
-    line(
-        h.saturating_sub(1),
-        Color::Cyan,
-        false,
-        " q quit    ↑/↓ or j/k select    r refresh    •  1 s    •  enrolled instances only",
-    )?;
-    out.flush()
+}
+
+/// 一段相邻快照给出两个累计量的变化率。它们与实例自身的长周期时间桶是两种数据，
+/// 不把一个两分钟的总数摊到每一秒，也不把看板打开前的请求画成第一秒的尖峰。
+const SAMPLES: usize = 30;
+struct Traffic {
+    at: Instant,
+    totals: [u64; 2],
+    rates: VecDeque<[f64; 2]>,
+}
+
+impl Traffic {
+    fn observe(previous: Option<Self>, activity: &Activity, at: Instant) -> Self {
+        let totals = [activity.requests_total, activity.retries_total];
+        let Some(mut series) =
+            previous.filter(|s| totals[0] >= s.totals[0] && totals[1] >= s.totals[1])
+        else {
+            return Self {
+                at,
+                totals,
+                rates: VecDeque::new(),
+            };
+        };
+        let elapsed = at.duration_since(series.at);
+        // 连按刷新仍更新表格，但不切碎正在采集的区间。慢 IPC 按实际间隔折算速率。
+        if elapsed >= Duration::from_millis(750) {
+            if series.rates.len() == SAMPLES {
+                series.rates.pop_front();
+            }
+            series.rates.push_back(std::array::from_fn(|i| {
+                (totals[i] - series.totals[i]) as f64 / elapsed.as_secs_f64()
+            }));
+            series.at = at;
+            series.totals = totals;
+        }
+        series
+    }
+}
+
+struct Run {
+    status: InstanceStatus,
+    traffic: Traffic,
+}
+
+#[derive(Default)]
+struct Dashboard {
+    runs: Vec<Run>,
+    selected: usize,
+    loaded: bool,
+    history: bool,
+}
+
+impl Dashboard {
+    fn update(&mut self, items: Vec<InstanceStatus>, at: Instant) {
+        // 新端口会插入已排序的列表。按运行 ID 同时迁移选择条和采样窗口，已离开的实例
+        // 不留任何缓存；即使下一帧同端口又有应答，也要从新的一次采样开始。
+        let selected = self
+            .runs
+            .get(self.selected)
+            .map(|r| &r.status.instance.instance_id);
+        self.selected = items
+            .iter()
+            .position(|s| Some(&s.instance.instance_id) == selected)
+            .unwrap_or_else(|| self.selected.min(items.len().saturating_sub(1)));
+        let mut old: HashMap<_, _> = self
+            .runs
+            .drain(..)
+            .map(|run| (run.status.instance.instance_id, run.traffic))
+            .collect();
+        self.runs.extend(items.into_iter().map(|status| {
+            let previous = old.remove(&status.instance.instance_id);
+            let traffic = Traffic::observe(previous, &status.activity, at);
+            Run { status, traffic }
+        }));
+        self.loaded = true;
+    }
 }
 
 pub fn watch(root: &Path, runtime: tokio::runtime::Runtime) -> io::Result<()> {
+    i18n::init_terminal(|| Some(root.to_path_buf()));
     terminal::enable_raw_mode()?;
-    let _guard = Terminal;
-    execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+    let _guard = RestoreTerminal;
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    // 后端只把前后两帧不同的单元格写到终端。切换选择和采样都不清屏，缩放由终端重新布局。
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let root = root.to_owned();
     let (request, work) = mpsc::sync_channel(1);
     let (done, frames) = mpsc::channel();
     std::thread::spawn(move || {
         while work.recv().is_ok() {
-            if done.send(runtime.block_on(sample(&root))).is_err() {
+            let frame = runtime.block_on(sample(&root));
+            if done.send((frame, Instant::now())).is_err() {
                 break;
             }
         }
     });
-    let mut items: Vec<InstanceStatus> = Vec::new();
-    let mut selected = 0usize;
-    let mut loaded = false;
+    let mut view = Dashboard::default();
+    let mut hits = HitMap::new();
     let mut refresh = Instant::now();
+    let mut pending = false;
     let mut dirty = true;
     loop {
-        if Instant::now() >= refresh {
-            let _ = request.try_send(());
+        // 至多一个在途采样，慢端点不会让刷新在后台堆积，也不会阻塞按键。
+        if !pending && Instant::now() >= refresh {
+            pending = request.try_send(()).is_ok();
             refresh = Instant::now() + Duration::from_secs(1);
         }
         match frames.try_recv() {
-            Ok(frame) => {
-                let new = frame?;
-                // 新实例按端口插入列表时，尽量让选择条跟着同一次运行走。
-                selected = items
-                    .get(selected)
-                    .and_then(|old| {
-                        new.iter()
-                            .position(|s| s.instance.instance_id == old.instance.instance_id)
-                    })
-                    .unwrap_or_else(|| selected.min(new.len().saturating_sub(1)));
-                items = new;
-                loaded = true;
+            Ok((frame, at)) => {
+                view.update(frame?, at);
+                pending = false;
                 dirty = true;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -248,40 +238,30 @@ pub fn watch(root: &Path, runtime: tokio::runtime::Runtime) -> io::Result<()> {
             Err(mpsc::TryRecvError::Empty) => (),
         }
         if dirty {
-            draw(&items, selected, loaded)?;
+            terminal.draw(|frame| dashboard::draw(frame, &view, i18n::current(), &mut hits))?;
             dirty = false;
         }
         if !event::poll(Duration::from_millis(75))? {
             continue;
         }
-        match event::read()? {
-            Event::Resize(..) => dirty = true,
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        selected = (selected + 1).min(items.len().saturating_sub(1))
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
-                    KeyCode::Char('r') => refresh = Instant::now(),
-                    _ => continue,
-                }
-                dirty = true;
+        match action(event::read()?, &hits) {
+            Some(Action::Quit) => break,
+            Some(Action::Step(by)) => {
+                view.selected = view
+                    .selected
+                    .saturating_add_signed(by)
+                    .min(view.runs.len().saturating_sub(1));
             }
-            _ => (),
+            Some(Action::Select(index)) => view.selected = index,
+            Some(Action::ToggleRange) => view.history = !view.history,
+            Some(Action::Refresh) => refresh = Instant::now(),
+            Some(Action::Resize) => (),
+            None => continue,
         }
+        dirty = true;
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn control_sequences_cannot_move_the_cursor_or_wrap_wide_text() {
-        assert_eq!(fit("\x1b[2J\n中x", 5), "[2J中");
-        assert_eq!(fit("abc中", 4), "abc");
-        assert_eq!(trend(&[0, 1, u64::MAX]), "·▁█");
-    }
-}
+mod tests;

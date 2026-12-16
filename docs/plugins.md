@@ -41,9 +41,17 @@ aproxy tui --json
 ```
 
 `work` is an alias or path. Starting or restarting is what enrolls a run; editing or checking
-does not. The dashboard refreshes every second. Use ↑/↓ or `k`/`j` to select a row, `r` to refresh
-and `q` or Esc to exit. It shows activity, retries, rescued requests, the current upstream,
-recent trends and the last error code. With redirected input or output it prints one plain table;
+does not. The dashboard uses the terminal's background and transparency settings. It refreshes every
+second and shows activity, retries, rescued requests, the current upstream and the last error code.
+
+- Click a row, scroll the mouse wheel or press ↑/↓ or `k`/`j` to select an instance.
+- Click the chart or press `Tab` to switch between live request and retry rates (up to 30 intervals
+  sampled while the view is open) and counts from the instance's own history buckets. The newest
+  bucket is still in progress. Widen or enlarge the window to reveal more columns and panels.
+- Click a footer button or press `r` to refresh and `q` or Esc to exit. Keyboard controls also work
+  in terminals that do not forward mouse events.
+
+With redirected input or output it prints one plain table;
 `--json` always prints one snapshot. It never sends traffic to an upstream or stops an instance.
 
 The [entry point](../aproxy-tui/src/main.rs) checks the handoff, registers `tui` and atomically

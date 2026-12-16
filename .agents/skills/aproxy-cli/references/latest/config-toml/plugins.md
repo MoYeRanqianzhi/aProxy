@@ -64,7 +64,9 @@ args = ["start"]
 ```
 
 Start or, with agreement, restart those instances. A check does not enroll them. Inspect
-`aproxy plugin list` and then run `aproxy tui` interactively (`j`/`k`, `r`, `q`), `aproxy tui --once`
-for plain text or `aproxy tui --json` for a snapshot. A missing row can mean the run was never
+`aproxy plugin list` and then run `aproxy tui` interactively, `aproxy tui --once` for plain text or
+`aproxy tui --json` for a snapshot. Click a row, scroll or use `j`/`k` to select a run. Click the
+chart or press `Tab` to switch between live rates and historical counts. Use the footer buttons or
+press `r` to refresh and `q` to exit. A missing row can mean the run was never
 enrolled, has since stopped, was replaced on the same port or did not answer. Compare with
 `aproxy status PORT --chain --json`. The dashboard never enrolls an instance just because it exists.

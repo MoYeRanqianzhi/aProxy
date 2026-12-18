@@ -5,23 +5,24 @@
 # 平台二进制，经 optionalDependencies 的 os/cpu/libc 字段由 npm 自动按平台装配——全程
 # registry 内分发，无二次下载。
 #
-# 三组包，组名是第一个参数：
+# 四组包，组名是第一个参数：
 #   （省略）  @meowo/aproxy：带桌面界面的 aproxy（资产 aproxy-<target>）。musl 没有带界面版，
 #             这一组的两个 musl 平台包装的是无界面的 musl 二进制（资产 aproxy-headless-<musl
 #             target>），Alpine 上 npm i -g @meowo/aproxy 照样能用
 #   headless  @meowo/aproxy-headless：无界面的 aproxy（资产 aproxy-headless-<target>），给服务器
 #             与缺 WebKitGTK 的 Linux。两组的主包都提供 aproxy 命令，只能装其中一个
 #   format    @meowo/aproxy-format：官方示例 format 二进制（独立发版链 release-format.yml）
+#   tui       @meowo/aproxy-tui：终端看板插件（独立版本，取 tui-v* 的二进制）
 #
 # 用法：
 #   CI 模式（build 矩阵 artifact 已合并到 ./artifacts/，版本取 tag，或 RELEASE_VERSION）：
-#     bash npm/build-and-publish.sh [headless|format] [--dry-run]
+#     bash npm/build-and-publish.sh [headless|format|tui] [--dry-run]
 #   本地模式（从 GitHub Release 拉资产组包，首发/补发用）：
-#     RELEASE_TAG=v0.1.0-alpha.7 bash npm/build-and-publish.sh [headless|format] [--dry-run]
+#     RELEASE_TAG=tui-v0.1.0 bash npm/build-and-publish.sh tui [--dry-run]
 #
 # 认证：设置 NPM_TOKEN 环境变量走 token（trusted publishing 绑定前的首发期）；
 # 不设置时依赖 setup-node 的 OIDC（npmjs.com 绑定 Trusted Publisher 后）。
-# 本地首发另需 npm adduser 或在 ~/.npmrc 配好 token。
+# 本地首发也可以先用 npm login 登录。
 #
 # 包名/仓库/版本约定：trusted publishing 校验 package.json 的 repository
 # 与 OIDC claims 精确匹配（大小写敏感）——改仓库名时必须同步此处模板。
@@ -83,20 +84,20 @@ DRY_RUN=""
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN="--dry-run" ;;
-    headless | format) GROUP="$arg" ;;
+    headless | format | tui) GROUP="$arg" ;;
     *)
-      echo "错误：未知参数 $arg（可用：headless、format、--dry-run）" >&2
+      echo "错误：未知参数 $arg（可用：headless、format、tui、--dry-run）" >&2
       exit 1
       ;;
   esac
 done
 
 # 版本来源：本地取 RELEASE_TAG；CI 取 RELEASE_VERSION（.github/scripts/align-version.py 导出，
-# 手动演练时 GITHUB_REF_NAME 是分支名，只能靠它），再不然取触发的 tag（剥掉组前缀）。format 组
-# 的 tag 是 format-v0.1.0（版本独立于 aproxy 主线）。
+# 手动演练时 GITHUB_REF_NAME 是分支名，只能靠它），再不然取触发的 tag（剥掉组前缀）。
+# format 与 tui 有各自的版本线，不能把宿主的版本写进这两组包。
 TAG_PREFIX="v"
-if [ "$GROUP" = "format" ]; then
-  TAG_PREFIX="format-v"
+if [[ "$GROUP" == format || "$GROUP" == tui ]]; then
+  TAG_PREFIX="${GROUP}-v"
 fi
 VERSION="${GITHUB_REF_NAME:-}"
 if [ -n "${RELEASE_TAG:-}" ]; then
@@ -109,6 +110,14 @@ fi
 if [ -z "$VERSION" ] || [ "$VERSION" = "master" ] || [ "$VERSION" = "main" ]; then
   echo "错误：CI 外运行必须设 RELEASE_TAG（如 ${TAG_PREFIX}0.1.0）" >&2
   exit 1
+fi
+if [ "$GROUP" = tui ]; then
+  # 独立插件的版本取它自己的 manifest。错传宿主 tag 时，不能把这批文件发到另一版本号。
+  tui_version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' aproxy-tui/Cargo.toml)
+  if [ "$VERSION" != "$tui_version" ] || [ "${RELEASE_TAG:-tui-v$VERSION}" != "tui-v$VERSION" ]; then
+    echo "错误：需要 tui-v$tui_version，不能用其他发布线的 tag 组包" >&2
+    exit 1
+  fi
 fi
 
 REPO_URL="https://github.com/MoYeRanqianzhi/aProxy"
@@ -134,6 +143,14 @@ if [ "$GROUP" = "format" ]; then
   PKG_DESC="Official example format program for aProxy (protocol conversion, key rotation, multi-channel aggregation)"
   SUB_DESC="The aProxy format binary for SUB_SUFFIX (protocol conversion, key rotation, multi-channel aggregation)"
 fi
+if [ "$GROUP" = "tui" ]; then
+  PKG_SCOPE="@meowo/aproxy-tui"
+  ASSET_PREFIX="aproxy-tui-"
+  MUSL_ASSET_PREFIX="$ASSET_PREFIX"
+  BIN_NAME="aproxy-tui"
+  PKG_DESC="Terminal dashboard for aProxy instances enrolled via startup plugins"
+  SUB_DESC="The aProxy terminal dashboard binary for SUB_SUFFIX"
+fi
 
 # 子包后缀 : 资产文件名 : os : cpu
 # npm 分发固定取 baseline 档（-v3 是 GitHub 资产的安装优化，npm 链不提供）
@@ -153,8 +170,8 @@ MAPPINGS=(
 ASSET_DIR=""
 if [ -n "${RELEASE_TAG:-}" ]; then
   echo "== 下载 Release 资产（${RELEASE_TAG}）"
-  ASSET_DIR=".npm-assets"
-  rm -rf "$ASSET_DIR" && mkdir -p "$ASSET_DIR"
+  # 每次补发用独立下载目录，不能混入旧版本文件，也不能清掉其他发版线的资产。
+  ASSET_DIR=$(mktemp -d)
   gh release download "$RELEASE_TAG" -R MoYeRanqianzhi/aProxy -p "${ASSET_PREFIX}*" -D "$ASSET_DIR"
 else
   ASSET_DIR="artifacts"
@@ -163,6 +180,17 @@ fi
 # ---- 平台子包：二进制 + package.json（os/cpu/libc 元数据由 npm 消费）----
 for m in "${MAPPINGS[@]}"; do
   IFS=: read -r suffix asset os cpu <<<"$m"
+  # TUI 的九个平台包必须来自同一组已校验的发布资产；不运行刚下载的程序。
+  if [ "$GROUP" = "tui" ]; then
+    # Node 是所有组包环境的公共依赖；不同操作系统预装的校验命令并不相同。
+    (cd "$ASSET_DIR" && node -e '
+      const fs = require("node:fs"), asset = process.argv[1];
+      const hash = require("node:crypto").createHash("sha256").update(fs.readFileSync(asset)).digest("hex");
+      if (fs.readFileSync(asset + ".sha256", "ascii").trimEnd() !== hash + "  " + asset) {
+        throw new Error("SHA256 mismatch: " + asset);
+      }
+    ' "$asset")
+  fi
   dir="npm/${PKG_SCOPE}-${suffix}"
   mkdir -p "$dir/bin"
   # 包内 bin 名：win32 平台带 .exe（wrapper 按平台查找 <BIN>[.exe]）
@@ -196,20 +224,19 @@ done
 # ---- 主包：转发器 + README + optionalDependencies 全平台清单 ----
 main_dir="npm/${PKG_SCOPE}"
 mkdir -p "$main_dir/bin"
-# wrapper 是按主包 package.json 自检测的通用脚本（三组通用），复制为 <BIN>.js
+# wrapper 是按主包 package.json 自检测的通用脚本，复制为 <BIN>.js
 cp "$WRAPPER_SRC" "$main_dir/bin/${BIN_NAME}.js"
-# README 两个 aproxy 组共用，标题换成本组的包名
-if [ "$GROUP" != "format" ] && [ -f "npm/aproxy/README.md" ]; then
-  sed "1s|.*|# ${PKG_SCOPE}|" "npm/aproxy/README.md" >"$main_dir/README.md"
-fi
 
 # 两个 aproxy 主包都携带同一份文档。这里有发布凭据，不执行下载来的程序；
 # 用相同输入重打总包，与只读发布任务已核验的产物逐字节比较。
-if [ "$GROUP" != "format" ]; then
+if [ "$BIN_NAME" = "aproxy" ]; then
+  sed "1s|.*|# ${PKG_SCOPE}|" "npm/aproxy/README.md" >"$main_dir/README.md"
   if [ -n "${RELEASE_TAG:-}" ] && [ ! -f "$ASSET_DIR/aproxy-skills.zip" ]; then
     gh release download "$RELEASE_TAG" -R MoYeRanqianzhi/aProxy -p aproxy-skills.zip -D "$ASSET_DIR"
   fi
   python3 .github/scripts/package-skills.py "$VERSION" "$main_dir/skills" --verified-archive "$ASSET_DIR/aproxy-skills.zip"
+elif [ "$GROUP" = "tui" ]; then
+  cp aproxy-tui/README.md "$main_dir/README.md"
 fi
 
 opt_deps=""
@@ -223,6 +250,8 @@ done
 files_json='"bin/", "README.md", "skills/"'
 if [ "$GROUP" = "format" ]; then
   files_json='"bin/"'
+elif [ "$GROUP" = "tui" ]; then
+  files_json='"bin/aproxy-tui.js", "README.md"'
 fi
 
 cat >"$main_dir/package.json" <<EOF
@@ -253,7 +282,17 @@ echo "   组包 ${main_dir}"
 # ---- 发布：平台包全部就位后才发主包（optionalDependencies 指向的版本须已存在）----
 if [ -n "${NPM_TOKEN:-}" ]; then
   echo "== 使用 NPM_TOKEN 认证（trusted publishing 绑定前的首发路径）"
-  printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" >>"$HOME/.npmrc"
+  # npm 自行从本次进程环境展开占位符；不把令牌写入用户的长期配置或命令行。
+  auth_config=$(mktemp)
+  trap 'rm -f "$auth_config"' EXIT
+  printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' >"$auth_config"
+  # Windows 上的 npm 由原生 Node 读取配置文件，不能把 MSYS 的 /tmp 路径原样传给它。
+  if command -v cygpath >/dev/null; then
+    NPM_CONFIG_USERCONFIG=$(cygpath -w "$auth_config")
+  else
+    NPM_CONFIG_USERCONFIG="$auth_config"
+  fi
+  export NPM_CONFIG_USERCONFIG
 fi
 
 DIST_TAG=$(npm_dist_tag "$VERSION")

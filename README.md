@@ -457,7 +457,7 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 
 重试规则只处理已经判为失败的响应，按顺序取第一条满足全部条件的规则。`body` 不会把正常回答里的关键词当成错误。
 需要匹配正文时，若原始体或解码后超过 8 MiB、编码损坏、无法读全或不是 UTF-8，就不套用后面的宽规则，以免跳过可能的豁免。
-`body` 是开发版新增项；aProxy 0.2.0、0.2.1-alpha.1 和 `aproxy-format` 0.2.0 的离线 `check`、`try` 会拒绝含它的配置。
+`body` 从 0.2.1-alpha.2 起可用；aProxy 0.2.0、0.2.1-alpha.1 和 `aproxy-format` 0.2.0 的离线 `check`、`try` 会拒绝含它的配置。
 
 运行数据在 `~/.aproxy/`：`run/`（实例记录 `<端口>.instance.json`、期望状态记录 `<端口>.restore.json`、看护者记录 `watchdog.json`；启动瞬间还有短暂存在的拉起规格交接文件）、`logs/`（守护日志，按启动随机命名、自动清理与轮转，地址经 IPC 向实例询问；可用 `log_file` 自定义去向）、
 `spool/<pid>-<短哈希>/`（磁盘缓存临时文件，每个实例进程一个目录；实例停止时删掉，崩溃留下的由下一个启动的实例或看门狗清理）、
@@ -477,7 +477,7 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 
 ### 启动插件与 aproxy-tui
 
-在支持 `aproxy plugin --help` 的版本上，用 `[[plugin]]` 为单份配置启用插件。终端看板[单独安装](aproxy-tui/README.md)，不会随主程序升级。运行 `aproxy-tui --version` 核对插件版本。也可从本仓库一起构建：
+从 aProxy 0.2.1-alpha.2 起，用 `[[plugin]]` 为单份配置启用插件。先用 `aproxy plugin --help` 确认宿主支持，再[单独安装终端看板](aproxy-tui/README.md)，它不会随主程序升级。运行 `aproxy-tui --version` 核对插件版本。也可从本仓库一起构建：
 
 ```sh
 cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins

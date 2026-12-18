@@ -737,7 +737,7 @@ The first rule whose conditions all match wins. Rules apply only to responses al
 failures: `body` never turns a successful answer into an error. When a rule needs the body, both the
 original and decoded bytes must fit in 8 MiB. If either exceeds the limit or aProxy cannot read the
 complete UTF-8 text, it leaves the attempt uncapped rather than risk skipping an exemption and
-applying a broader rule. `body` is new in development builds. aProxy 0.2.0,
+applying a broader rule. `body` is available from 0.2.1-alpha.2. aProxy 0.2.0,
 0.2.1-alpha.1 and the offline `check` and `try` tools in `aproxy-format` 0.2.0 reject it.
 
 Runtime data lives in `~/.aproxy/`: `run/` (instance records `<port>.instance.json`, desired-state
@@ -801,7 +801,7 @@ the **first** attempt:
 
 ### Startup plugins and aproxy-tui
 
-On a build with `aproxy plugin --help`, add `[[plugin]]` to the individual configurations you want
+Check `aproxy plugin --help` (aProxy 0.2.1-alpha.2 or later). Add `[[plugin]]` to the individual configurations you want
 to enroll. [Install the dashboard separately](aproxy-tui/README.md) and check its version with
 `aproxy-tui --version`. Upgrading the proxy does not upgrade the plugin. To build both from source:
 

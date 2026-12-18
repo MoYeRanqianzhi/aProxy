@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-const NAME: &str = "aproxy-tui";
+const NAME: &str = env!("CARGO_PKG_NAME");
 const LIMIT: u64 = 1024 * 1024;
 
 /// 本例只在固定的插件名下注册一个全局 `tui` 命令。不同实例只替换自己的端口槽，
@@ -218,7 +218,12 @@ fn run() -> io::Result<ExitCode> {
             // 插件独立于宿主发版。直接执行和注册后的 `aproxy tui` 都报告插件自身的版本，
             // 不访问 home 或启动采样，便于安装前对照下载的资产和协议握手中的身份。
             "-V" | "--version" => {
-                println!("{NAME} v{}", env!("CARGO_PKG_VERSION"));
+                // 交叉编译的二进制在构建机上不一定能运行，保留完整字面量供逐字节核对。
+                println!(concat!(
+                    env!("CARGO_PKG_NAME"),
+                    " v",
+                    env!("CARGO_PKG_VERSION")
+                ));
                 return Ok(ExitCode::SUCCESS);
             }
             "-h" | "--help" => {

@@ -756,7 +756,7 @@ rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC Pre
   后缀且 GitHub 未标 prerelease）中取 semver 最大，Pre 在全部版本中取最大。
   默认通道跟随当前运行版本（当前是预发布 → Pre，当前是正式版 → Stable），
   `--pre` 显式切到 Pre。通道内选版（`github::pick_latest`）：非 draft、tag 是
-  `v` + 项目版本号文法（`X.Y.Z` 或 `X.Y.Z-(alpha|beta|rc).N`——`format-v*` 与
+  `v` + 项目版本号文法（`X.Y.Z` 或 `X.Y.Z-(alpha|beta|rc).N`——`format-v*`、`tui-v*` 与
   `alpha.12t3` 这类历史测试 tag 都被排除，后者在 semver 里反而大于 alpha.17）、
   已含本平台 baseline 资产（先建 release 后传资产）。通道为空 = 保持现状，绝不
   跨通道偷装预发布；npm 兜底按 dist-tags（Stable 读 `latest` 且其为预发布时视为
@@ -1026,14 +1026,27 @@ Ubuntu 22.04 等系统启动即报 `GLIBC_2.39 not found`（alpha.17 实测如�
 （2.34）同样在构建后断言。这个数与 `scripts/install.sh`、`npm/aproxy/bin/aproxy.js` 判断
 「本机能不能跑带界面版」用的数必须一致。
 
+### 终端插件独立发布
+
+和 `format-v*` 一样，`tui-vX.Y.Z`（或带 `-alpha.N`、`-beta.N`、`-rc.N` 的标签）不进入
+主程序更新通道，也不占用 GitHub 的 Latest。[release-tui.yml](../.github/workflows/release-tui.yml)
+只对齐 `aproxy-tui` 的版本；主线对齐时只更新它对 `aproxy-ipc` 的精确依赖。先发布配套的 IPC，
+再打看板标签。测试阶段用 crates.io 上的依赖编译打包后的看板，避免工作区里的新字段掩盖版本差异。
+
+Windows、Linux 和 macOS 的无界面工作区测试及真实插件注册测试通过后，构建九个基线产物和三个
+x86-64-v3 产物。核对摘要并演练 npm 组包后才建立 GitHub Release。npm 与 crates.io 两个任务
+并行发布，可分别重跑。GitHub 的 `release` 环境需允许 `tui-v*` 标签；`aproxy-tui` crate、
+`@meowo/aproxy-tui` 及其九个平台包分别授权 `MoYeRanqianzhi/aProxy` 的 `release-tui.yml`、
+环境 `release`。首发时先由包所有者在注册表建立包及可信发布绑定，不把长期令牌保存在工作流中。
+
 ### npm dist-tag
 
 预发布（版本含 `-alpha`/`-beta`/`-rc`）发在 `next`，正式版发 `latest`
 （`npm/build-and-publish.sh` 的 `npm_dist_tag()` 与 `release.yml` 里 GitHub Release
 的 `prerelease` 判定是同一条规则，改一处必须同步另一处）。首个正式版发布后
 `npm i -g @meowo/aproxy` 只会装到正式版，预发布需显式 `@meowo/aproxy@next`。
-带界面与无界面各一组包（`@meowo/aproxy` 与 `@meowo/aproxy-headless`，各一个主包加 9 个
-平台包），dist-tag 规则相同。
+带界面、无界面、format 与 TUI 各一组包（`@meowo/aproxy`、`@meowo/aproxy-headless`、
+`@meowo/aproxy-format` 与 `@meowo/aproxy-tui`，各一个主包加 9 个平台包），dist-tag 规则相同。
 
 ## 版本路线
 

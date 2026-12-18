@@ -339,7 +339,7 @@ longer ones, such as long streams or requests waiting to retry.
   pre-release (e.g. an alpha) the default is already the pre-release channel;
   `--pre` lets pre-releases compete explicitly. Only `vX.Y.Z` /
   `vX.Y.Z-(alpha|beta|rc).N` are considered, compared by version number rather
-  than creation time; `format-v*` and historical test tags are ignored. When
+  than creation time; `format-v*`, `tui-v*` and historical test tags are ignored. When
   the channel has nothing newer you get "already up to date" or "no version
   available" and nothing changes — it never switches channels silently. An
   explicit version (`aproxy install 0.2.0`) ignores the channel; a target below

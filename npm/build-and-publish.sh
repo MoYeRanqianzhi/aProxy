@@ -12,7 +12,7 @@
 #   headless  @meowo/aproxy-headless：无界面的 aproxy（资产 aproxy-headless-<target>），给服务器
 #             与缺 WebKitGTK 的 Linux。两组的主包都提供 aproxy 命令，只能装其中一个
 #   format    @meowo/aproxy-format：官方示例 format 二进制（独立发版链 release-format.yml）
-#   tui       @meowo/aproxy-tui：终端看板插件（独立版本，取 tui-v* 的二进制）
+#   tui       @meowo/aproxy-tui：终端看板插件（独立发版链 release-tui.yml）
 #
 # 用法：
 #   CI 模式（build 矩阵 artifact 已合并到 ./artifacts/，版本取 tag，或 RELEASE_VERSION）：
@@ -37,10 +37,10 @@
 
 set -euo pipefail
 
-# npm dist-tag 选择。与 .github/workflows/release.yml、release-format.yml 中
+# npm dist-tag 选择。与 .github/workflows/release.yml、release-format.yml、release-tui.yml 中
 # softprops/action-gh-release 的 prerelease 表达式是同一条规则：tag 含
 # -alpha/-beta/-rc 即预发布（GitHub 标 prerelease ↔ npm 发 next），否则为
-# 稳定版（GitHub 可成为 Latest ↔ npm 发 latest）。改动任一处必须同步其余两处。
+# 稳定版（npm 发 latest；GitHub 仅主程序可成为 Latest）。改动任一处必须同步其余各处。
 # GitHub 表达式的 contains() 不区分大小写，这里先转小写再匹配，保持一致。
 # 无论哪种都显式传 --tag：npm 11 对预发布版本不给 --tag 会直接拒发。
 npm_dist_tag() {

@@ -23,6 +23,8 @@ pub(super) enum InboundRejection {
     Host(String),
     /// Origin 不在白名单（值为请求的 Origin，已截断）
     Origin(String),
+    /// 浏览器从其他源或站点发送请求，却没有 Origin 可供检查。
+    CrossSite(String),
 }
 
 /// 回环名单：Host 校验生效时恒放行。这三者只能指向本机，攻击者的域名无论
@@ -116,7 +118,7 @@ impl InboundPolicy {
             for v in headers.get_all(http::header::HOST) {
                 match v.to_str() {
                     Ok(s) => values.push(s),
-                    Err(_) => return Some(InboundRejection::Host("<非 ASCII>".to_string())),
+                    Err(_) => return Some(InboundRejection::Host("<non-ASCII>".to_string())),
                 }
             }
             let authority = uri.authority().map(|a| a.as_str());
@@ -132,9 +134,20 @@ impl InboundPolicy {
             }
         }
         if let Some(allowed) = &self.origins {
+            // 浏览器的 no-cors GET/HEAD 可以不带 Origin；只有 Fetch Metadata 指出跨源时拒绝。
+            // 没有 Fetch Metadata 的 CLI / SDK 请求仍按原规则放行。
+            if !headers.contains_key(http::header::ORIGIN)
+                && let Some(site) = headers
+                    .get_all("sec-fetch-site")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .find(|s| matches!(*s, "cross-site" | "same-site"))
+            {
+                return Some(InboundRejection::CrossSite(site.into()));
+            }
             for v in headers.get_all(http::header::ORIGIN) {
                 let Ok(s) = v.to_str() else {
-                    return Some(InboundRejection::Origin("<非 ASCII>".to_string()));
+                    return Some(InboundRejection::Origin("<non-ASCII>".to_string()));
                 };
                 if !allowed.contains(&normalize_origin(s)) {
                     return Some(InboundRejection::Origin(truncate_for_display(s)));
@@ -156,12 +169,16 @@ pub(super) fn inbound_rejection_response(
     let path = aproxy_ipc::redact::url(uri.path_and_query().map_or("/", |pq| pq.as_str()));
     let terminal = match &rejection {
         InboundRejection::Host(host) => {
-            tracing::warn!(code = %"inbound_host_rejected", request_id = %trace.request_id, method = %method, path = %path, host = %host, "入站请求被拒绝：Host 不在 allowed_hosts 白名单（未转发上游）");
+            tracing::warn!(code = %"inbound_host_rejected", request_id = %trace.request_id, method = %method, path = %path, host = %host, "Inbound request rejected: Host is not in allowed_hosts; request was not forwarded");
             Terminal::inbound_host_rejected(host)
         }
         InboundRejection::Origin(origin) => {
-            tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, origin = %origin, "入站请求被拒绝：Origin 不在 allowed_origins 白名单（未转发上游）");
+            tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, origin = %origin, "Inbound request rejected: Origin is not in allowed_origins; request was not forwarded");
             Terminal::inbound_origin_rejected(origin)
+        }
+        InboundRejection::CrossSite(site) => {
+            tracing::warn!(code = %"inbound_origin_rejected", request_id = %trace.request_id, method = %method, path = %path, sec_fetch_site = %site, "Inbound request rejected: a page on another site sent no Origin; request was not forwarded");
+            Terminal::inbound_cross_site(site)
         }
     };
     terminal.into_response(trace)

@@ -19,7 +19,7 @@ pub enum Matcher {
 /// 不把无效表达式（可能误填了凭据）原样写入诊断。
 fn read_regex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<regex::Regex, D::Error> {
     regex::Regex::new(&String::deserialize(d)?)
-        .map_err(|_| serde::de::Error::custom("模型正则无效"))
+        .map_err(|_| serde::de::Error::custom("invalid model regular expression"))
 }
 /// 渠道在同优先级内缺省占一份，最低优先级数字先尝试。
 fn unit_weight() -> u64 {
@@ -164,10 +164,7 @@ pub(super) fn safe_child_path(path: &[u8]) -> bool {
 fn preserved_path(raw: &str) -> Result<&str, Fault> {
     let path = raw.split_once('?').map_or(raw, |(p, _)| p);
     if !path.starts_with('/') || !safe_child_path(path.as_bytes()) {
-        return Err(Fault::new(
-            "保留的客户端路径包含无效路径段",
-            "invalid preserved client path segment",
-        ));
+        return Err(Fault::Path);
     }
     Ok(path)
 }
@@ -229,11 +226,11 @@ impl Route {
         Ok(())
     }
     /// 在握手之前发现重复标识、非法 URL 和无效头名。
-    pub fn load(path: config::Source<'_>) -> Result<Self, &'static str> {
+    pub fn load(path: config::Source<'_>) -> Result<Self, config::LoadIssue> {
         let mut cfg: Self = config::load(path)?;
         let mut ids = std::collections::HashSet::new();
         if cfg.channel.is_empty() {
-            return Err("至少需要一个渠道");
+            return Err("at least one channel is required".into());
         }
         // 未匹配别名时编码 null；预先取最长的别名，不必逐项枚举渠道与别名的笛卡尔积。
         let alias_bytes = cfg
@@ -250,21 +247,23 @@ impl Route {
             .any(|r| r.model.is_empty() || !models.insert(&r.model) || !valid_leaves(&r.overrides))
             || cfg.channel.iter().any(|c| !valid_leaves(&c.overrides))
         {
-            return Err("模型规则重复、为空或覆盖项无效");
+            return Err("duplicate or empty model rule, or invalid override".into());
         }
         for c in &cfg.channel {
             if c.weight == 0 {
-                return Err("渠道权重须为正数");
+                return Err("channel weight must be positive".into());
             }
             if config::state_string_bytes(&c.id) + alias_bytes + 24 > config::STATE_BYTES {
-                return Err("渠道标识与别名生成的状态超过 64 KiB");
+                return Err(
+                    "state generated from channel identifiers and aliases exceeds 64 KiB".into(),
+                );
             }
             config::endpoint(&c.url)?;
             if c.id.is_empty() || !ids.insert(&c.id) {
-                return Err("渠道标识为空或重复");
+                return Err("empty or duplicate channel identifier".into());
             }
             if let Some(name) = &c.credential_env {
-                config::credential_name(name).map_err(|fault| fault.local)?;
+                config::credential_name(name).map_err(|fault| fault.wire())?;
             }
             if let Some(h) = &c.auth_header {
                 config::credential_header(h)?;
@@ -289,7 +288,9 @@ impl Route {
         let mut wire = w::Overrides::new();
         for (name, v) in entries {
             if self.offered.contains(name) {
-                let (group, leaf) = name.split_once('.').expect("加载时校验叶键");
+                let (group, leaf) = name
+                    .split_once('.')
+                    .expect("leaf keys were validated during loading");
                 wire.entry(group).or_insert_with(|| serde_json::json!({}))[leaf] = v.clone();
             }
         }
@@ -320,7 +321,7 @@ impl Route {
                 crate::selection::preferred(b"route", ticket, group.iter().copied(), |c| {
                     (&c.id, c.weight)
                 })
-                .expect("组非空");
+                .expect("group is nonempty");
             let first = group.iter().position(|c| c.id == selected.id).unwrap();
             group[..=first].rotate_right(1);
         }
@@ -338,10 +339,8 @@ impl Route {
     ) -> Result<(), Fault> {
         let mut body: serde_json::Value =
             serde_json::from_slice(m.request.body.as_bytes().unwrap_or_default())
-                .map_err(|_| Fault::new("请求体不是 JSON", "request body is not valid JSON"))?;
-        let original = body["model"]
-            .as_str()
-            .ok_or(Fault::new("请求体缺少 model", "request body has no model"))?;
+                .map_err(|_| Fault::RequestJson)?;
+        let original = body["model"].as_str().ok_or(Fault::MissingModel)?;
         let model = self
             .aliases
             .get(original)
@@ -361,14 +360,9 @@ impl Route {
             .unwrap_or_else(rand::random);
         let channel = self
             .choose(model, ticket, prior.as_ref().map(|p| p.0.as_str()))
-            .ok_or(Fault::new(
-                "模型未命中任何渠道",
-                "no channel matches the model",
-            ))?;
-        let mut url =
-            config::endpoint(&channel.url).map_err(|e| Fault::new(e, "invalid channel URL"))?;
-        let incoming =
-            config::endpoint(&m.request.url).map_err(|e| Fault::new(e, "invalid upstream URL"))?;
+            .ok_or(Fault::NoChannel)?;
+        let mut url = config::endpoint(&channel.url).map_err(|_| Fault::ChannelUrl)?;
+        let incoming = config::endpoint(&m.request.url).map_err(|_| Fault::UpstreamUrl)?;
         if channel.preserve_path {
             url.set_path(&format!(
                 "{}{}",
@@ -520,7 +514,7 @@ mod tests {
             "/%E7%A7%9F%E6%88%B7",
         ] {
             assert_eq!(
-                preserved_path(&format!("{path}?q=..")).map_err(|e| e.wire),
+                preserved_path(&format!("{path}?q=..")).map_err(|e| e.wire()),
                 Ok(path)
             );
         }

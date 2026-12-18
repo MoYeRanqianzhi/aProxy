@@ -6,6 +6,7 @@ use aproxy_ipc::{
     wire::{Part, ReadOp},
 };
 use axum::{Router, routing::post};
+use common::ReportExit as _;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -19,7 +20,10 @@ async fn view_matches_instance_history_and_plain_logs() {
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            Router::new().route("/v1/messages", post(|| async { "local reply" })),
+            Router::new().route(
+                "/test-only-known-key/v1/messages",
+                post(|| async { "local reply" }),
+            ),
         )
         .await
         .unwrap()
@@ -29,7 +33,7 @@ async fn view_matches_instance_history_and_plain_logs() {
     std::fs::write(
         &cfg,
         format!(
-            "listen_addr = \"127.0.0.1:0\"\nbase_url = \"http://{upstream}\"\napi_key = \"{KEY}\"\n"
+            "listen_addr = \"127.0.0.1:0\"\nbase_url = \"http://{upstream}/{KEY}\"\napi_key = \"{KEY}\"\n"
         ),
     )
     .unwrap();
@@ -39,11 +43,19 @@ async fn view_matches_instance_history_and_plain_logs() {
         .args(["start", "--json", "--config"])
         .arg(cfg)
         .output()
+        .report_exit()
         .unwrap();
     assert!(start.status.success(), "{:?}", start);
     let doc: Value = serde_json::from_slice(&start.stdout).unwrap();
     let port = u16::try_from(doc["port"].as_u64().unwrap()).unwrap();
     home.stop_on_drop(port);
+    let status = aproxy_ipc::client::ipc_ping_in(&home.path().join("run"), &port.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        status.instance.base_url,
+        format!("http://{upstream}/<secret>")
+    );
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("http://127.0.0.1:{port}/v1/messages");
     let send = || async {
@@ -61,35 +73,27 @@ async fn view_matches_instance_history_and_plain_logs() {
     };
     // 第一条在打开视图前就存在，另外两条从流来；不能只用订阅或只用启动时那一页。
     send().await;
-    let view = HomeView::open(home.path().into(), Duration::from_secs(1));
+    let view = HomeView::open(home.path().into(), Duration::from_secs(2));
     let mut changes = view.changes();
-    let key = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(i) = view
-                .instances()
-                .into_iter()
-                .find(|i| i.feed == Feed::Streaming)
-            {
-                break i.run.unwrap();
-            }
-            changes.recv().await.unwrap();
+    let key = loop {
+        if let Some(i) = view
+            .instances()
+            .into_iter()
+            .find(|i| i.feed == Feed::Streaming)
+        {
+            break i.run.unwrap();
         }
-    })
-    .await
-    .unwrap();
+        changes.recv().await.unwrap();
+    };
     send().await;
     send().await;
-    let rows = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let rows = view.requests(&key);
-            if rows.len() == 3 && rows.iter().all(|r| r.ended_at.is_some()) {
-                break rows;
-            }
-            changes.recv().await.unwrap();
+    let rows = loop {
+        let rows = view.requests(&key);
+        if rows.len() == 3 && rows.iter().all(|r| r.ended_at.is_some()) {
+            break rows;
         }
-    })
-    .await
-    .unwrap();
+        changes.recv().await.unwrap();
+    };
     assert_eq!(
         rows.iter().map(|r| r.request_seq).collect::<Vec<_>>(),
         [3, 2, 1]
@@ -110,6 +114,7 @@ async fn view_matches_instance_history_and_plain_logs() {
         .cmd()
         .args(["logs", &port.to_string()])
         .output()
+        .report_exit()
         .unwrap();
     assert!(logs.status.success(), "{logs:?}");
     let log = String::from_utf8(logs.stdout).unwrap();

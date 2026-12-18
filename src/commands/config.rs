@@ -1,20 +1,26 @@
-//! `aproxy config show|get|set|unset`：查看与修改一份 config.toml。
+//! `aproxy config check|show|get|set|unset`：检查、查看与修改一份 config.toml。
 //!
 //! 读出口不给密钥的明文：`--json` 里密钥是占位对象 `{"secret":true}`，给人看的输出里是
 //! `<secret>`；URL 里的口令打码。
 
+use super::config_text as text;
+use aproxy_ipc::i18n::current;
+
 use std::path::{Path, PathBuf};
 
-use aproxy::cli::{ConfigArgs, ConfigCmd};
+use aproxy::cli::{ConfigArgs, ConfigChain, ConfigCmd};
 use aproxy::config::edit::{Change, EditError};
 use aproxy::config::{self, Source, view};
 use aproxy::settings;
-use aproxy_ipc::code::{EXIT_CONFIG, EXIT_FAILED};
+use aproxy_ipc::code::EXIT_CONFIG;
 use serde_json::{Value, json};
 
 use super::print_doc;
 
 use aproxy_ipc::redact::placeholder_text;
+
+mod chain;
+pub(crate) use chain::list_chains;
 
 /// 转换器 args 的展示打码：密钥旗标之后的值（或 `--flag=值` 的值）写成占位的文本形式；
 /// 其余参数走 URL 脱敏出口（参数里出现的 `user:pass@host`、`?key=` 一并遮掉，普通参数原样）。
@@ -48,21 +54,36 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
     let ConfigArgs { config, cmd } = args;
     // 给了 --config：别名优先；不是别名就当路径，文件可以还不存在（对一个新路径 set，就是
     // 在建一份新实例的配置）。没给：默认配置文件
-    let explicit = config.is_some();
     let json = match &cmd {
-        ConfigCmd::Show { json, .. }
+        ConfigCmd::Check { json }
+        | ConfigCmd::Show { json, .. }
         | ConfigCmd::Get { json, .. }
         | ConfigCmd::Set { json, .. }
         | ConfigCmd::Unset { json, .. } => *json,
     };
-    let path = match config.as_deref() {
-        Some(target) => settings::resolve_alias(target)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| settings::expand_path(target)),
-        None => super::require_cfg_path(super::resolve_cfg_path(None), json),
+    let (path, selection) = match config.as_deref() {
+        Some(target) => match settings::resolve_alias(target) {
+            Some(file) => (PathBuf::from(file), chain::Selection::Alias(target)),
+            None => (settings::expand_path(target), chain::Selection::Path),
+        },
+        None => {
+            let default = settings::load().default_config;
+            let path = super::require_cfg_path(super::default_cfg_path(default.as_deref()), json);
+            let selected = if default.is_some() {
+                chain::Selection::DefaultConfig
+            } else {
+                chain::Selection::Home
+            };
+            (path, selected)
+        }
     };
     match cmd {
-        ConfigCmd::Show { effective, json } => show(&path, explicit, effective, json),
+        ConfigCmd::Check { json } => check(&path, config.is_some(), json),
+        ConfigCmd::Show {
+            effective,
+            chain,
+            json,
+        } => show(&path, selection, effective, chain.flatten(), json),
         ConfigCmd::Get { key, json } => get(&path, &key, json),
         ConfigCmd::Set { key, value, json } => {
             let value = parse_value(&key, &value, json);
@@ -73,19 +94,26 @@ pub(crate) async fn handle_config_cmd(args: ConfigArgs) {
 }
 
 /// 整条命令失败（见 [`super::Failure`]）。
-fn fail(json: bool, code: &'static str, message: String, details: Value) -> ! {
-    super::Failure::new(code, message, details).exit(json)
+fn fail(
+    json: bool,
+    code: &'static str,
+    message: impl Fn(aproxy_ipc::i18n::Lang) -> String,
+    details: Value,
+) -> ! {
+    super::Failure::rendered(code, message, details).exit(json)
 }
 
 /// 读配置文件的文本；不存在时是 None。读不出来（权限、不是 UTF-8）时失败退出。
-fn read_text(path: &Path) -> Option<String> {
+fn read_text(path: &Path, json: bool) -> Option<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            eprintln!("读取配置文件失败: {e}\n文件: {}", path.display());
-            crate::util::exit(1)
-        }
+        Err(e) => fail(
+            json,
+            "command_failed",
+            |lang| text::read(lang, &e, path.display()),
+            json!({}),
+        ),
     }
 }
 
@@ -94,20 +122,27 @@ fn global_defaults() -> config::resolve::Defaults {
 }
 
 /// 分层解析 `path` 处的配置（文件不存在时只剩全局默认与内置默认两层）。
-fn resolve(path: &Path) -> config::Resolved {
+fn resolve(path: &Path, json: bool) -> config::Resolved {
     match config::resolve(path, &config::Overrides::default(), &global_defaults()) {
         Ok(resolved) => resolved,
-        Err(e) => {
-            eprintln!("读取配置文件失败: {e}\n文件: {}", path.display());
-            crate::util::exit(1)
-        }
+        Err(e) => fail(
+            json,
+            "command_failed",
+            |lang| text::read(lang, &e, path.display()),
+            json!({}),
+        ),
     }
 }
 
-/// `config show`：文件里写了的值；`--effective` 时是生效的值、各自的来源与没有继承的凭据。
-/// 文件有 error 级诊断时照样显示，然后以 3 退出。
-fn show(path: &Path, explicit: bool, effective: bool, json: bool) {
-    let text = read_text(path);
+/// 检查和展示都从同一次文件读取中取得分层值与诊断。没有启动参数的情况下，
+/// 这里与 start 共用配置解析器，不做端口预检或启动时的外部程序握手。
+fn read_view(
+    path: &Path,
+    explicit: bool,
+    trace_layers: bool,
+    json: bool,
+) -> (Option<String>, config::Resolved, config::resolve::FileTrace) {
+    let text = read_text(path, json);
     // 显式 --config 指向的文件不存在时，展示的只会是默认值（抬头却是用户给的路径）——纯粹
     // 的排障误导，报错而不是照样显示。默认路径豁免：还没有 config.toml 是首次配置之前的
     // 正常状态
@@ -115,11 +150,72 @@ fn show(path: &Path, explicit: bool, effective: bool, json: bool) {
         fail(
             json,
             "target_not_found",
-            format!("指定的配置文件不存在: {}", path.display()),
+            |lang| text::specified_missing(lang, path.display()),
             json!({"target": path.display().to_string()}),
         );
     }
-    let resolved = resolve(path);
+    let (mut resolved, trace) =
+        config::resolve::resolve_file_view(text.as_deref(), path, &global_defaults(), trace_layers);
+    aproxy::migrate::Kind::Config.append_hint(path, explicit, &mut resolved.diagnostics);
+    (text, resolved, trace)
+}
+
+/// 检查只给结论和定位，不回显配置内容。即使配置无效，机器调用者也能拿到全部诊断。
+fn check(path: &Path, explicit: bool, json: bool) {
+    let (_, resolved, _) = read_view(path, explicit, false, json);
+    if json {
+        print_doc(json!({
+            "file": path.display().to_string(), "valid": resolved.is_valid(),
+            "diagnostics": resolved.diagnostics,
+            "not_checked": ["port_availability", "external_programs", "upstream_connectivity"]
+        }));
+    } else {
+        println!("{}", text::file(current(), path.display()));
+        if resolved.is_valid() {
+            println!("{}", text::checked(current()));
+        }
+    }
+    show_diagnostics(&resolved);
+}
+
+/// `config show`：文件里写了的值；`--effective` 时是生效的值、各自的来源与没有继承的凭据。
+/// 文件有 error 级诊断时照样显示，然后以 3 退出。
+fn show(
+    path: &Path,
+    selection: chain::Selection<'_>,
+    effective: bool,
+    chain: Option<ConfigChain>,
+    json: bool,
+) {
+    let explicit = matches!(
+        selection,
+        chain::Selection::Alias(_) | chain::Selection::Path
+    );
+    let (text, resolved, trace) = read_view(
+        path,
+        explicit,
+        matches!(chain, Some(ConfigChain::Overrides | ConfigChain::Network)),
+        json,
+    );
+    if let Some(chain) = chain {
+        match chain {
+            ConfigChain::Overrides => chain::overrides(
+                path,
+                &resolved,
+                trace,
+                text.as_deref().and_then(view::file_value).as_ref(),
+                json,
+            ),
+            ConfigChain::Formats => chain::formats(path, &resolved, json),
+            ConfigChain::Source => chain::source(path, &resolved, selection, text.is_some(), json),
+            ConfigChain::Programs => chain::programs(path, &resolved, json),
+            ConfigChain::Spec => chain::spec(path, &resolved, text.is_some(), json),
+            ConfigChain::Network => chain::network(path, &resolved, trace, json),
+            ConfigChain::Headers => chain::headers(path, &resolved, json),
+            ConfigChain::Retry => chain::retry(path, &resolved, json),
+        }
+        return show_diagnostics(&resolved);
+    }
     let file_values = text.as_deref().and_then(view::file_value);
     let values = view::redacted(if effective {
         view::effective_value(&resolved, file_values.as_ref())
@@ -143,40 +239,58 @@ fn show(path: &Path, explicit: bool, effective: bool, json: bool) {
         // 全局默认里没有继承的凭据：列出来，不然用户只会看到上游回 401
         if !resolved.withheld.is_empty() {
             println!();
-            println!("全局默认里的这些凭据没有继承（它们属于另一个目标）:");
+            println!("{}", text::withheld(current()));
             for item in &resolved.withheld {
                 println!(
-                    "  {}  默认值属于 {}，这份配置指向 {}",
-                    item.key,
-                    item.default_target,
-                    if item.target.is_empty() {
-                        "(未设置)"
-                    } else {
-                        item.target.as_str()
-                    }
+                    "{}",
+                    text::targets(
+                        current(),
+                        &item.key,
+                        &item.default_target,
+                        if item.target.is_empty() {
+                            text::unset(current())
+                        } else {
+                            &item.target
+                        }
+                    )
                 );
             }
         }
     } else {
         println!("# {}", path.display());
         if text.is_none() {
-            eprintln!("配置文件还不存在；用 aproxy config set <键> <值> 写入第一个键时创建。");
+            eprintln!("{}", text::create(current()));
         }
         print!("{}", view::to_document(&view::for_display(values)));
     }
 
-    for d in resolved.diagnostics.iter().filter(|d| !d.is_error()) {
-        eprintln!("警告: {}", aproxy::ops::start::render_diagnostic(d));
+    show_diagnostics(&resolved);
+}
+
+/// 展示的是哪条链不改变同一份配置的诊断或退出码。
+fn show_diagnostics(resolved: &config::Resolved) {
+    for d in resolved
+        .diagnostics
+        .iter()
+        .filter(|d| !d.is_error() && d.code != "config_legacy_shape")
+    {
+        eprintln!(
+            "{}",
+            text::warning(
+                current(),
+                &aproxy::ops::start::render_diagnostic(d, current())
+            )
+        );
     }
     if !resolved.is_valid() {
         // 这份配置现在启动不了
         eprintln!();
-        eprintln!("这份配置有错误，现在不能用来启动:");
+        eprintln!("{}", text::invalid(current()));
         let errors: Vec<_> = resolved.errors().cloned().collect();
         print_diagnostics(&errors);
         if resolved.config.base_url.is_empty() {
             eprintln!();
-            eprintln!("提示: base_url 为空，请设置:");
+            eprintln!("{}", text::base_url(current()));
             eprintln!("  aproxy config set base_url https://api.anthropic.com");
         }
         let unknown: Vec<&str> = errors
@@ -184,9 +298,15 @@ fn show(path: &Path, explicit: bool, effective: bool, json: bool) {
             .filter(|d| d.code == "config_unknown_key")
             .filter_map(|d| d.key.as_deref())
             .collect();
-        if !unknown.is_empty() {
+        if let Some(hint) = resolved
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "config_legacy_shape")
+        {
+            eprintln!("{}", hint.message.render(current()));
+        } else if !unknown.is_empty() {
             eprintln!();
-            eprintln!("不认识的键可以这样删除:");
+            eprintln!("{}", text::unknown_keys(current()));
             for key in unknown {
                 eprintln!("  aproxy config unset '{key}'");
             }
@@ -206,16 +326,14 @@ fn require_known_key(key: &str, json: bool) -> view::KeyKind {
         fail(
             json,
             "usage",
-            format!(
-                "键路径写法不对: {key}（点号分隔，例如 timeouts.connect_secs、extra_headers.\"x-foo\"；数组表只能整体读写）"
-            ),
+            |lang| text::bad_key(lang, key),
             json!({"reason": "bad_key_path"}),
         );
     }
     fail(
         json,
         "config_unknown_key",
-        format!("不认识的键: {key}（aproxy config show --effective 列出全部的键）"),
+        |lang| text::unknown(lang, key),
         json!({"key": key}),
     )
 }
@@ -223,24 +341,24 @@ fn require_known_key(key: &str, json: bool) -> view::KeyKind {
 /// `config get`：一个键的生效值，与它来自哪一层。密钥给的是占位。
 fn get(path: &Path, key: &str, json: bool) {
     require_known_key(key, json);
-    let Some(text) = read_text(path) else {
+    let Some(text) = read_text(path, json) else {
         fail(
             json,
             "target_not_found",
-            format!("配置文件不存在: {}", path.display()),
+            |lang| super::missing_config(lang, path),
             json!({"target": path.display().to_string()}),
         );
     };
-    let resolved = resolve(path);
+    let resolved = resolve(path, json);
     let Some(file_values) = view::file_value(&text) else {
         // 语法错误：文件里的值一个都读不出来，给出的只会是默认值
         let errors: Vec<_> = resolved.errors().cloned().collect();
-        eprintln!("配置文件有语法错误:");
+        eprintln!("{}", text::syntax(current()));
         print_diagnostics(&errors);
         fail(
             json,
             "config_invalid",
-            format!("读不出 {key}：先修复 {}", path.display()),
+            |lang| text::cannot_get(lang, key, path.display()),
             json!({"diagnostics": errors}),
         );
     };
@@ -275,9 +393,9 @@ fn get(path: &Path, key: &str, json: bool) {
     {
         Some(value) => {
             println!("{value}");
-            eprintln!("（{}）", source_label(source.copied()));
+            eprintln!("{}", text::origin(current(), source_label(source.copied())));
         }
-        None => eprintln!("(未设置)"),
+        None => eprintln!("{}", text::unset(current())),
     }
 }
 
@@ -289,10 +407,7 @@ fn get(path: &Path, key: &str, json: bool) {
 fn parse_value(key: &str, raw: &str, json: bool) -> toml_edit::Value {
     let kind = require_known_key(key, json);
     let raw = if raw == "-" {
-        crate::util::read_secret_line().unwrap_or_else(|e| {
-            eprintln!("{e}");
-            crate::util::exit(1)
-        })
+        crate::util::read_secret_line().unwrap_or_else(|e| e.exit(json))
     } else {
         raw.to_string()
     };
@@ -301,9 +416,7 @@ fn parse_value(key: &str, raw: &str, json: bool) -> toml_edit::Value {
         Err(e) => fail(
             json,
             "usage",
-            format!(
-                "{key} 的值要写成 TOML（例如 true、30、\"text\"、[\"a\"]、{{ k = 1 }}），解析失败: {e}"
-            ),
+            |lang| text::not_toml(lang, key, &e),
             json!({"reason": "bad_value"}),
         ),
     }
@@ -329,7 +442,7 @@ fn value_from_text(kind: view::KeyKind, raw: &str) -> Result<toml_edit::Value, S
 /// 会引入新错误的改动不写入；文件里原有的、与这次改动无关的错误不挡路，可以逐项修。
 async fn write(path: &Path, change: Change, json: bool) {
     let key = match &change {
-        Change::Set { key, .. } | Change::Unset { key } => key.clone(),
+        Change::Set { key, .. } | Change::Tables { key, .. } | Change::Unset { key } => key.clone(),
     };
     let applied = match config::edit::apply(
         path,
@@ -341,18 +454,16 @@ async fn write(path: &Path, change: Change, json: bool) {
         Err(EditError::BadKey(key)) => fail(
             json,
             "usage",
-            format!(
-                "键路径写法不对: {key}（点号分隔，例如 timeouts.connect_secs、extra_headers.\"x-foo\"；数组表只能整体读写）"
-            ),
+            |lang| text::bad_key(lang, key.as_ref()),
             json!({"reason": "bad_key_path"}),
         ),
         Err(EditError::Syntax(diagnostics)) => {
-            eprintln!("现有配置文件有语法错误，没有修改:");
+            eprintln!("{}", text::not_modified(current()));
             print_diagnostics(&diagnostics);
             fail(
                 json,
                 "config_invalid",
-                format!("先修复或删除 {}", path.display()),
+                |lang| text::repair(lang, path.display()),
                 json!({"diagnostics": diagnostics}),
             )
         }
@@ -361,29 +472,28 @@ async fn write(path: &Path, change: Change, json: bool) {
             fail(
                 json,
                 "config_invalid",
-                "这次修改会让配置无效，没有保存".to_string(),
+                |lang| text::refused(lang).to_string(),
                 json!({"diagnostics": diagnostics}),
             )
         }
         Err(EditError::Conflict) => fail(
             json,
             "write_conflict",
-            format!(
-                "配置文件一直在被别的程序修改，没有保存（关掉正在编辑它的程序后重试）: {}",
-                path.display()
-            ),
+            |lang| text::conflict(lang, path.display()),
             json!({"file": path.display().to_string()}),
         ),
         Err(EditError::LockBusy) => fail(
             json,
             "write_conflict",
-            "另一个 aproxy 正在写配置，等了 10 秒仍未结束，没有保存（稍后重试）".to_string(),
+            |lang| settings::describe_edit_error(&EditError::LockBusy, path, lang),
             json!({"file": path.display().to_string()}),
         ),
-        Err(EditError::Io(e)) => {
-            eprintln!("保存配置失败: {e}");
-            crate::util::exit(EXIT_FAILED as i32)
-        }
+        Err(EditError::Io(e)) => fail(
+            json,
+            "command_failed",
+            |lang| text::save_error(lang, &e),
+            json!({}),
+        ),
     };
 
     // 用着这份配置的运行中的实例：它们读的是启动时的配置，要重启才用上这次改动
@@ -409,12 +519,12 @@ async fn write(path: &Path, change: Change, json: bool) {
         return;
     }
     if applied.changed {
-        println!("已保存到 {}", applied.file.display());
+        println!("{}", text::saved(current(), applied.file.display()));
     } else {
-        println!("没有变化: {}", applied.file.display());
+        println!("{}", text::unchanged(current(), applied.file.display()));
     }
     if !ports.is_empty() {
-        eprintln!("运行中的实例要重启才用上这次改动:");
+        eprintln!("{}", text::restart(current()));
         for port in ports {
             eprintln!("  aproxy restart {port}");
         }
@@ -450,19 +560,19 @@ async fn instances_using(written: &Path, given: &Path) -> Vec<u16> {
 /// 逐条打印诊断（stderr）：`文件:行:列: 键: 说明 [码]`。
 fn print_diagnostics(diagnostics: &[aproxy_ipc::diag::Diagnostic]) {
     for d in diagnostics {
-        eprintln!("  {}", aproxy::ops::start::render_diagnostic(d));
+        eprintln!("  {}", aproxy::ops::start::render_diagnostic(d, current()));
     }
 }
 
-/// 来源的中文说法（展示在每个值后面）。
+/// 来源的终端说法（展示在每个值后面）。
 fn source_label(source: Option<Source>) -> &'static str {
     match source {
-        Some(Source::Override) => "命令行",
+        Some(Source::Override) => text::command_line(current()),
         Some(Source::Toml) => "config.toml",
-        Some(Source::Settings) => "settings.json 全局默认",
-        Some(Source::Env) => "环境变量",
-        Some(Source::Default) => "内置默认",
-        None => "未设置",
+        Some(Source::Settings) => text::global(current()),
+        Some(Source::Env) => text::environment(current()),
+        Some(Source::Default) => text::builtin(current()),
+        None => text::not_set(current()),
     }
 }
 
@@ -471,30 +581,35 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
     let cfg = &resolved.config;
     let line = |key: &str, value: String| {
         println!(
-            "{key:<26} = {value}  （{}）",
-            source_label(resolved.sources.get(key).copied())
+            "{}",
+            text::value(
+                current(),
+                key,
+                &value,
+                source_label(resolved.sources.get(key).copied())
+            )
         );
     };
     let quoted = |s: &str| format!("\"{s}\"");
-    let optional = |v: Option<String>| v.unwrap_or_else(|| "(未设置)".to_string());
+    let optional = |v: Option<String>| v.unwrap_or_else(|| text::unset(current()).to_string());
     // 0 在这几个键上有特别的含义，写在值后面
     let with_zero = |n: u64, zero: &str| {
         if n == 0 {
-            format!("0（{zero}）")
+            text::zero(current(), zero)
         } else {
             n.to_string()
         }
     };
     let list = |items: &[String], empty: &str| {
         if items.is_empty() {
-            format!("[]（{empty}）")
+            text::empty_list(current(), empty)
         } else {
             // 原样列出（不用 {:?}：Debug 会把正则里的 \? 写成 \\?，对照 toml 会被误导）
             format!("[{}]", items.join(", "))
         }
     };
 
-    println!("配置文件: {}", path.display());
+    println!("{}", text::file(current(), path.display()));
     line("base_url", quoted(&aproxy_ipc::redact::url(&cfg.base_url)));
     line("listen_addr", quoted(&cfg.listen_addr));
     line(
@@ -504,7 +619,7 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
     line(
         "delivery",
         if cfg.forward_only_enabled() {
-            "\"forward\"（边收边转：不缓冲、不重试）".to_string()
+            text::forward(current()).to_string()
         } else {
             "\"retry\"".to_string()
         },
@@ -513,60 +628,54 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
         "max_request_mb",
         with_zero(
             cfg.max_body_mb.unwrap_or(config::DEFAULT_MAX_BODY_MB),
-            "不设限",
+            text::unlimited(current()),
         ),
     );
-    line("max_response_mb", with_zero(cfg.spool_limit_mb, "不设限"));
+    line(
+        "max_response_mb",
+        with_zero(cfg.spool_limit_mb, text::unlimited(current())),
+    );
     line("disk_cache", cfg.disk_cache_enabled().to_string());
     line(
         "allowed_hosts",
-        list(
-            cfg.allowed_hosts(),
-            "内置默认：回环监听只放行 localhost / 127.0.0.1 / [::1]",
-        ),
+        list(cfg.allowed_hosts(), text::local_hosts(current())),
     );
     line(
         "allowed_origins",
-        list(
-            cfg.allowed_origins(),
-            "内置默认：拒绝一切携带 Origin 的浏览器请求",
-        ),
+        list(cfg.allowed_origins(), text::no_origins(current())),
     );
     line(
         "log_file",
         optional(cfg.log_file.clone())
             + if cfg.log_file.is_none() {
-                "（~/.aproxy/logs/ 下按启动随机命名，实际路径看 aproxy status）"
+                text::log_path(current())
             } else {
                 ""
             },
     );
     line(
         "timeouts.connect_secs",
-        with_zero(cfg.connect_timeout_secs, "不设限"),
+        with_zero(cfg.connect_timeout_secs, text::unlimited(current())),
     );
     line(
         "timeouts.first_byte_secs",
-        with_zero(cfg.first_byte_timeout_secs, "不设限"),
+        with_zero(cfg.first_byte_timeout_secs, text::unlimited(current())),
     );
     line(
         "timeouts.read_idle_secs",
-        with_zero(cfg.read_timeout_secs, "不设限"),
+        with_zero(cfg.read_timeout_secs, text::unlimited(current())),
     );
     line(
         "history.body_budget_mb",
-        with_zero(cfg.history_body_budget_mb, "不保留请求体与响应体"),
+        with_zero(cfg.history_body_budget_mb, text::no_bodies(current())),
     );
     line(
         "keepalive.interval_secs",
-        with_zero(cfg.keepalive_interval_secs, "保活关闭"),
+        with_zero(cfg.keepalive_interval_secs, text::no_keepalive(current())),
     );
     line(
         "keepalive.trigger",
-        format!(
-            "\"{}\"（accept=看 Accept 头 / body_stream=看请求体 stream:true / any=任一）",
-            cfg.keepalive_trigger().as_str()
-        ),
+        text::keepalive(current(), cfg.keepalive_trigger().as_str()),
     );
     // 心跳字节通常含换行：按字符串字面量形式（{:?}）打印，换行显示为 `\n`，与 toml 里的
     // 写法一一对应
@@ -576,31 +685,39 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
     );
     line(
         "retry.max_backoff_secs",
-        with_zero(cfg.max_retry_backoff_secs, "所有重试零延迟"),
+        with_zero(cfg.max_retry_backoff_secs, text::no_delay(current())),
     );
     line(
         "retry.rules",
         if cfg.retry_rules.is_empty() {
-            "[]（一切请求无限重试）".to_string()
+            text::no_rules(current()).to_string()
         } else {
-            format!("{} 条", cfg.retry_rules.len())
+            text::rules(current(), cfg.retry_rules.len())
         },
     );
     for (index, rule) in cfg.retry_rules.iter().enumerate() {
-        let path = rule.path.as_deref().unwrap_or("(任何路径)");
+        let path = rule.path.as_deref().unwrap_or(text::any_path(current()));
         let status = match &rule.status {
             Some(codes) => codes
                 .iter()
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
                 .join(","),
-            None => "(任何状态码)".to_string(),
+            None => text::any_status(current()).to_string(),
         };
         let limit = match rule.max_attempts {
-            0 => "不限（豁免）".to_string(),
-            n => format!("第 {n} 次失败后透传"),
+            0 => text::exempt(current()).to_string(),
+            n => text::after(current(), n),
         };
-        println!("  {}. path = {path}  status = {status}  {limit}", index + 1);
+        let body = rule
+            .body
+            .as_ref()
+            .map(|pattern| format!("  body = {}", json!(pattern)))
+            .unwrap_or_default();
+        println!(
+            "  {}. path = {path}  status = {status}{body}  {limit}",
+            index + 1
+        );
     }
 
     // 每条配置只展示一次，阶段顺序按文件列出；凭据不参与展示。
@@ -614,7 +731,7 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
             .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        println!("format \"{}\"（{stage} 阶段）:", t.name);
+        println!("{}", text::stage(current(), &t.name, &stage));
         println!("  command          = \"{}\"", t.command);
         if !t.args.is_empty() {
             // 多 key 轮换类 format 常把 key 直接写在 args 里
@@ -626,22 +743,28 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
         if !t.env.is_empty() {
             // 环境变量的值只写不读：只列名字
             let names: Vec<&str> = t.env.keys().map(String::as_str).collect();
-            println!("  env              = {}（值不显示）", names.join(", "));
+            println!("{}", text::env_names(current(), &names.join(", ")));
         }
         match t.process {
             config::file::Process::Spawn => {
-                println!("  process          = spawn（每条消息起一个进程）")
+                println!("{}", text::spawn(current()))
             }
             config::file::Process::Persistent => println!(
-                "  process          = persistent（进程池 pool_max={}，空闲 {}）",
-                t.pool_max,
-                match t.worker_idle_secs {
-                    0 => "永不回收".to_string(),
-                    secs => format!("{secs}s 后回收"),
-                }
+                "{}",
+                text::pool(
+                    current(),
+                    t.pool_max,
+                    &match t.worker_idle_secs {
+                        0 => text::never(current()).to_owned(),
+                        secs => text::reap(current(), secs),
+                    }
+                )
             ),
         }
-        println!("  timeout_secs     = {}", with_zero(t.timeout_secs, "不限"));
+        println!(
+            "  timeout_secs     = {}",
+            with_zero(t.timeout_secs, text::no_limit(current()))
+        );
     }
 
     line(
@@ -658,7 +781,7 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
         ("override_headers", &cfg.override_headers),
     ] {
         if headers.is_empty() {
-            println!("{table:<26} = (空)");
+            println!("{}", text::empty_table(current(), table));
             continue;
         }
         println!("{table}:");
@@ -675,7 +798,10 @@ fn print_effective(path: &Path, resolved: &config::Resolved) {
             } else {
                 quoted(&headers[name])
             };
-            println!("  {name} = {value}  （{}）", source_label(source));
+            println!(
+                "{}",
+                text::header(current(), name, &value, source_label(source))
+            );
         }
     }
 }

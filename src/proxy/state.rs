@@ -1,6 +1,15 @@
 //! 实例共享状态 AppState：配置、上游 client、转换器进程池、观测计数。
 
 use super::*;
+use axum::serve::{Listener, ListenerExt};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+    service::TowerToHyperService,
+};
+use std::net::SocketAddr;
+use tokio::net::{TcpListener, TcpStream};
 
 /// 共享状态
 #[derive(Clone)]
@@ -17,11 +26,11 @@ pub struct AppState {
     /// 磁盘缓存的 spool 临时目录；None = disk_cache 关闭（全程纯内存）。
     /// 生产路径 `~/.aproxy/spool/<pid>-<启动标记短哈希>/`，测试可经 Config::spool_dir_override 注入。
     pub spool_dir: Option<PathBuf>,
-    /// 重试规则表（源 `config.retry_rules`，空 = 一切请求无限重试），`path` 已预编译。
+    /// 重试规则表（源 `config.retry_rules`，空 = 一切请求无限重试），`path` 与 `body` 已预编译。
     /// 启动时编译一次随 AppState 共享，请求热路径只做 is_match。
     pub retry_rules: Arc<Vec<CompiledRetryRule>>,
     /// 配置顺序就是请求方向的调用顺序。同一条目的所有阶段共用一组会话。
-    pub(crate) formats: Arc<[Arc<crate::transform::Pool>]>,
+    pub(crate) formats: crate::transform::Formats,
     /// 入站来源校验策略（源 `config.allowed_hosts` / `allowed_origins` 与监听
     /// 地址）：启动时归一一次，热路径只做小集合比较。
     pub(super) inbound: Arc<InboundPolicy>,
@@ -35,31 +44,77 @@ pub struct AppState {
     pub history: Arc<crate::history::History>,
 }
 
-/// 一条重试规则，`path` 已编译（自动锚定两端）。
+/// 一条重试规则；只有 `path` 自动锚定两端，`body` 在失败响应里搜索。
 #[derive(Debug, Clone)]
 pub struct CompiledRetryRule {
     /// 没有 = 任何路径
     pub path: Option<regex::Regex>,
     /// 没有 = 任何状态码
     pub status: Option<Vec<u16>>,
+    /// 阻塞线程只借一份编译结果，不必为每次失败重新建立正则的搜索缓存。
+    pub body: Option<Arc<regex::Regex>>,
     /// 第 N 次尝试失败、命中这条规则且 N ≥ 它，就停；0 = 不限
     pub max_attempts: u32,
 }
 
-/// 路径已经匹配的规则里，第一条状态码也匹配的：它决定这次失败之后还重不重试。
-/// 返回规则的序号（从 1 起）与它的 `max_attempts`。
-pub fn first_matching_rule(
-    rules: &[(usize, &CompiledRetryRule)],
-    status: u16,
-) -> Option<(usize, u32)> {
-    rules
-        .iter()
-        .find(|(_, rule)| {
-            rule.status
-                .as_ref()
-                .is_none_or(|codes| codes.contains(&status))
-        })
-        .map(|(index, rule)| (*index, rule.max_attempts))
+impl CompiledRetryRule {
+    pub(super) fn matches_status(&self, status: StatusCode) -> bool {
+        self.status
+            .as_ref()
+            .is_none_or(|codes| codes.contains(&status.as_u16()))
+    }
+}
+
+/// 关闭客户端连接的 Nagle，避免流式响应的后续小块等前一次写入的 ACK。
+fn client_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(tcp_nodelay_error = %error);
+        }
+    })
+}
+
+const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn client_http() -> http1::Builder {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(CLIENT_HEADER_TIMEOUT);
+    http
+}
+
+/// 只给等待完整请求头的阶段计时，不能因客户端不再发送数据而掐断正在交付的长响应。
+async fn serve_clients(
+    listener: TcpListener,
+    app: Router,
+    stopping: impl std::future::Future<Output = ()>,
+) {
+    let mut listener = client_listener(listener);
+    let http = client_http();
+    let shutdown = GracefulShutdown::new();
+    tokio::pin!(stopping);
+    loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            () = &mut stopping => break,
+            accepted = listener.accept() => accepted,
+        };
+        let conn =
+            http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
+        // 先登记再派发，停机时即使任务还没开始轮询也不会漏掉这个连接。
+        let watched = shutdown.watch(conn);
+        tokio::spawn(async move {
+            if let Err(error) = watched.await {
+                if error.is_timeout() {
+                    tracing::warn!(%peer, %error);
+                } else {
+                    tracing::trace!(%peer, %error);
+                }
+            }
+        });
+    }
+    drop(listener);
+    shutdown.shutdown().await;
 }
 
 impl AppState {
@@ -95,7 +150,8 @@ impl AppState {
         // 系统代理（不再读取 HTTP_PROXY 等环境变量），避免两者互相干扰。
         // 代理 URL 已在 Config::validate() 校验，此处 expect 不会失败。
         if let Some(proxy_url) = config.proxy.as_deref() {
-            let mut proxy = reqwest::Proxy::all(proxy_url).expect("代理 URL 已在 validate() 校验");
+            let mut proxy =
+                reqwest::Proxy::all(proxy_url).expect("validate() checked the proxy URL");
             // 单独配置的用户名/密码优先于 URL 内嵌凭据；仅配置密码而无用户名则忽略
             if let Some(username) = config.proxy_username.as_deref() {
                 proxy = proxy.basic_auth(username, config.proxy_password.as_deref().unwrap_or(""));
@@ -103,7 +159,7 @@ impl AppState {
             builder = builder.proxy(proxy);
         }
 
-        builder.build().expect("构建 reqwest client 失败")
+        builder.build().expect("could not build the reqwest client")
     }
 
     pub fn new(config: Config) -> Self {
@@ -128,7 +184,7 @@ impl AppState {
         let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(
             crate::daemon::now_millis(),
         ));
-        // 重试规则的 path 模式：启动时编译一次（模式已在配置校验时确认合法，
+        // 重试规则的 path 与 body 模式：启动时编译一次（模式已在配置校验时确认合法，
         // 此处 expect 不会失败——与上方 proxy URL 的信任同一来源）
         let retry_rules = Arc::new(
             config
@@ -137,9 +193,15 @@ impl AppState {
                 .map(|rule| CompiledRetryRule {
                     path: rule.path.as_deref().map(|p| {
                         Config::compile_bounded_retry_pattern(p)
-                            .expect("重试规则的 path 模式已在配置校验时确认合法")
+                            .expect("retry path patterns were validated in the configuration")
                     }),
                     status: rule.status.clone(),
+                    body: rule.body.as_deref().map(|p| {
+                        Arc::new(
+                            crate::config::file::compile_retry_body_pattern(p)
+                                .expect("retry body patterns were validated in the configuration"),
+                        )
+                    }),
                     max_attempts: rule.max_attempts,
                 })
                 .collect::<Vec<_>>(),
@@ -160,7 +222,7 @@ impl AppState {
             instance_id.clone(),
         );
         let mut stats = crate::daemon::IpcStats::sharing(last_activity_ms.clone(), history.clone());
-        let formats: Arc<[Arc<crate::transform::Pool>]> = config
+        let formats: crate::transform::Formats = config
             .formats
             .iter()
             .enumerate()
@@ -173,8 +235,9 @@ impl AppState {
                     [config.body_limit_bytes(), spool_limit_bytes(&config)],
                 )
             })
-            .collect();
-        stats.formats = formats.iter().map(Arc::downgrade).collect();
+            .collect::<Vec<_>>()
+            .into();
+        stats.formats = formats.0.iter().map(Arc::downgrade).collect();
         Self {
             instance_id,
             history,
@@ -192,7 +255,10 @@ impl AppState {
 
     /// 控制端点就绪后并行协商。按配置顺序报告错误，不让子进程调度影响启动诊断。
     pub async fn handshake_formats(&self) -> Result<(), crate::transform::StartupError> {
-        let results = futures_util::future::join_all(self.formats.iter().map(|p| p.probe())).await;
+        let results = futures_util::future::join_all(
+            self.formats.iter().map(|p| async move { p.probe().await }),
+        )
+        .await;
         for (pool, result) in self.formats.iter().zip(results) {
             if let Err(fault) = result {
                 let name = self.history.secrets().replace(&pool.entry.name);
@@ -208,11 +274,11 @@ impl AppState {
     /// 承载 HTTP 直到停止。截止前允许在途连接排空；返回 true 表示已强退进程，不可再等待在途请求。
     pub async fn serve_until_stopped(
         &self,
-        listener: tokio::net::TcpListener,
+        listener: TcpListener,
         app: Router,
         stopping: impl std::future::Future<Output = ()> + Clone + Send + 'static,
     ) -> bool {
-        // 优雅关闭 + 宽限强退：keepalive 后台重试任务不会主动结束，axum::serve 等待
+        // 优雅关闭 + 宽限强退：keepalive 后台重试任务不会主动结束，HTTP 服务等待
         // 在途连接完成时可能被其无限期挂起，收到停止信号后给 10 秒宽限窗口即强制退出。
         // 停止信号一到就告诉订阅事件的客户端「实例要退出了」：处在二进制更换阶段时原因是 swap
         // （随后会有新版本的实例起来），否则是 shutdown
@@ -234,12 +300,12 @@ impl AppState {
         };
         tokio::select! {
             () = async {
-                axum::serve(listener, app).with_graceful_shutdown(graceful).await.unwrap();
+                serve_clients(listener, app, graceful).await;
                 self.retire_formats().await;
             } => false,
             _ = async {
                 stopping.await;
-                tracing::info!("10 秒后强制退出（在途请求将中断）");
+                tracing::info!("Forcing exit after 10 seconds; in-flight requests will be interrupted");
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 self.terminate_remaining_formats().await;
             } => true,
@@ -248,8 +314,11 @@ impl AppState {
 
     /// 停机开始先并行退役空闲进程；在途请求仍可使用其余会话。
     pub fn drain_idle_formats(&self) {
-        for pool in self.formats.iter() {
-            pool.begin_drain();
+        self.stats
+            .draining_formats
+            .store(true, std::sync::atomic::Ordering::Release);
+        for slot in self.formats.0.iter() {
+            slot.begin_drain();
         }
     }
     /// 已达到排空截止点，立即结束剩余进程。等操作系统确认退出的时间由实例共用，而非每层一秒。
@@ -259,14 +328,21 @@ impl AppState {
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         futures_util::future::join_all(
-            self.formats.iter().map(|p| p.confirm_exits_until(deadline)),
+            self.formats
+                .iter()
+                .map(|p| async move { p.confirm_exits_until(deadline).await }),
         )
         .await;
     }
 
     /// 所有程序同时收到 EOF，正常关闭的宽限不随链长或池大小累加。
     pub async fn retire_formats(&self) {
-        futures_util::future::join_all(self.formats.iter().map(|p| p.shutdown())).await;
+        futures_util::future::join_all(
+            self.formats
+                .iter()
+                .map(|p| async move { p.shutdown().await }),
+        )
+        .await;
     }
 
     /// 只查看配置，不触碰进程和状态；没有相应阶段就走原来的转发路径。
@@ -276,7 +352,7 @@ impl AppState {
 
     /// 路径可能命中的重试规则：`路径?查询串` 整体匹配 `path` 的规则（没写 `path` 的规则匹配
     /// 任何路径），带着它们在规则表里的序号（从 1 起），保持书写顺序。一个请求只算一次；
-    /// 每次失败再按状态码在这个子集里找第一条命中的（见 [`first_matching_rule`]）。
+    /// 每次失败再按状态码和可选的正文条件在这个子集里找第一条命中的。
     pub fn retry_rules_for(&self, path_and_query: &str) -> Vec<(usize, &CompiledRetryRule)> {
         self.retry_rules
             .iter()
@@ -311,5 +387,42 @@ impl AppState {
             self.last_activity_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         ) / 1000
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn request_header_deadline_covers_silence_and_partial_headers() {
+        for partial in [false, true] {
+            let (mut client, server) = tokio::io::duplex(128);
+            let http = client_http();
+            let mut conn = std::pin::pin!(http.serve_connection(
+                TokioIo::new(server),
+                TowerToHyperService::new(Router::new()),
+            ));
+            assert!(futures_util::poll!(&mut conn).is_pending());
+            tokio::time::advance(CLIENT_HEADER_TIMEOUT - Duration::from_secs(1)).await;
+            if partial {
+                client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+            }
+            assert!(futures_util::poll!(&mut conn).is_pending());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(
+                matches!(futures_util::poll!(&mut conn), Poll::Ready(Err(e)) if e.is_timeout())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_listener_sets_nodelay_on_accepted_stream() {
+        let mut listener = client_listener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await;
+        assert!(stream.nodelay().unwrap());
     }
 }

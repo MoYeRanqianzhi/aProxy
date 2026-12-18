@@ -2,6 +2,10 @@
 
 > 2026-11-20 整理：做完的条目与全部做完的小节已删（见 git 历史）；现在分三部分：0.2.0、0.2.0 之后、更早留下的未排期条目。
 
+## 性能专项
+
+- [ ] [从 3de25744 起的性能与稳定性优化](plan/perf-optimization.md)：P01–P16 / S01–S10 全面专项已暂停。已知的重启接管、启停等待与 Format 后台任务驻留问题已收尾，不继续扩展排查。
+
 ## 0.1.0 已发布（2026-10-04）
 
 v0.1.0 已发布：GitHub Latest、npm `latest`、crates.io 均为 0.1.0（rc.1 演练在先）。硬验收「默认配置下无限重试对真实
@@ -14,41 +18,39 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
 计划：[plan/release-0.2.0.md](plan/release-0.2.0.md)，执行顺序、tag 节点与进度在它的「执行顺序与进度」一节（2026-11-11 用户：
 做完 0.2.0、过程中持续提交与打 tag）；定调：[0.2.0-direction](memory/2026-10-11-0.2.0-direction.md)。
 **接下来做什么、谁在做，看 [plan/codex-tasks-0.2.0.md](plan/codex-tasks-0.2.0.md)**（交给 Codex 的任务清单，按先后排好）。
-已发：alpha.1（2026-10-13）、alpha.2（2026-11-17）、alpha.3（2026-11-19）。下一个：alpha.4（format 一线做完）。
+已发：alpha.1（2026-10-13）、alpha.2（2026-11-17）、alpha.3（2026-11-19）、alpha.4（2026-11-21，format 一线做完）、beta.1（2026-11-27，功能齐了：界面接入真实数据、i18n、skill 命令、扩展与主题）、rc.1（2026-11-30）、**v0.2.0 正式版（2026-11-30，tag 在 `ecec2a2a`）**。之后是 0.2.x 补丁版本。
 
-- [ ] **W2 契约实现**（按设计稿 §14）：P1–P5 与 B0–B9 已做完（alpha.3）；剩 B10a–B10d、B11 与 W2c，即 format 协议 1 与官方
-  aproxy-format，任务 t06 在做，做完打 alpha.4。实现落地后重写永久接口清单
+- [ ] **W2 契约实现**（按设计稿 §14）：全部做完（B10a–B10d、B11、W2c 随 alpha.4 发出）；剩实现落地后重写永久接口清单
 - [ ] **性能**（用户 2026-11-20）：在服务器上严格测出基线，功能都接入之后重测，rc.1 之前做优化。见
-  [plan/perf-0.2.0.md](plan/perf-0.2.0.md)
-- [ ] **已知缺口**（B9 留下，归 W6）：`start_failed` 的 `details.code` 没填；没有路径产生 `instance_incompatible`；
-  `EditError::Io` 没有操作码；桌面界面拉起强制安装时 stdio 为 null（归 W5）
-- [ ] **Windows 上 `aproxy start` 以堆损坏（`0xC0000374`）退出**：CI 上出现过一次（run 44732134169，
-  `second_start_waits_for_failed_hello_and_prepare_swap_changes_nothing`），没有复现。已把启动失败的退出改成先收回运行时，
-  但没能证明这就是原因。再出现时：留下那个进程的 stderr，考虑在 CI 的 Windows 任务上开 page heap 跑这一个测试
-  - **第二次出现**（2026-11-21，run 44782198678，`decide_disconnect_preserves_attempt_and_actual_backoff`）：这次是一个本该
-    成功的 `aproxy start`，没有任何输出，所以「启动失败时带着活线程退出」解释不了。两次都是 Windows headless、
-    `tests/format_protocol.rs`、发起启动的那个 CLI 进程。Codex 在本机单测循环 300 次、整个文件并行 13 轮都没复现
-    （第 14 轮暴露的是另一个端口复用竞态，已修）。CI 的 Windows 任务现在会在失败时上传转储与 PDB
-    （artifact `crash-dumps-windows-<variant>`）；启动失败的断言现在带上日志与台账。**下一次出现先取转储看调用栈**。
-    在此之前 alpha.4 是否照发由用户定
+  [plan/perf-0.2.0.md](plan/perf-0.2.0.md)。基线（p01）、重测（p02）做完；修了两处（大响应的错误检查、入站连接的
+  `TCP_NODELAY`），服务器复测（p03）确认有效。用户 2026-11-29 定：请求历史默认预算保持 64 MiB（「正常不会差这点储存」）；
+  性能优化可以推后，0.2.0 以能正常发布正式版为准，高负载内存超限、F2 在不限速小请求下没过 B10d、小请求的 CPU 开销都放到
+  0.2.1 之后慢慢迭代。p01–p03 测到的数字已写进 [docs/benchmark.md](../docs/benchmark.md)（2026-11-30，取代两份 2026-09 的旧报告）
+- [x] **Windows 上 CLI 以堆损坏（`0xC0000374`）无声退出**（2026-11-30 结案，t34）：CI 上 11-20 到 11-26 共 7 次，
+  start、stop、restart 都有。mio 1.2.3 的命名管道在读写刚提交就失败时多释放一次，本机 ASan 复现了同形的失败；
+  升到 1.2.4 并加了守住下限的测试（`c4449be6`）。CI 上那 7 次没有转储，不能证明就是它；再出现按新问题查，见记忆
+  [windows-named-pipe-mio-double-free](memory/windows-named-pipe-mio-double-free.md)
 - [ ] **协议转换的两条已知限制**（出在 `switchyard-translation` 里，记在 [format-roles](plan/format-roles.md)）：写进给用户的文档
   （`aproxy-format` 技能与 README），并报给上游。Messages 的 thinking 签名过不了 Chat 这一条，以后可以考虑在 convert 里
   按工具调用 ID 暂存签名、下一轮请求转回 Messages 时补上（跨请求的进程内状态，worker 重启就丢），0.2.0 不做。
-- [ ] **format-v* 线在 aproxy 0.2.0 正式版之前发布前，先定 envelope 怎么办**：envelope 现在随主线同号发预发布版
-  （align-version.py），release-format.yml 只对齐 aproxy-format 自己，于是会按仓库里的开发版本号（例如
-  0.2.0-alpha.0，不对应任何 aproxy 发布）把 envelope 发出去，aproxy-format 也依赖一个预发布版。现在不发 format
-  就不用解决。另外 0.2.0 正式版之后 envelope 是继续随主线同号，还是改回只在改动时升版本，届时再定（改回的话，
-  改公开 API 必须手动升版本，见记忆 transform-format）
 - [ ] **W3 i18n**（给用户看的 en/zh-CN，给 agent 或不可见的固定英文）
 - [ ] **W4 `aproxy skill` 命令**（install/upgrade/list/show，show 的安全设计，`--help` 末尾提示行）
 - [ ] **W5 UI**（Tauri 2 编进本体、`desktop` feature 默认开、headless 版本；自定义标题栏；Mica 默认关可开）。第 3 步留下的：
   从快捷方式启动会闪一下终端（要 GUI 子系统的启动器，或清单的 consoleAllocationPolicy=detached——后者作用于整个 exe，
   守护进程拉起的 worker 会不会弹窗未验证）；Linux 上「跟随系统」读不到深浅色（要开 tauri 的 dbus 特性、CI 装
-  libdbus-1-dev）；界面偏好（含 Mica 开关）只在内存里，重启恢复默认（随 W2 的 settings `ui` 段持久化）。
-  接入真实数据的设计与分段见 [w5-real-data](plan/w5-real-data.md)（开机自启：三个平台各一种登记；扩展包与写授权：0.2.0 做，沙箱 iframe 加 Rust 侧授权）
-- [ ] **README 截图**（用户 2026-10-12）：UI 完成后构造演示数据，拍中英两套截图，中文版用于 README.md，英文版用于
+  libdbus-1-dev）；界面偏好由 W5b 存进 `<home>/desktop/`，不进 settings.json（`ui` 段保留不用）；改成可手改的 `desktop.toml` 见
+  [w5e-extensions](plan/w5e-extensions.md) 顶部。
+  接入真实数据的设计与分段见 [w5-real-data](plan/w5-real-data.md)（开机自启：三个平台各一种登记；扩展包：0.2.0 做，不做沙箱与授权，安装前逐条提醒，见 w5e-extensions 顶部；
+  Rust 侧 t10b 2026-11-23 已派出，进度见 [codex-tasks-0.2.0](plan/codex-tasks-0.2.0.md) 的 9b）
+- [x] **README 截图**（2026-11-30 做完：README 与 README_EN 各三张，全套在 `screenshots` 分支）（用户 2026-10-12）：UI 完成后构造演示数据，拍中英两套截图，中文版用于 README.md，英文版用于
   README_EN.md。演示数据里不能出现真实的 key、上游地址或个人信息
-- [ ] **W6 审查发现的修复与重构**；另含 W1 留下的：`install --from` 不做降级检查（审查 CI-06）；以及
+- [x] **macOS 的 .app 入口**（2026-11-30 在 macOS runner 上实测，排查工作流 run 46361383090，用完分支已删）：`install --adopt`
+  生成的 `~/Applications/aProxy.app` 用 `open` 打开，菜单栏名字是 `aProxy`，Dock 是 aProxy 的图标，`lsappinfo` 记的
+  bundle 路径是这个 .app、bundleID `io.github.moyeranqianzhi.aproxy`，可执行文件解析到 `<home>/bin/aproxy`——「符号链接会让
+  系统退回小写进程名」的推测不成立。按安装器的方式换过二进制（新 inode、同路径）再打开，照常起来。.app 是本机生成的，没有
+  隔离属性，Gatekeeper 不介入；二进制是链接器的临时签名，启动不受影响。直接运行裸二进制（`aproxy desktop`）时 Dock 里是
+  终端图标、名字小写，是预期。配置页把 `/tmp/...` 规范化成 `/private/tmp/...` 的不一致放到 0.2.x
+- [ ] **W6 审查发现的修复与重构**；另含 W1 留下的 restart 偶发：
   `tests/restart_integration.rs:170`（`restart_after_port_change_reports_new_port`）断言失败时打印 restart 的 stdout 与
   stderr，再查 2026-10-12 演练 38291736162 的 test (windows-latest, desktop) 里那次偶发（现在只有「restart 应成功，实际
   exit 非零」，查不了原因；同一提交 458900f 的 ci.yml 里 windows 是绿的）
@@ -57,20 +59,64 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
   断言失败时两者都打印）；同一提交的 windows (headless) 与下一个提交都是绿的。stdout 为空说明走的是只写 stderr 的
   分支——`stop_instance` 的失败提示都写 stdout，所以更像是选目标阶段的 `Unresponsive`（ping 不通而进程还在），
   这是推测，等下一次带 stderr 的失败来证实
-- [ ] **W7 发布 0.2.0**。另外两件：
+- [x] **W7 发布 0.2.0**（2026-11-30 发布；预发布措辞、SECURITY.md、迁移指南、CHANGELOG 在 `ecec2a2a` 一起改了）。另外两件：
   - 撤回预发布期的措辞（`--pre` / `@next` / `--version`、「目前只有预发布」）。2026-10-13 文档终审列的位置：README.md 31、60–63，
     README_EN.md 81、135–142、183，docs/INSTALL_AGENT.md 54–58、156，compatibility.md 步骤 3，CHANGELOG.md 24；
-    带「alpha.1」字样、等有真实数据要改的：README.md 206，README_EN.md 380，SKILL.md 88，commands.md 476，troubleshooting.md 145，
-    architecture.md 513、678，aproxy-format 的 guide.md（envelope 钉 `=0.2.0-alpha.1` 改回 `"0.2"`）。行号会漂，按内容找。
-  - 重写 SECURITY.md：支持的版本改为 0.2.x，威胁模型补上桌面窗口与强制安装。
-  - **0.1.x 的 settings.json 怎么过渡**（B3 留下，rc.1 之前要定并做完）：0.2.0 只认分节的新形状，0.1.x 的平铺文件会让
-    多数命令以退出码 3 结束。现在只有技能 compatibility.md 里的手工对照表。倾向：`install` 换版时把平铺文件迁成新形状
-    （原文件留备份），并让 `upgrade_from_0_1_0` 的 CI 测试在升级后跑一条要读 settings 的命令。见计划 B3 记录第 4 条。
+    「演示数据、预览版」的说法已在 2026-11-24 随真实数据改掉（README、architecture、aproxy-cli skill）。行号会漂，按内容找。
+    **时机（2026-11-30 定）**：rc.1 仍是预发布，这些说法要到 v0.2.0 正式版发出的同一个提交里才撤，早撤了照文档安装的人会装回
+    0.1.0。同一批改：SECURITY.md「受支持的版本」两种语言（改成只有最新的 0.2.x 收修复）、aproxy-cli 迁移指南 `moving.md` 第 4 步
+    的 `--pre`/`@next`、CHANGELOG 的 `[Unreleased]` 落成 `[0.2.0] - <日期>`、README 的 cargo 命令去掉 `--version`。
+  - 0.1.x 的 settings.json 与 config.toml 的过渡：`aproxy migrate [--dry-run]` 已做完（t13），见 [release-0.2.0](plan/release-0.2.0.md)
+    W7 一节与记忆 migration-validation-boundary。
 
+- [ ] **动态链路与插件**：静态检查和八条配置链路已实现；其余的程序握手、插件试运行、运行态与桌面链路见 [plan/format-chain-view.md](plan/format-chain-view.md)。
 ### 0.2.0 之后紧接着（近期，用户 2026-10-12）
+- [ ] **rc.1 全量审查推到 0.2.1 的加固**（2026-11-29 裁定，各条理由在 `.agents/codex.local/v31-*.verify.md`、
+  `v32-*`、`v33-*`，汇总在 [codex-tasks-0.2.0](plan/codex-tasks-0.2.0.md) 第 16 条）：Linux 上看门狗改用 pidfd 结束进程（去掉
+  按 pid 发 SIGKILL 的毫秒窗口）；CLI stop 核对运行代次；空闲停止与看门狗心跳改用单调时钟或能抗墙上时钟跳变；Windows
+  上路径按大小写不敏感比较前先规范化；macOS 的家目录权限检查把扩展 ACL 算进去；Windows 跨会话的心跳与安装宣告；
+  非 UTF-8 家目录在启动参数与 IPC 里不丢字节；库 crate 的公开类型加 `#[non_exhaustive]` 评估。
+
 - [ ] **并发限制与排队**：aproxy 的排队放行 + 官方 aproxy-format 的并发/限速/额度规则（协议形状在 0.2.0 定稿，见计划 W2 的 format 定稿补充）
 - [ ] **用量与费用统计**、**按 key 限速**、**预算上限**（建在生命周期通知上）
 - [ ] **Gemini 协议**（官方 aproxy-format 的协议转换）
+
+- [ ] **写扩展的 skill**（文档已在 2026-11-24 写成 [docs/extensions.md](../docs/extensions.md)）：要不要再给 agent 一个写主题与
+  扩展的 skill，等有人真的用文档写过一两个包、知道 agent 卡在哪里再定。接口或包格式变了，文档要跟着改。
+- [ ] **aProxy 插件 `[[plugin]]`**（用户 2026-11-23，0.2.0 之后，版本未定）：实例启动时拉起配置里的任意程序，经 stdin
+  交给它 home、控制端点、协议版本与合成后的配置，读回它的四行回复，之后不再管它；插件经 IPC 与命令行的 `--json` 做事（TUI、别的界面框架、通知等），
+  按规范只管理声明了它的配置；settings.json 可声明对全部配置生效的全局插件。启动时检查，防止未知插件被偷偷加上。2026-11-26 用户定：插件命令（如 `aproxy tui`）随插件一起做，由插件自己注册在全局、
+  可选；插件可预设整套 format，启动时合并；接入 IPC；看门狗不守护插件；故意几乎不设特殊入口，难写不是 bug；启动时逐个交接
+  （插件协议 1：请求一行 JSON，含合成后的完整配置；回复固定四行，末行 success 或 failure；插件压过用户配置，后面的覆盖前面的；
+  不应答实例就启动失败；有试运行，数据相同、只是不当真启动；请求带启动来由 `reason` 与备注 `note`，`start`、`restart`、`restore`
+  可用 `--reason`、`--note` 指定，这两个选项可早于插件单独做）。整体还只是想法，设计与待定问题见 [plan/plugins.md](plan/plugins.md)。
+- [ ] **官方 format 的 UI 扩展样例**（用户 2026-11-23）：给一个官方角色（倾向 keys：看密钥池与冷却状态、临时停用一个 key、
+  重启这个 format）做一个扩展样例，示范扩展与 format 的配对、control 进程与 `formats.*` 接口。前提是 t10c 的 control 与
+  format 重启做完，且这个角色实现了 control。版本未定。
+
+- [ ] **安全加固：安装时自动识别典型危险信号**（用户 2026-11-23；工作量大、要考虑的情况极多，不是 0.2.0 必需，
+  至少 0.2.1 以后才开做）：安装主题包与扩展时自动扫一遍包内容，命中典型危险信号（运行时加载代码、混淆或加密、
+  发往 webhook 与隧道之类的地址、读密码框与剪贴板、绕过扩展接口调内部命令、碰安装提醒、主题里带脚本或远程资源等）
+  就额外弹窗警告。信号清单从三个审查 skill 的 `references/signals.md`（`.agents/skills/aproxy-audit-*`）起步。
+  只提醒、不拦截，与「不做沙箱与授权」一致（见记忆 desktop-extension-trust）。
+
+### 0.2.x 鲁棒性
+
+0.2.0 发布后登记的 #26–#41 已分流：#27–#31、#33–#38、#41 的修复见 [0.2.1-alpha.1 更新记录](../CHANGELOG.md)；
+#26、#32、#39 保持现状，见[已知限制](../docs/known-issues.md)和[默认重试契约](memory/2026-10-11-0.2.0-direction.md)，
+不应把 `OPTIONS *` 改为本地拒绝。#40 是[扩展信任模型](memory/desktop-extension-trust.md)的设计取舍。
+
+- 观察（2026-11-30 接续测试补充，暂不单列）：死进程的台账条目要等下一次实例启动才被 GC（设计如此；G6 用带 17 条
+  死条目的台账做了 30 次强装，零问题）；强装降到 alpha.1 走 exit 12 降级路径——停实例、给精确手动命令、记录保留、
+  下次安装自愈（契约内的设计路径）；format 回信可以注入远超客户端上限的请求体（5 MiB × 16 并发把 256 MiB 实例
+  OOM 两次，看门狗 ~1 s 拉回，在途请求按文档断开）；墙上时钟跳变（±1 天/1970/2100）重试节拍不受影响（走单调钟），
+  只让 status 短暂显示「no scan」，0.2.1 那条「时钟加固」按此定级即可。
+- [x] **接续测试（2026-11-30 16:45–19:30 UTC 做完）**：F1/F3 复现 3/3；G4 乱杀 30 轮（负载下零错误字节，选举
+  271–295 s 补位，实例重拉 1.7–3 s，kill_both 走「记录保留 + 手动 restore」，挂死判定 60 s 阈值 + ping 二意见，
+  冻结的旧看门狗被接管者直接处决）；G5 并发竞争 ~1 万条命令零异常，nofile/时钟/满盘/只读家全部干净；
+  G6 强装 walk 30 轮随机 SIGKILL 零问题、0.1.x 方向干净拒绝不误伤；G7 17 模式 × required 两值，除 G7-A（#29）外
+  全部符合文档的失败表。工具侧的历史误判（round-1 G4 的 MANUAL_RESTORE、bothdead 的假阳性）已订正确认为工具
+  bug，非产品问题。
 
 ### 以后可能会做（低优先级，暂不做）
 - [ ] embeddings、图片等非对话接口的转换
@@ -174,7 +220,17 @@ Claude Code 端到端成立」通过三次（含 rc.1 正式 release 构建）�
 - [ ] **正式发布：GitHub 构建指令集多版本**（必然项，2026-09-07 定调）：CI 矩阵 baseline + `RUSTFLAGS="-C target-cpu=x86-64-v3"`（AVX2），产物命名区分，发布页两者都放；详见 memory/release-engineering
 - [ ] **H.（可选）配置热重载**：IPC reload，避免 restart 断流（改配置生效目前用 restart，已有单命令路径）
 - [ ] **测试稳定性**：proxy_integration 的 alias_start_and_stop_roundtrip
-  偶发并行失败（单跑必过——端口/时序竞争，本轮全量跑撞上一次）
+  偶发并行失败（单跑必过——端口/时序竞争，本轮全量跑撞上一次）。2026-11-25 ubuntu (desktop) 上又见两条，各一次、重跑即过：
+  `proxy::tests::spool_chunk_dropped_mid_disk_transition_leaves_no_file`（run 45710095430，`src/proxy/tests.rs:510`
+  「迁移不应在文件出现前就一次完成」：逐次 poll 时迁移在文件出现前就完成了，测试前提依赖阻塞池的时序）；
+  `proxy_integration` 的 `restore_recovers_crashed_daemon_and_is_idempotent`（run 45716490850，`:5641`「restore 应成功」，
+  restore 退出 1，断言没打印 stdout 与 stderr，原因查不了，先让它打印）。2026-11-28 本机 Windows 全量跑又见一条，单跑即过：
+  `install_cli` 的 `continuation_fails_before_broadcast_with_foreground_instances`（`tests/install_cli.rs:302`），停掉前台
+  实例之后的本地安装在暂存复制时撞上共享冲突（Windows 错误 32，`src/install/staging.rs:259`），像是被停的进程还没放开文件
+  （t30 已让暂存复制在共享冲突时短暂重试，占用者是谁没查清）。2026-11-29 CI run 46211678249 的 windows (headless)：
+  `restart_integration` 的 `incompatible_ping_refuses_targeted_commands_and_preserves_restore` 第二轮以
+  `first_pipe_instance(true)` 重建冒充的命名管道时报 Access denied（上一轮 abort 掉的管道句柄还压在 IOCP 里），t30 终验时
+  本机也撞上一次；已改为每种应答用独立的 home 与端点（a443aaf4）。不是产品代码的问题
 - [ ] **看门狗二期（可选）**：挂死不杀进程原地救（scoped runtime 注入 spike）、实例数极大时线程池死亡等待（unix 死亡等待已实装为轮询，见 unix-testing.md）
 
 ## macOS 支持（必须完成——用户 2026-09-12 定调）

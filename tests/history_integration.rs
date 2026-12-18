@@ -278,10 +278,11 @@ async fn retried_attempts_are_recorded_one_by_one() {
     let upstream_url = serve(upstream).await;
     let spool = tempfile::tempdir().unwrap();
     let mut cfg = config(&upstream_url, spool.path());
-    // 一条只管 429 的规则：第二次失败的决定该记成它
+    // 只有第二次失败的状态和正文都命中，记录仍需保留规则序号和原始响应体。
     cfg.retry_rules = vec![aproxy::config::RetryRule {
         path: None,
         status: Some(vec![429]),
+        body: Some("second".into()),
         max_attempts: 0,
     }];
     let (proxy_url, state) = proxy(cfg).await;
@@ -354,6 +355,7 @@ async fn an_exhausted_request_ends_as_an_upstream_error() {
     cfg.retry_rules = vec![aproxy::config::RetryRule {
         path: Some("/v1/compact".to_string()),
         status: None,
+        body: None,
         max_attempts: 2,
     }];
     let (proxy_url, state) = proxy(cfg).await;
@@ -773,7 +775,10 @@ async fn subscribers_see_each_request_start_and_end() {
     cfg.max_retry_backoff_secs = 0;
     let (proxy_url, state) = proxy(cfg).await;
     let mut subscription = state.history.subscribe().expect("第一个订阅者");
-    assert_eq!(subscription.in_flight, "[]");
+    assert_eq!(
+        subscription.opening_requests(1024, 0),
+        (String::new(), false)
+    );
 
     // 一个一直失败、一直重试的请求，跑 2.6 秒后客户端放弃
     let started = std::time::Instant::now();

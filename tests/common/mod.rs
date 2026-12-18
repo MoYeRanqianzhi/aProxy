@@ -19,6 +19,81 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
+/// 保留子进程的原始结果，同时给测试的捕获日志留一份状态；子进程崩溃时两个流可能都为空。
+pub trait ReportExit {
+    fn report_exit(self) -> Self;
+}
+
+/// Windows 的异常退出保留状态字的全部位，不把负的十进制数误认为 CLI 退出码。
+pub fn status_text(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) if cfg!(windows) && code < 0 => {
+            format!("abnormal termination: 0x{:08X}", code as u32)
+        }
+        Some(code) => format!("exit status: 0x{:08X}", code as u32),
+        None => format!("abnormal termination: {status}"),
+    }
+}
+
+impl ReportExit for std::io::Result<std::process::Output> {
+    fn report_exit(self) -> Self {
+        self.inspect(|out| eprintln!("{}", status_text(out.status)))
+    }
+}
+
+impl ReportExit for std::io::Result<std::process::ExitStatus> {
+    fn report_exit(self) -> Self {
+        self.inspect(|status| eprintln!("{}", status_text(*status)))
+    }
+}
+
+impl ReportExit for std::io::Result<Option<std::process::ExitStatus>> {
+    fn report_exit(self) -> Self {
+        self.inspect(|status| {
+            if let Some(status) = status {
+                eprintln!("{}", status_text(*status));
+            }
+        })
+    }
+}
+
+/// 结构化命令的 stdout 只能有一个完整文档，不能混入给终端的说明。
+pub fn output_document(out: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("invalid command document: {e}; {out:?}"))
+}
+
+/// 另一个线程 fork 的子进程在 exec 之前可能短暂持有刚复制的镜像的写句柄。
+/// 只重试内核报的执行冲突；路径、权限和格式错误不等待，不重跑已执行的命令。
+pub fn retry_exec<T>(mut exec: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut waits = [25, 50, 100, 200, 400, 800].into_iter();
+    loop {
+        match exec() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && let Some(ms) = waits.next() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(ms))
+            }
+            result => return result,
+        }
+    }
+}
+
+/// 执行安装、恢复测试写入临时目录的镜像，并保留原有的标准流设置。
+pub trait CopiedExecutable {
+    fn spawn_ready(&mut self) -> std::io::Result<Child>;
+    fn output_ready(&mut self) -> std::io::Result<std::process::Output>;
+}
+impl CopiedExecutable for Command {
+    fn spawn_ready(&mut self) -> std::io::Result<Child> {
+        retry_exec(|| self.spawn())
+    }
+    fn output_ready(&mut self) -> std::io::Result<std::process::Output> {
+        retry_exec(|| self.output().report_exit())
+    }
+}
+
 /// 当前构建出的 aproxy（cargo 为集成测试提供的绝对路径）
 pub const APROXY: &str = env!("CARGO_BIN_EXE_aproxy");
 
@@ -78,6 +153,22 @@ impl TestHome {
     /// 不创建、不写 home。它没有 settings.json，也不能调用 [`settings`](Self::settings)。
     pub fn unborn() -> Self {
         Self::in_temp_dir(|dir| dir.join("home"))
+    }
+
+    /// 非 Unicode 的绝对路径仍位于受控临时目录内，用于核对 JSON 显示与实际读写的区别。
+    #[cfg(unix)]
+    pub fn non_unicode() -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = Self::in_temp_dir(|dir| dir.join(OsStr::from_bytes(b"home-\xff")));
+        match std::fs::create_dir(fixture.path()) {
+            Ok(()) => {
+                aproxy::fsx::secure_home_in(fixture.path()).unwrap();
+                Some(fixture)
+            }
+            // APFS 不接受非 UTF-8 文件名；只有文件系统明确拒绝时才跳过，不掩盖权限等错误。
+            Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => None,
+            Err(e) => panic!("创建非 Unicode 测试目录失败: {e}"),
+        }
     }
 
     /// 新建临时目录并核对它的位置；`home_of` 由临时目录给出注入的 APROXY_HOME。
@@ -147,6 +238,8 @@ impl TestHome {
     /// `aproxy.bat`）。返回的 `Command` 已经：
     /// - 注入 APROXY_HOME（绝对路径）：aproxy 与它分离拉起的守护、看护者都继承它，注册表、
     ///   日志、控制端点全落在这个 home 里，`stop` 也只找得到这个 home 的实例；
+    /// - 把 HOME（Windows 另含 USERPROFILE）导向临时用户目录，清除 CLAUDE_CONFIG_DIR，
+    ///   因为安装后的指路文件在 APROXY_HOME 之外；
     /// - 注入 `APROXY_LANG=en`：让输出的语言不随开发机的语言环境变化；
     /// - 删掉 [`PROXY_VARS`]，并把 NO_PROXY 设为环回地址（理由见这两个常量）。
     ///
@@ -154,8 +247,13 @@ impl TestHome {
     /// 就回到用户真实的 home（`tests/test_home_check.rs` 会拦下这种写法）。
     pub fn cmd_with(&self, exe: impl AsRef<OsStr>) -> Command {
         let mut cmd = Command::new(exe);
+        let profile = self.home.join("profile");
         cmd.env(aproxy_ipc::home::HOME_ENV, &self.home)
+            .env("HOME", &profile)
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("APROXY_LANG", "en");
+        #[cfg(windows)]
+        cmd.env("USERPROFILE", &profile);
         for var in PROXY_VARS {
             cmd.env_remove(var);
         }
@@ -196,7 +294,7 @@ impl TestHome {
                 *value = Some(NO_PROXY_LOOPBACK.to_string());
             }
         }
-        let spec_path = aproxy::spec::write_spec_file(&self.home.join("run"), &spec).unwrap();
+        let spec_path = aproxy::spec::write_spec_file(&self.home.join("run"), &spec, None).unwrap();
         let mut cmd = self.cmd_with(exe);
         cmd.arg("__serve")
             .arg("--home")
@@ -222,6 +320,14 @@ impl TestHome {
         let mut cmd = self.cmd_with(exe);
         cmd.arg("__watchdog").arg("--home").arg(&self.home);
         cmd
+    }
+
+    /// 端口 0 由实例自己绑定；后续请求与清理都要使用启动结果里的实际端口。
+    pub fn track_started_port(&self, doc: &serde_json::Value) -> u16 {
+        let port = u16::try_from(doc["port"].as_u64().unwrap()).unwrap();
+        assert_ne!(port, 0, "{doc}");
+        self.stop_on_drop(port);
+        port
     }
 
     /// 登记一个端口：析构时用当前构建执行 `aproxy stop <端口>`。在拉起实例的地方紧接着
@@ -254,7 +360,8 @@ impl Drop for TestHome {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .spawn_ready()
+                .and_then(|mut child| child.wait().report_exit());
         }
         // 兜底：台账里仍在运行的进程。条目只可能由带着这个 APROXY_HOME 运行的进程（或测试
         // 自己）写进来；ledger::terminate 只认 pid 加启动标记，并核对属主是当前用户，核验
@@ -278,8 +385,21 @@ pub struct ChildGuard(pub Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.0.wait().report_exit();
     }
+}
+
+/// 保持一对已连接的套接字，客户端源端口不会被别人抢走，也不接受新连接。
+/// 只 bind 不 listen 在 macOS 会丢弃 SYN 而不是拒连，混淆拒连与超时两种结果。
+pub fn refused_address() -> (
+    (std::net::TcpStream, std::net::TcpStream),
+    std::net::SocketAddr,
+) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    let addr = client.local_addr().unwrap();
+    ((client, peer), addr)
 }
 
 /// 向系统要一个当前空闲的环回端口（绑定 127.0.0.1:0、读出端口号、随即放开），给要写进

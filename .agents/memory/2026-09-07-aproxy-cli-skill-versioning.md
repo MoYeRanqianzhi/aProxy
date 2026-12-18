@@ -1,58 +1,50 @@
 ---
 name: aproxy-cli-skill-versioning
-description: 改 aproxy-cli skill 或发大版本之前读——latest 直改、大版本才留存的版本化策略，两次例外，以及持续更新义务
+description: 搬动 skill、改 skill 的安装方式或发版之前读——skill 放在仓库的 .agents/skills、安装时往用户的 ~/.agents 与 ~/.claude 放极简指路 skill、各版本文件夹现在有哪些，以及 skill 与代码同步更新的义务
 metadata:
   type: project
-  scope: .claude/skills/aproxy-cli/ 的全部文档；每次发版
+  scope: 仓库 .agents/skills/ 下全部随版发布的 skill 与它们的安装；每次发版
   status: active
-  last_verified: 2026-10-13
+  last_verified: 2026-11-29
 ---
 
-# aproxy-cli skill 版本化文档策略
+# skill 的位置、指路 skill 与现有的版本文件夹
 
-skill 位置：`.claude/skills/aproxy-cli/`（项目内、git 管理）。
+修改 skill 内容之前先读 [[skill-version-folders]]，那里是按版本分文件夹的规则；这里记位置与现状。
 
-## 目录结构与版本策略（2026-09-07 用户定调）
+## 位置（用户 2026-11-29 定）
 
-- 最新版文档在 `references/latest/`（commands / config-toml / settings-json / behaviors / clients /
-  troubleshooting / compatibility 七个分文件 + SKILL.md 导航）。
-- **小版本（0.1.x 内）直接修改 latest/ 下的文档**，不新建目录、不留存。
-- **只有大版本更替**（如 0.1 → 0.2、alpha → stable）才把整个 `latest/` 复制为
-  `references/<旧版本号>/` 留存，再重建 latest。目的：用户可能还在用旧版本，
-  旧版行为文档必须可查。
-- **每个留存版本一个 compatibility.md** 专门描述该版本大概兼容什么、与新版差异。
-- SKILL.md 的导航路径 `references/latest/` 不随版本变化（留存目录从 compatibility
-  链可达）。
+随版发布的 skill 放在仓库的 `.agents/skills/`（原来是 `.claude/skills/`）。用户：Claude Code 以外的 harness 基本都从
+`.agents` 目录加载 skill；仓库里只放一份，不复制到 `.claude`。「这只是一个移动位置任务而已，不要想的太复杂，当然确实对
+CI、打包、发布、下载等部分全都有些影响」。
 
-**Why**：不是每个小版本都值得一份完整文档拷贝（膨胀且维护成本高）；但大版本
-行为断层会让持有旧二进制的用户查到错误行为。折中即「latest 直改 + 大版本留存」。
+## 指路 skill（用户 2026-11-29 提出，任务 t32）
 
-**0.1.0 例外（2026-10-04）**：alpha.17 → 0.1.0 **不**整份留存 references。依据是
-审查记录 `.agents/review/2026-10-04-0.1.0发布前-13维审查.md` 的决策 14 推荐 (b)：
-0.1.0 相对 alpha.17 没有使旧文档误导用户的行为断层。用户 2026-10-04
-答复「同意你的建议」，这一推荐随之生效。2026-10-06 起用户把 0.1.0 定为真正的第一版、
-alpha 不再支持：compatibility.md 只讲版本判定与「0.1.0 vs 开发线」的差异表，alpha 逐版
-差异已删（git 历史可查）；skill 全部改为英文并按 skill-creator 标准重写（AGENTS.md
-project_conventions）。
+安装时往用户级的 agent 目录放一个极简的 skill `aproxy`：`~/.agents/skills/aproxy/` 与 Claude Code 的
+`~/.claude/skills/aproxy/`（设了绝对路径的 `CLAUDE_CONFIG_DIR` 时在它下面）。它只写 aProxy 的 home 与完整 skill 的位置，
+让任何 agent 都找得到 `<home>/skills/` 里的文档；可用参数不放。完整的 skill 仍只装在 `<home>/skills/`，随二进制同版本更新，
+不往 agent 目录复制整份，免得多份副本与二进制版本对不上。`npx skills add` 同样会装到这两处，README 写它的用法。
 
-**0.2.0 例外（计划 D-9，2026-10-11 主代理按推荐执行、已告知用户；2026-10-13 文档终审复核）**：0.1 → 0.2 也**不**留存
-`references/0.1.0/`。理由：
-- 0.1.0 用户装到的是随 0.1.0 发的那份 skill（脚本与 `install` 都取同 tag 的包）；
-- 字面复制现在的 latest 会归档错内容：`v0.1.0` tag 里的 skill 是中文旧版，现在的 latest 是英文，并含 0.1.0 之后的行为；
-- 0.1.x 不能原地升级，旧版文档只在迁移期有用。迁移期的错配由 compatibility.md 的「On 0.1.0」对照表加迁移与退回步骤覆盖。
+## 现有的版本文件夹（2026-11-29）
 
-留存规则本身不变：0.2 → 0.3 时照常判断有没有行为断层；真要留存，内容必须取自对应 tag（`git show v<版本>:`），不能复制当时的 latest。
+- aproxy-cli、aproxy-format 都分三个文件夹：`references/latest/` 描述 0.2.x；`references/0.1.x/` 是 0.1.0 的文档，取自
+  `v0.1.0` tag 的中文原文，按 AGENTS.md 的 skill 标准改成英文，原文与 0.1.0 源码不符的几处按源码改正（CHANGELOG
+  「skill 按版本分文件夹」列了例子）；`references/0.1.x-to-0.2.x/` 是迁移指南（aproxy-cli：`moving.md` 步骤与退回、
+  `migrate.md`、`renamed-keys.md`、`differences.md`；aproxy-format：`moving.md` 讲转换器与 `agg.toml` 怎样换成
+  `[[format]]`）。aproxy-cli 的 `latest/compatibility/` 只剩 `versions.md`（该读哪个文件夹）与 `alpha.md`。
+- `aproxy migrate` 输出的 `section` 是相对 aproxy-cli `references/` 的路径，指向 `0.1.x-to-0.2.x/` 里的文件
+  （2026-11-29 交 t33 改值并加锚点测试）；移动这些文件或改标题时要同步改代码里的那份列表。
+- 0.1.0 的 `install --skills-only` 会把 0.2.0 的 skill 装到 0.1.0 的机器上，用户定不处理：0.2 的 skill 里有 0.1.x 的文件夹。
+- 此前的两次「不留存」例外（alpha → 0.1.0；2026-10-11 计划 D-9 的 0.1 → 0.2）已被上面的决定取代，git 历史可查。
 
 ## 持续更新义务
 
-**How to apply**：后续任何改变 CLI 用法、配置字段、默认值、行为语义、错误文案
-的代码改动，同一提交（或紧随其后的提交）必须同步更新 `references/latest/` 对应
-文档；行为断层的大版本发布前执行「复制 latest → references/<版本>/」留存动作（例外见上）。
-skill 与代码不一致 = 文档缺陷，与测试红灯同级对待。
+**Why:** skill 是 agent 操作 aProxy 的依据，与代码不一致就会让 agent 做错事。
+**How to apply:** 改变 CLI 用法、配置字段、默认值、行为语义、错误文案的改动，同一提交或紧随其后的提交同步更新
+`references/latest/`。skill 与代码不一致按文档缺陷处理，与测试红灯同级。
 
-**Evidence:** 用户 2026-09-07 定调与 2026-10-04 答复（见上）；计划 `.agents/plan/release-0.2.0.md` 的 D-9；
-2026-10-13 文档终审对 compatibility.md「On 0.1.0」对照表的核对（对 HEAD 代码）。
+**Evidence:** 用户 2026-09-07 定调；用户 2026-11-29 的几条消息（skill 换到 `.agents`；指路 skill 装进 `.agents` 与 `.claude`、
+可用参数关掉、仓库里不复制两份；latest 与旧版本分文件夹、迁移指南单独一个文件夹；skills-only 不处理）。
+**Recheck when:** 用户改变 skill 的位置或安装方式；0.2 → 0.3 发版前。
 
-**Recheck when:** 用户改变版本化策略；0.2 → 0.3 发版前。
-
-相关记忆：[[release-engineering]]（正式发布流程）。
+相关记忆：[[skill-version-folders]]、[[release-engineering]]。

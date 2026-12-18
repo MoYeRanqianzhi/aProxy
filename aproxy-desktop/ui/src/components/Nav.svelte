@@ -1,14 +1,17 @@
 <!--
   左侧导航：圆润的胶囊项，选中项是一块丁香色填充，带同色相的柔和投影。
   「实例」下面直接列出每个实例（状态点 + 端口 + 别名），一眼看到谁在线、谁在重试。
+  扩展加的页面（api.ui.addPage）排在「设置」前面，名字与图标由扩展给，认不出的图标用拼图。
   底部是看护者状态与版本号。
 -->
 <script lang="ts">
   import { t } from '../lib/i18n';
   import { ui, type Page } from '../lib/state.svelte';
   import { store } from '../lib/store.svelte';
-  import type { Instance } from '../lib/types';
-  import Icon, { type IconName } from './Icon.svelte';
+  import { aliasOf, dotOf, forwardOnly } from '../lib/view';
+  import { host } from '../lib/extensions/host.svelte';
+  import { textOf } from '../lib/packages.svelte';
+  import Icon, { type IconName, ICON_NAMES } from './Icon.svelte';
 
   const items = [
     ['overview', 'home'],
@@ -18,16 +21,10 @@
     ['settings', 'gear'],
   ] as const satisfies readonly (readonly [Page, IconName])[];
 
-  function dotOf(i: Instance): string {
-    if (i.status === 'stopped') return 'gray';
-    if (i.status === 'unresponsive') return 'coral';
-    if (i.status === 'restarting') return 'butter';
-    if (store.retrying.some((e) => e.port === i.port)) return 'sky breathe';
-    return i.status === 'active' ? 'mint breathe' : 'mint';
-  }
-
-  const retryingCount = $derived(store.retrying.length);
-  const watched = $derived(store.instances.filter((i) => i.status !== 'stopped').length);
+  /** 看护者管得着的：在运行、有可信运行记录的实例 */
+  const watched = $derived(store.cards.filter((c) => c.run !== null && c.liveness !== 'down').length);
+  /** 有安装正在进行、或检查到了新版本 */
+  const updateBadge = $derived((store.job !== null && store.job.end === null && store.job.fault === null) || store.offer?.updateAvailable === true);
 </script>
 
 <nav class="nav" aria-label={t('nav.main')}>
@@ -47,7 +44,7 @@
         <span class="label">{t('nav.instances')}</span>
       </div>
       <ul class="instances">
-        {#each store.instances as inst (inst.port)}
+        {#each store.cards as inst (inst.port)}
           <li>
             <button
               class="inst"
@@ -56,9 +53,9 @@
             >
               <span class="dot {dotOf(inst)}"></span>
               <span class="port mono">{inst.port}</span>
-              {#if inst.alias}<span class="alias">{inst.alias}</span>{/if}
+              {#if aliasOf(inst)}<span class="alias" title={inst.metadata?.aliases.join(', ')}>{aliasOf(inst)}</span>{/if}
               <!-- 仅转发（不重试）用和别处一样的警示胶带表示，窄栏里不占字 -->
-              {#if inst.forwardOnly}<span class="fo" title="{t('mode.forwardOnly')} / {t('mode.noRetry')}"><span class="sr-only">{t('mode.forwardOnly')}</span></span>{/if}
+              {#if forwardOnly(inst)}<span class="fo" title="{t('mode.forwardOnly')} / {t('mode.noRetry')}"><span class="sr-only">{t('mode.forwardOnly')}</span></span>{/if}
             </button>
           </li>
         {:else}
@@ -68,16 +65,26 @@
     </li>
 
     {#each items.slice(1) as [page, icon] (page)}
+      {#if page === 'settings'}
+        {#each host.pages as p (p.key)}
+          <li>
+            <button class="item" aria-current={ui.page === 'ext' && ui.extPage === p.key ? 'page' : undefined} onclick={() => ui.goExt(p.key)}>
+              <Icon name={ICON_NAMES.has(p.spec.icon ?? '') ? (p.spec.icon as IconName) : 'puzzle'} size={18} />
+              <span class="label">{textOf(p.spec.title, p.spec.id)}</span>
+            </button>
+          </li>
+        {/each}
+      {/if}
       <li>
         <button class="item" aria-current={ui.page === page ? 'page' : undefined} onclick={() => ui.go(page)}>
           <Icon name={icon} size={18} />
           <span class="label">{t(`nav.${page}`)}</span>
-          {#if page === 'logs' && retryingCount > 0}
-            <span class="badge sky" title={t('card.retryingN', { n: retryingCount })}>
-              <Icon name="umbrella" size={12} stroke={2.4} />{retryingCount}
+          {#if page === 'logs' && store.retrying > 0}
+            <span class="badge sky" title={t('card.retryingN', { n: store.retrying })}>
+              <Icon name="umbrella" size={12} stroke={2.4} />{store.retrying}
             </span>
           {/if}
-          {#if page === 'update'}
+          {#if page === 'update' && updateBadge}
             <span class="badge butter">{t('nav.updateBadge')}</span>
           {/if}
         </button>
@@ -95,10 +102,12 @@
         </span>
       </span>
     </button>
-    <div class="version">
-      <span class="mono">v0.2.0</span>
-      <span class="chip lilac">desktop</span>
-    </div>
+    {#if store.about}
+      <div class="version">
+        <span class="mono">v{store.about.version}</span>
+        <span class="chip lilac">{store.about.variant}</span>
+      </div>
+    {/if}
   </div>
 </nav>
 

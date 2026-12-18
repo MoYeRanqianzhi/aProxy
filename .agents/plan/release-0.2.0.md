@@ -320,9 +320,14 @@
   - 打包：一个脚本（输入取 `git ls-files`）打出一个带清单的可复现 zip，GitHub、npm、crate 三个渠道共用；删掉没有消费者的单
     skill 包；校验规则只在 Rust 里写一份；`.gitattributes` 给 skill 文件定 `eol=lf`。
   - 现有缺陷：`--skills-only` 与安装的 skill 支线之间没有锁，共用 `.dl`/`.staging`，并发时互删半成品。
-  - **0.1.0 的 skill 支线**：0.1.0 的 `upgrade` 一开始就并行下载目标版本的 skill，结局与二进制无关，C5 只拦得住二进制。
-    0.2.0 正式版之前，skills 资产要换名、npm 包内路径要换、crate 不再带 `.claude/skills/`，让 0.1.0 的三条渠道都找不到，
-    skill 原样不动。预发布版不受影响（0.1.0 的稳定通道不选预发布）。
+  - **0.1.0 的 skill 支线**（2026-11-27 t26 调查后改写；原先「`upgrade` 一开始就并行下载 skill」的判断是错的）：0.1.0 的在线
+    `upgrade` 先下载二进制、跑 `--version` 自证，通过之后才起 skill 支线（`v0.1.0:src/commands/install.rs:333-383`）；0.2.0 的
+    版本行过不了它的探测，所以普通升级碰不到 skill。漏口只有 0.1.0 的 `aproxy install --skills-only`：它自己查通道的 latest，
+    0.1.0 的 skill 文档也教 agent 用它单独更新；0.2.0 成为正式版之后，它会把 0.2.0 的文档装到仍是 0.1.0 的机器上。堵法是三个
+    渠道的 skill 包都换坐标（调查报告在私有的 `t26-skill-pack.md`，提议 GitHub 资产与 npm 包内路径换名、crate 只带一个 zip）。
+    代价：已发布的四个 alpha 升到换名后的版本时自动更新 skill 会失败（只告警，二进制照装），要在新版本里手动
+    `aproxy skill install` 一次。**用户 2026-11-29 定：不处理**——0.2.0 的 skill 本身也写了 0.1.0 的部分（2026-11-29 起 0.1.0
+    的文档单独放在 `references/0.1.0/`，迁移指南单独一个目录），装到 0.1.0 的机器上也查得到对应内容。
 
 ### W5 UI（Tauri 2，编进本体）
 - 接入真实数据（换掉演示数据）的架构、去留与分段另见 [w5-real-data](w5-real-data.md)（2026-11-19）。
@@ -452,10 +457,54 @@
   - crates.io：默认 feature 含 UI，`cargo install aproxy` 需要包里带构建好的前端，Linux 还要 GTK 开发库；
     无 UI 用 `--no-default-features`。
   - 前端技术栈（体积会编进二进制）、UI 偏好（Mica 开关、主题）存哪里（倾向 settings.json 的 `ui` 段，随 W2 定）、
-    发版矩阵与体积、macOS（不在 0.2.0 范围）。
+    发版矩阵与体积、macOS（2026-11-24 起进 0.2.0 范围，见 W8）。
 
 ### W6 审查发现的修复与重构
 - 待审查报告。
+
+### W8 macOS 支持（用户 2026-11-24：「本次需要确保macOS端在0.2.0也能正常运行」）
+- 取代 2026-10-04「0.1.0 不处理 macOS」的定调；验收照 [macOS 支持](../memory/2026-09-12-macos-support-required.md)
+  的标准：CI macos job 全绿，加 macOS 上的行为实测（看护者、进程身份、install 宣告与滚动升级、桌面窗口）。
+- 做法：分支 `probe/macos`（worktree `.worktrees/macos-probe`）上的排查工作流 `macos-probe.yml` 在 GitHub 的
+  macOS runner 上跑全部测试、不在第一个失败处停下，给出完整的失败清单；修复交 Codex，每轮推到该分支验证。
+  需要交互式验证时，用户提议经服务器 SSH 反向通道连到 runner（方案待用户确认）。排查分支不并入 main，
+  修复以正常提交进 master。
+- 现状（2026-11-24）：0.2.0 的进程登记表已有 macOS 实现（`aproxy-ipc/src/ledger.rs` 用 `proc_pidinfo`），
+  2026-09 记下的 3 个 lib 测试在 macOS 上已通过；`src/process.rs` 的 `imp_process`（创建时间、镜像路径）
+  仍只读 `/proc`。CI 的 macos job 跑 `cargo test` 不带 `--no-fail-fast`，此前只看得到第一个失败的测试文件。
+- 2026-11-24 排查结果：macOS 上 34 个测试失败（12 个测试文件），根因归成五类（进程创建时间、僵尸判定、镜像路径
+  读不到；测试把「绑定未监听」当连不上、绑 127.0.0.2），清单与分组写在任务书 `.agents/codex.local/t15-macos.md`，
+  交 Codex（t15，分支 `codex/t15-macos`，worktree `.worktrees/macos-fix`）。真机已过：启动、状态、转发、doctor、
+  停止、看护者拉起被杀实例与被实例补种、restart、`install --from` 与同版本滚动升级、`install --force` 的确认；
+  已复现的缺陷：管辖检查在 macOS 上被跳过。
+- 界面（用户 2026-11-24：渲染正确只认截图；标题栏要自定义，不用系统原生的）：macOS 改成 Overlay 标题栏
+  （`37035d17`），交通灯 y=24.5 是截图量出来的（tao 的 y 不是按钮顶边，见 `aproxy-desktop/src/lib.rs` 的
+  TRAFFIC_LIGHTS）；浅色、深色、拖动、双击缩放、⌘K、各页面都在 runner 上截图核对过。截图做法：交互工作流
+  `macos-shell.yml` 的等待步骤代为 `screencapture`（经 SSH 起的进程没有屏幕录制权限），鼠标用 `cliclick`。
+  同一轮修了最小宽度下三处各平台共有的问题（`cc752669`、`77224738`）。
+- 还没做：macOS 菜单栏的应用名显示为小写的 `aproxy`（裸二进制取进程名；之后 t17 按用户 2026-11-25 的决定生成
+  `~/Applications/aProxy.app`，从它打开时的名字待真机确认，见 TODO）；
+  配置页显示的路径会被规范化成 `/private/tmp/...`，与实例页的 `/tmp/...` 不一致（家目录下的配置不受影响）；
+  t15 合入后在 runner 上再截一轮，并在 Windows 上确认标题栏没有变化。
+- 2026-11-25 进展（三平台外观，规矩见记忆 desktop-window-chrome、desktop-screenshots）：
+  - 横向滚动条：概览页下半区与日志详情 format 页挤压布局（`c736c636`），滚动条改丁香紫胶囊（`493d5892`）；
+    浏览器逐页审计 900–1440px、中英文无溢出，macOS 与 Windows runner 截图确认。
+  - Linux 自定义标题栏（`2020a6b3`）：去掉装饰、页面画三个窗口按钮；实测脚本 `linux-titlebar.py` 在
+    `probe/screenshots` 分支，结果待看。
+  - Windows 截图换到 `windows-11-arm`（Server 2025 是 Windows 10 外观）。Server 2025 上演示模式的深色场景里，
+    右上角按钮区停在浅色底（像素 `#f4f2fd`）；同样的深色偏好在本机 Windows 11 真实模式下正常。截图脚本已加
+    `DWMWA_CAPTION_COLOR` 回读，看 Windows 11 上是否复现再定修法。
+  - 截图画质：runner 都是 1 倍显示，macOS 的显示器用 `displayplacer` 调到 1920×1080（窗口 1200×780）；
+    Linux 打算 `GDK_SCALE=2`，Windows 200% 缩放待试。
+  - 截图工作流定稿（还没做）：场景要覆盖每个细节页（需要演示模式能指定打开哪一页、哪个浮层）；完整图集强推到
+    专门分支（单提交），README 典型图经 PR；改 main 的 `.github/` 前先告诉用户。
+  - Codex：t13（迁移）按审查 v27 修订、t15（macOS）按审查 v28 修订，两份都已做完并挑进 master（2026-11-25，
+    `50268290`–`3ba6ffba`、`5b02e2d5`–`94911ac5`）。两个分支各自测过（Codex 报告 t13 两个变体各 1327 通过；t15 在
+    macOS arm64 上两个变体各 1317 通过、Windows 各 1314 通过），合在一起之后只看 CI。
+  - 截图（2026-11-25，`probe/screenshots`，run 45461577104）：三平台 × 17 场景 × 3 个变体各 51 张，尺寸统一
+    （Windows 1202×812、macOS 与 Linux 1200×780）。Windows 11 深色按钮区停在浅色的原因是窗口调用并发执行乱了序，
+    改成排队（`7d2a3bf0`）后 51 张逐张比对同色；Linux 标题栏九项实测全过；弹窗遮罩不再盖标题栏（`8a703fb7`）。
+    剩 macOS 截图时窗口不在前台（交通灯灰），`0115fe33` 已修，等下一轮确认后发布图集分支。
 
 ### W7 发布
 - 版本 0.2.0（是否先发预发布版待定）、CHANGELOG、README / docs / skill 同步、skill references 是否留存
@@ -494,7 +543,7 @@
 - 阶段 2，契约块：✓ B0 → ✓ B1 → ✓ B2 → ✓ B3 → ✓ B4 → ✓ **tag alpha.2**（2026-11-17）→ ✓ B5 → ✓ B6 → ✓ B7 → ✓ B8 → ✓ B9 → ✓ **tag alpha.3**（2026-11-19）→
   B10a → B10b、B10c → B10d → B11 与 W2c → ✓ **tag alpha.4**（2026-11-21，打在 cf8916b；Release 47 个资产，四个 crate 已在 crates.io）。B12（文档、skill、记忆）随各块。alpha.2 之后补跨版本强制安装
   的 CI 测试（TODO 的 W2b 一条）。
-- 阶段 3：W4 `aproxy skill`、W3 i18n、W5 界面接入真实数据（前端可提前对 §6 的形状做 mock 侧的工作）→ **tag beta.1**。
+- 阶段 3：W4 `aproxy skill`、W3 i18n、W5 界面接入真实数据（前端可提前对 §6 的形状做 mock 侧的工作）→ ✓ **tag beta.1**（2026-11-27，打在 b86f4afa）。
 - 阶段 4：W6 修复（含 restart 偶发、`install --from` 降级检查）、0.1.0 skill 支线的防护（W4 一节最后一条：skills 资产换名、
   npm 包内路径换、crate 不再带 `.claude/skills/`）、性能重测与优化（[perf-0.2.0](perf-0.2.0.md)）、文档与 README 截图、W7 撤回预发布措辞与重写 SECURITY.md →
   **tag rc.1** → **v0.2.0**（aproxy-envelope 同时发 0.2.0；aproxy-format 0.2.0 随后走 format-v* 线，见 TODO 的 envelope 一条）。
@@ -1246,3 +1295,57 @@
   - **验证**（Codex 在 Windows 上跑的，aeb902b）：`cargo fmt --all` 无改动；headless 全量 1094 通过、0 失败、10 忽略；
     headless、desktop 与 Linux 交叉三种 clippy 零输出；离线 SDK 16 组（12 组解析、4 组中止）都过。
     合入后 main 的 CI（44751631017）九个门槛任务全绿。
+- **W5b — desktop operations and Tauri bridge (implemented).** The window has one home view, 32 explicitly granted commands, acknowledged invalidations and on-demand history. The injected host handles identity-checked control, locked redacted forms, private preferences/bookmarks, the installed binary’s update stream and opt-in login restore. A hidden window drains an active installer through its terminal event and exit. No public CLI or installer wire format changed. The handover waiter rereads durable state after exit and preserves private failure evidence; the original CI child's exact exit was not recoverable.
+  - **Verification before final acceptance:** `cargo fmt --all -- --check`, both workspace Clippy variants, `cargo test -p aproxy-ipc --locked` (33; all features 88 + 1 doctest), headless library (458), `contract_v0_2` (5), `install_flow` (13) and `desktop_ops` (9 through update/state) passed. The isolated Windows registration and hidden-help tests subsequently passed individually. In a real WebView2 window, reload/resync and close-during-install worked against temporary homes and an offline installer. The Windows login carrier was measured, not registered in the real Run key. The arm64 macOS headless library was cross-checked; no Mac login was tested.
+  - **Reviewed bridge behavior:** Run forms echo the read file token; history withholds unsafe rows and checks decoded body bytes across chunk boundaries. Pinning verifies a live source; unrelated churn no longer invalidates a cursor. Closing the window reaps a check but drains an accepted installer independently of inherited output handles. Release alignment resolves the desktop’s exact IPC pin in a separately retagged scratch workspace. Targeted Windows checks: `cargo test -p aproxy-ipc --locked --all-features` (94 unit + 1 doc), and headless `desktop_ops` (16), `proxy_integration` (118) and `contract_v0_2` (5). The intermittent Windows `stop` failure had no exit status in the CI log; the assertion now records it.
+  - **W5c inherits** [the command, event and migration contract](w5b-desktop-api.md), not a finished frontend. Replace the mock backend, handle invalidations and unavailable history, and do not invent stopped profiles, daily rescue counts or release notes. The installed version can differ from the running window until it is reopened.
+- **W3 — CLI language and fixed-English worker output (implemented).** Both CLIs resolve the reader's language once; paired Rust messages check parameters and count forms. Machine documents, IPC, role stderr and forensic records use English, independently of the worker's environment. Help options retain their original order; editable format templates translate only comments. Three private evidence slots allow a later reader to explain an error in its own language. Old, incomplete or foreign evidence remains verbatim. The force route and public wire shapes are unchanged. See [the contributor note](w3-i18n.md).
+  - **Verification before final acceptance:** `cargo clippy --workspace --exclude aproxy-desktop --all-targets --no-default-features --locked -- -D warnings`; headless `cargo test --no-default-features --locked --lib` (463), `--test contract_v0_2` (5), `--test proxy_integration` (118), `--test format_protocol` (166, 2 ignored), `--test worker_language` (1) and `--test startup_compat` (1). Mixed-version startup was also exercised with the original reader and original writer. `cargo test -p aproxy-format --locked` (56 unit + 61 e2e, 1 ignored); generated TOML compared as parsed values at the same path in both languages. `python tests/i18n_origins.py`: 880 definitions, 156 Chinese drafts for previously English-only text. Whole-suite and cross-platform gates follow this record.
+  - **Measurement:** Paired catalog text is 60,216 Chinese and 61,145 English UTF-8 bytes across count forms. Release executable deltas are measured separately for headless, desktop and the format tool; string bytes are not a proxy for binary size. The featureless IPC dependency closure and code table remain unchanged.
+- **W5e — Desktop extension packages and Rust authorization (implemented; renderer qualification outstanding).** Copied page, mascot and theme packages are inspected without running them. Enablement follows the digest of all files. The [host contract](w5e-extensions.md) specifies the frame/port binding and 19 desktop commands; the Rust bridge separates extension reads from page selections. Each write is attributed and checked against the exact target before execution. Install always asks, instance verbs may be remembered per digest and home, and config writes are not offered.
+  - **Verification on Windows:** `cargo test --workspace --exclude aproxy-desktop --no-default-features --locked --no-fail-fast` (1298 passed, 0 failed, 11 ignored); `cargo test --workspace --locked --no-fail-fast` (1298 passed, 0 failed, 11 ignored). Gate L included the headless `desktop_extensions` (17), `desktop_ops` (16) and `worker_language` (2) targets. Both workspace all-targets Clippy variants and the headless `x86_64-unknown-linux-gnu` cross-Clippy passed with warnings denied. Local mirrors and the manual-clock child now report their bound ephemeral ports; the language comparison waits on the raw status document without dropping any fields.
+  - **Release boundary:** Themes need no script engine. Windows has a verified-shell check, a top-document-only keyed sender and native WebView2 hooks, but its compiled qualification switch is closed. The lead's shipped shell, host and real-window checks are separate; the Rust gates did not exercise a browser or run native Unix tests. Linux/macOS scripts remain unverified. Enabling a script would trust it with redacted reads; the headers and hooks do not prove that speculative loads, DNS or WebRTC cannot disclose them.
+- **W5e——主题包与扩展包（Rust 一侧，t10b，2026-11-23）。** 本地 ZIP 或目录的快照、可选的匿名 GitHub 仓库与 release 核对、
+  原子的包变更、有类型的 `desktop.toml`、扩展的设置、存储与文件，以及 `aproxy-pkg` 资源协议，都已实现。它取代上面沙箱与
+  租约那一条：装好的扩展在主页面里运行；安装之前，页面对每条适用的提醒分别要一次确认。见[页面契约](w5e-extensions.md)。
+  - **验证：** Windows 上 `cargo test --workspace --exclude aproxy-desktop --no-default-features --locked --no-fail-fast` 与
+    `cargo test --workspace --locked --no-fail-fast` 各为 1,290 通过、0 失败、11 忽略。Gate L 含 39 个 IPC 单测与 4 个文档测试、
+    467 个 headless 库测试、5 项冻结的 v0.2 契约检查、10 个包测试、16 个桌面操作测试与码表测试。headless、带界面与交叉编译到
+    Linux 的 headless 全目标 Clippy 都在拒绝警告的设置下通过。在空的 target 里，先构建 `format-echo` 示例再跑只含库的测试。
+  - **边界：** 这里没有 format 的 control 进程（t10c），页面一侧由主代理另做（`596bb92c`，错误对齐在 `3e47277e`）。GitHub API
+    的测试只走回环地址。真实窗口里的拖放、相对路径的字体与模块、注入的样式、重新激活，以及 macOS 原生的进程存活判断，
+    留给主代理与 CI。
+- **W5e——format 的 control 进程与单独重启（Rust 一侧，t10c，2026-11-24）。** 每个条目可以另起一个 control 进程；命令行与
+  窗口可以只重启选中的 format，不换实例、不打断在途的流式响应、不重读 `config.toml`。spawn 模式的消息可以并发到 `pool_max`。
+  桌面按运行实例列出条目，包地址的第一段可以带激活代号（`<id>~<generation>`），让相对路径的资源换代时拿到新的缓存键。
+  见[协议与窗口契约](w5e-extensions.md#format-control-and-restart-as-built)。
+  - **验证：** Windows 上两种全量测试各为 1,303 通过、0 失败、11 忽略；headless、带界面与交叉编译到 Linux 的全目标 Clippy
+    都在拒绝警告的设置下通过（Linux 只编译，没有执行测试）。
+  - **边界：** control 改动何时影响请求进程由 format 作者决定。扩展 API、实例卡片，以及相对模块与字体换代在各个真实 webview
+    里的表现，归页面一侧。
+- **W7 — explicit settings/config migration after a 0.1.x reinstall.** `aproxy migrate --dry-run` previews the documented key moves; `aproxy migrate` backs up and validates each rewritten file. Current files, unrelated unknown keys and choices about formats or unbound credentials are not rewritten. Normal readers remain strict; legacy-file diagnostics point to preview rather than running it. With explicit paths, only those configurations are targeted; without paths, discovery uses aliases, the default config, declared directories and the home itself. Desired-state records and running instances are not migrated.
+  - **Verification:** The mixed-home CLI test checks byte-identical preview and originals, a real port-0 start/stop with the migrated alias, partial success and an idempotent rerun. See [the validation boundary](../memory/migration-validation-boundary.md).
+- **W8 — native macOS process support.** Supersedes the investigation baseline above. The watchdog, startup
+  waiter and installer distinguish a dead-but-unreaped process from a live one. Installation jurisdiction and
+  force-install stray reporting can read native executable paths; the frozen ledger and the rule that strays
+  are never killed are unchanged. See [Darwin exit evidence](../memory/darwin-exit-evidence.md).
+  - **Verified on arm64 macOS:** both workspace variants passed (1,317 passed, 0 failed, 12 ignored each),
+    as did both all-target Clippy gates. `--adopt` moved an outside instance into `bin/`, force-install restored
+    two instances and left an unregistered executable alive, and a mismatched marker protected a suspended process.
+  - **Other platforms:** both Windows suites passed (1,314 passed, 0 failed, 11 ignored each), as did desktop
+    and headless Clippy and the Linux cross-check. Native Linux also passed the force contract, raw-byte directory
+    containment and owned-child rollback tests.
+  - **Exit and identity:** closing IPC is not proof that an instance has released its port. A rolling stop waits
+    for positive exit evidence; an aged handoff file is kept on an unknown writer status unless a `.result`
+    marker proves PID reuse. Rollback can kill and reap its own Unix child. For a non-child on macOS, the
+    last start-time comparison and `kill(pid)` are separate calls; PID reuse between them is still possible.
+  - **Frozen force-install boundaries:** each home belongs to one OS user. Pre-confirmation cleanup treats an
+    unreadable creation time as an exited installer. In an unsupported writable home shared by users, one
+    installer could therefore delete another live user's `install/force/<pid>/` and its staged binary.
+    The final stray report also applies Linux's ` (deleted)` suffix normalization on macOS: a literal suffix
+    is omitted. Its lossy input can conflate non-Unicode directory names on filesystems that permit them;
+    this affects reporting, not which processes are killed. Ordinary install compares native path components.
+  - **Boundary:** workflow changes are proposals, not evidence of a hosted CI gate or an interactive desktop test.
+- **Instance launch provenance.** `start`, `restart` and `restore` accept `--reason` and `--note`. Status, the instance record and the log show the most recent launch; login, watchdog and rolling install carry their own reasons. The restore record and cross-version `__serve` arguments stay unchanged. This covers instance starts, not plugin execution.
+- **Desktop card launch provenance.** The window backend supplies the last start’s reason and display-scrubbed note for the sampled run. A waiting restore does not borrow the previous run’s explanation. See the [card contract](w5e-extensions.md#instance-launch-provenance).
+- **Static configuration chains.** `aproxy config show --chain` lists the available views. `overrides` shows the effective and shadowed layers, withheld credentials and per-instance keys; `formats` shows the declared stage order, decision candidates and retry segment. Both views use the file as it would start now, not a running instance or a format handshake. Text is localized; `--json` returns a single versioned document.

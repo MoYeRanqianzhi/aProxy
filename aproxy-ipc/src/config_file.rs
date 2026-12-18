@@ -11,6 +11,7 @@
 //!
 //! 诊断的 `message` 是英文；显示端按码去说各自语言的话。
 
+use crate::i18n::diagnostic::Reason;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -26,7 +27,8 @@ use toml_edit::{Item, TableLike};
 /// 统一解释：非法值要在 validate() 里点名字段报错——若直接让 serde 解析成
 /// 枚举，settings.json 里的一个笔误会让整个文件解析失败、静默回退成全默认
 /// （连别名一起丢），用户看不到是哪个字段错了。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KeepaliveTrigger {
     /// 客户端 Accept 头含 `text/event-stream`（0.1.0 之前的唯一判定）
     Accept,
@@ -116,8 +118,18 @@ pub fn compile_retry_pattern(pattern: &str) -> Result<regex::Regex, regex::Error
     regex::Regex::new(&format!("^(?:{pattern})$"))
 }
 
+/// 正文中搜索错误标记，不像 path 那样自动锚定。空字符串会无意间命中一切响应，
+/// 所以要求显式写出表达式；要匹配空正文可用 `^$`，不限制正文则省略这个键。
+pub fn compile_retry_body_pattern(pattern: &str) -> Option<regex::Regex> {
+    if pattern.is_empty() {
+        return None;
+    }
+    regex::Regex::new(pattern).ok()
+}
+
 /// 请求的默认投递方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Delivery {
     /// 边收边转，不缓冲、不重试
     Forward,
@@ -135,7 +147,8 @@ impl Delivery {
 }
 
 /// format 程序参与的阶段。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stage {
     Request,
     Retry,
@@ -174,7 +187,8 @@ impl Stage {
 }
 
 /// format 程序的进程方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Process {
     /// 每条消息起一个进程
     Spawn,
@@ -183,7 +197,7 @@ pub enum Process {
 }
 
 /// 一条 `[[format]]`。没写的键已经填上默认值。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FormatEntry {
     /// 在列表内唯一；没写时取 `command` 的文件名主干
     pub name: String,
@@ -211,12 +225,17 @@ impl FormatEntry {
 }
 
 /// 一条 `[[retry.rules]]`。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RetryRule {
     /// 对客户端请求的「路径?查询串」整体匹配的正则（自动锚定）；没写 = 任何路径
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// 上游状态码；没写 = 任何状态码
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Vec<u16>>,
+    /// 上游失败响应的完整 UTF-8 正文上搜索的正则；没写时无需读取或解码正文。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// 第 N 次尝试失败、命中这条规则且 N ≥ 它，就停；0 = 不限（写在宽规则前面当豁免）
     pub max_attempts: u32,
 }
@@ -333,7 +352,9 @@ pub fn parse(text: &str, file: &Path) -> (FileConfig, Vec<Diagnostic>) {
                 key: None,
                 line: position.map(|p| p.0),
                 column: position.map(|p| p.1),
-                message: format!("TOML syntax error: {}", e.message()),
+                message: Reason::TomlSyntax {
+                    error: e.message().to_owned(),
+                },
                 details: Map::new(),
             });
             return (FileConfig::default(), ctx.diagnostics);
@@ -417,7 +438,7 @@ fn read_keepalive_trigger(ctx: &mut Ctx, t: &Tbl) -> Option<KeepaliveTrigger> {
             "config_invalid_value",
             &t.key_path("trigger"),
             span,
-            "keepalive.trigger = \"always\" cannot be set in the config file: it would break non-streaming clients. Only a format can ask for it, per request".to_string(),
+            Reason::AlwaysTrigger,
             json!({ "reason": "per_request_only" }),
         );
         return None;
@@ -428,9 +449,7 @@ fn read_keepalive_trigger(ctx: &mut Ctx, t: &Tbl) -> Option<KeepaliveTrigger> {
             "config_invalid_value",
             &t.key_path("trigger"),
             span,
-            format!(
-                "keepalive.trigger must be \"accept\", \"body_stream\" or \"any\", not {value:?}"
-            ),
+            Reason::Trigger { value },
             json!({ "reason": "not_one_of" }),
         );
     }
@@ -449,7 +468,9 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
             "config_invalid_value",
             &rule.key_path("path"),
             rule.span_of("path"),
-            format!("not a valid regular expression: {e}"),
+            Reason::Regex {
+                error: e.to_string(),
+            },
             json!({ "reason": "invalid_regex" }),
         );
     }
@@ -463,7 +484,7 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
                         "config_invalid_value",
                         &rule.key_path("status"),
                         rule.span_of("status"),
-                        format!("{code} is not an HTTP status code (100-599)"),
+                        Reason::HttpStatus { code },
                         json!({ "reason": "out_of_range" }),
                     );
                     None
@@ -471,14 +492,17 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
             })
             .collect()
     });
-    // 只定了形状、还没实现的匹配器：明说不支持，而不是当成不认识的键
-    if rule.touch("body") {
+    let body = rule.string(ctx, "body");
+    if body
+        .as_deref()
+        .is_some_and(|p| compile_retry_body_pattern(p).is_none())
+    {
         ctx.push(
-            "config_not_supported",
+            "config_invalid_value",
             &rule.key_path("body"),
             rule.span_of("body"),
-            "the body matcher of retry rules is not implemented in this version".to_string(),
-            json!({}),
+            Reason::BodyMatcher,
+            json!({ "reason": "invalid_regex" }),
         );
     }
     let max_attempts = rule
@@ -489,7 +513,7 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
             "config_missing_key",
             &rule.key_path("max_attempts"),
             rule.span(),
-            "a retry rule needs max_attempts (0 means no limit)".to_string(),
+            Reason::RetryLimit,
             json!({}),
         );
     }
@@ -497,6 +521,7 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
     (ctx.error_count() == before).then(|| RetryRule {
         path,
         status,
+        body,
         max_attempts: max_attempts.unwrap_or(0),
     })
 }
@@ -510,14 +535,14 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_missing_key",
             &entry.key_path("command"),
             entry.span(),
-            "a format needs command".to_string(),
+            Reason::MissingCommand,
             json!({}),
         ),
         Some(command) if command.trim().is_empty() => ctx.push(
             "config_invalid_value",
             &entry.key_path("command"),
             entry.span_of("command"),
-            "command must not be empty".to_string(),
+            Reason::EmptyCommand,
             json!({ "reason": "empty" }),
         ),
         #[cfg(windows)]
@@ -526,13 +551,15 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.rsplit_once('.'))
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) =>
+                .is_some_and(|(_, ext)| {
+                    ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                }) =>
         {
             ctx.push(
                 "config_invalid_value",
                 &entry.key_path("command"),
                 entry.span_of("command"),
-                "batch files cannot be format commands; put the interpreter in command and the script in args".into(),
+                Reason::BatchCommand,
                 json!({ "reason": "batch_file" }),
             )
         }
@@ -559,7 +586,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_invalid_value",
             &entry.key_path("name"),
             entry.span_of("name").or_else(|| entry.span_of("command")),
-            "set name to 1–64 UTF-8 bytes without control characters".to_string(),
+            Reason::FormatName,
             json!({ "reason": reason }),
         );
     }
@@ -582,7 +609,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_missing_key",
             &entry.key_path("stages"),
             entry.span(),
-            "a format needs stages".to_string(),
+            Reason::MissingStages,
             json!({}),
         ),
         None => {}
@@ -592,7 +619,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
                     "config_invalid_value",
                     &entry.key_path("stages"),
                     entry.span_of("stages"),
-                    "stages must name at least one stage".to_string(),
+                    Reason::EmptyStages,
                     json!({ "reason": "empty" }),
                 );
             }
@@ -605,16 +632,16 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
                         "config_not_supported",
                         &entry.key_path("stages"),
                         entry.span_of("stages"),
-                        "the admit stage is not implemented in this version".to_string(),
+                        Reason::AdmitStage,
                         json!({}),
                     ),
                     None => ctx.push(
                         "config_invalid_value",
                         &entry.key_path("stages"),
                         entry.span_of("stages"),
-                        format!(
-                            "{stage:?} is not a stage; the stages are request, retry, decide, response, stream, heartbeat and notify"
-                        ),
+                        Reason::UnknownStage {
+                            stage: stage.to_string(),
+                        },
                         json!({ "reason": "not_one_of" }),
                     ),
                 }
@@ -632,7 +659,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_invalid_value",
             &entry.key_path("pool_max"),
             entry.span_of("pool_max"),
-            "pool_max must be at least 1".to_string(),
+            Reason::EmptyPool,
             json!({ "reason": "out_of_range" }),
         );
     }
@@ -658,8 +685,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_invalid_value",
             &entry.key_path("breaker_cooldown_secs"),
             entry.span_of("breaker_cooldown_secs"),
-            "breaker_cooldown_secs must not be 0; set breaker_failures = 0 to turn the breaker off"
-                .to_string(),
+            Reason::BreakerCooldown,
             json!({ "reason": "out_of_range" }),
         );
     }
@@ -671,7 +697,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_conflict",
             &entry.key_path("stages"),
             entry.span_of("stages"),
-            "a format cannot declare both response and stream".to_string(),
+            Reason::StageConflict,
             json!({}),
         );
     }
@@ -680,7 +706,7 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
             "config_conflict",
             &entry.key_path("process"),
             entry.span_of("stages"),
-            "a format that declares stream or notify must use process = \"persistent\"".to_string(),
+            Reason::PersistentStage,
             json!({}),
         );
     }
@@ -723,15 +749,24 @@ fn check_format_chain(ctx: &mut Ctx, formats: &[FormatEntry], tables: &[Tbl]) {
     let mut retry_seen: Option<&str> = None;
     for format in formats {
         let (path, span) = position(format).unwrap_or_else(|| ("format".to_string(), None));
+        // all 始终选择整个列表；显式名和从命令推导出的名字使用同一个命名空间。
+        if format.name == "all" {
+            ctx.push(
+                "format_name_reserved",
+                &format!("{path}.name"),
+                span.clone(),
+                Reason::ReservedFormat,
+                json!({"name":"all"}),
+            );
+        }
         if !seen.insert(format.name.as_str()) {
             ctx.push(
                 "config_conflict",
                 &format!("{path}.name"),
                 span.clone(),
-                format!(
-                    "two formats are named {:?}; names must be unique in the list",
-                    format.name
-                ),
+                Reason::DuplicateFormat {
+                    name: format.name.clone(),
+                },
                 json!({}),
             );
         }
@@ -744,10 +779,10 @@ fn check_format_chain(ctx: &mut Ctx, formats: &[FormatEntry], tables: &[Tbl]) {
                 "config_conflict",
                 &format!("{path}.stages"),
                 span,
-                format!(
-                    "format {:?} comes after {earlier:?}, which declares retry, so it must declare retry too: on a retry the earlier format produces a new request and this one has to process it again",
-                    format.name
-                ),
+                Reason::RetryChain {
+                    name: format.name.clone(),
+                    earlier: earlier.to_owned(),
+                },
                 json!({}),
             );
         }
@@ -763,7 +798,7 @@ fn narrow(ctx: &mut Ctx, table: &Tbl, key: &'static str, value: u64) -> Option<u
                 "config_invalid_value",
                 &table.key_path(key),
                 table.span_of(key),
-                format!("{value} is too large"),
+                Reason::TooLarge { value },
                 json!({ "reason": "out_of_range" }),
             );
             None
@@ -829,7 +864,7 @@ impl Ctx<'_> {
         code: &'static str,
         key: &str,
         span: Option<std::ops::Range<usize>>,
-        message: String,
+        message: Reason,
         details: Value,
     ) {
         let position = span.map(|span| line_column(self.text, span.start));
@@ -885,11 +920,6 @@ impl<'a> Tbl<'a> {
         self.table.get(key).filter(|item| !item.is_none())
     }
 
-    /// 记下这个键认识，返回它在不在
-    fn touch(&self, key: &'static str) -> bool {
-        self.get(key).is_some()
-    }
-
     /// 这个键在不在（不改变「认识」的记录）
     fn has(&self, key: &str) -> bool {
         self.table.get(key).is_some_and(|item| !item.is_none())
@@ -918,12 +948,12 @@ impl<'a> Tbl<'a> {
             .map(str::to_string)
     }
 
-    fn wrong_type(&self, ctx: &mut Ctx, key: &str, expected: &str) {
+    fn wrong_type(&self, ctx: &mut Ctx, key: &str, expected: fn(String) -> Reason) {
         ctx.push(
             "config_type",
             &self.key_path(key),
             self.span_of(key),
-            format!("{} must be {expected}", self.key_path(key)),
+            expected(self.key_path(key)),
             json!({}),
         );
     }
@@ -937,7 +967,7 @@ impl<'a> Tbl<'a> {
         match item.as_str() {
             Some(value) => Some((value.to_string(), self.span_of(key))),
             None => {
-                self.wrong_type(ctx, key, "a string");
+                self.wrong_type(ctx, key, |key| Reason::ExpectedString { key });
                 None
             }
         }
@@ -958,14 +988,16 @@ impl<'a> Tbl<'a> {
                         "config_invalid_value",
                         &self.key_path(key),
                         self.span_of(key),
-                        format!("{} must not be negative", self.key_path(key)),
+                        Reason::Negative {
+                            key: self.key_path(key),
+                        },
                         json!({ "reason": "out_of_range" }),
                     );
                     None
                 }
             },
             None => {
-                self.wrong_type(ctx, key, "an integer");
+                self.wrong_type(ctx, key, |key| Reason::ExpectedInteger { key });
                 None
             }
         }
@@ -975,7 +1007,7 @@ impl<'a> Tbl<'a> {
         let item = self.get(key)?;
         let value = item.as_bool();
         if value.is_none() {
-            self.wrong_type(ctx, key, "true or false");
+            self.wrong_type(ctx, key, |key| Reason::ExpectedBoolean { key });
         }
         value
     }
@@ -1001,11 +1033,11 @@ impl<'a> Tbl<'a> {
                 "config_invalid_value",
                 &self.key_path(key),
                 span,
-                format!(
-                    "{} must be one of {}, not {value:?}",
-                    self.key_path(key),
-                    names.join(", ")
-                ),
+                Reason::OneOf {
+                    key: self.key_path(key),
+                    choices: names.join(", "),
+                    value,
+                },
                 json!({ "reason": "not_one_of" }),
             );
         }
@@ -1021,7 +1053,7 @@ impl<'a> Tbl<'a> {
                 .collect()
         });
         if values.is_none() {
-            self.wrong_type(ctx, key, "an array of strings");
+            self.wrong_type(ctx, key, |key| Reason::ExpectedStrings { key });
         }
         values
     }
@@ -1032,7 +1064,7 @@ impl<'a> Tbl<'a> {
             .as_array()
             .and_then(|array| array.iter().map(toml_edit::Value::as_integer).collect());
         if values.is_none() {
-            self.wrong_type(ctx, key, "an array of integers");
+            self.wrong_type(ctx, key, |key| Reason::ExpectedIntegers { key });
         }
         values
     }
@@ -1047,7 +1079,7 @@ impl<'a> Tbl<'a> {
                 .collect()
         });
         if values.is_none() {
-            self.wrong_type(ctx, key, "a table of strings");
+            self.wrong_type(ctx, key, |key| Reason::ExpectedStringTable { key });
         }
         values
     }
@@ -1058,7 +1090,7 @@ impl<'a> Tbl<'a> {
         match item.as_table_like() {
             Some(table) => Some(Tbl::new(table, self.key_path(key))),
             None => {
-                self.wrong_type(ctx, key, "a table");
+                self.wrong_type(ctx, key, |key| Reason::ExpectedTable { key });
                 None
             }
         }
@@ -1089,7 +1121,7 @@ impl<'a> Tbl<'a> {
                 .collect()
         });
         if inline.is_none() {
-            self.wrong_type(ctx, key, "an array of tables");
+            self.wrong_type(ctx, key, |key| Reason::ExpectedTables { key });
         }
         inline
     }
@@ -1108,7 +1140,9 @@ impl<'a> Tbl<'a> {
                 "config_unknown_key",
                 &self.key_path(&key),
                 self.span_of(&key),
-                format!("unknown key {}", self.key_path(&key)),
+                Reason::UnknownKey {
+                    key: self.key_path(&key),
+                },
                 json!({}),
             );
         }

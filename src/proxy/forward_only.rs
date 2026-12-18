@@ -18,7 +18,7 @@ struct RequestTap {
     flag_out: Option<Arc<std::sync::OnceLock<bool>>>,
     /// 超过样本上限时只保留有界的增量语法状态，不等待尚未到达的输入。
     parser: Option<super::live_flag::LiveFlag>,
-    /// 仅完成通知协商摘要时顺手哈希，不把请求体留作重放。
+    /// 配置了完成通知就顺手哈希，不把请求体留作重放。
     digest: Option<(sha2::Sha256, Arc<std::sync::OnceLock<String>>)>,
     /// 上传结束后的解析结果，同时用于程序和请求记录。
     exact: Option<bool>,
@@ -52,12 +52,7 @@ impl RequestTap {
             .and_then(|c| c.live_stream.clone())
             .filter(|_| need_flag);
         let digest = ctx
-            .filter(|_| {
-                state
-                    .formats
-                    .iter()
-                    .any(|p| p.may_need_upload_digest(&[crate::config::file::Stage::Notify]))
-            })
+            .filter(|_| state.has_format(crate::config::file::Stage::Notify))
             .and_then(|c| {
                 use axum::body::HttpBody as _;
                 let hash = sha2::Sha256::default();
@@ -164,7 +159,7 @@ pub(super) async fn drain_original(
     let mut tap = RequestTap::new(&upload, state, req.ctx.as_ref(), rec);
     let limit = state.config.body_limit_bytes();
     let mut input = upload.body.into_data_stream();
-    while let Some(part) = input.next().await {
+    while let Some(part) = next_client_chunk(&mut input).await {
         let part = part.map_err(|_| Terminal::client_body_aborted())?;
         tap.chunk(&part);
         if tap.seen > limit as u64 {
@@ -181,15 +176,15 @@ pub(super) async fn drain_original(
         .unwrap_or(false))
 }
 
-/// 小实体可解码后整体检查；越过驻留界限时只向单行扫描器移交前缀，不落盘也不保留整串。
+/// 小实体可解码后整体检查；越过驻留界限时只向增量扫描器移交前缀，不落盘也不保留整串。
 enum PassiveCheck {
     /// 原始表示，不同于程序改写后交给客户端的字节。
     Resident(Vec<u8>),
-    /// 与 retry 磁盘路径的原始 SSE / NDJSON 行判定一致，不解码超大下载。
+    /// 与 retry 磁盘路径的原始 SSE 事件 / NDJSON 行判定一致，不解码超大下载。
     Lines(StreamErrorScanner),
 }
 impl PassiveCheck {
-    /// 只有跨过界限时才付逐行扫描的成本；分小段喂前缀，不把一大块误当成一条过长的行。
+    /// 只有跨过界限时才付逐行扫描的成本；先交出缓存的前缀，再从当前块接着扫。
     fn feed(&mut self, bytes: &[u8]) {
         if let Self::Resident(prefix) = self {
             if bytes.len() <= RESIDENT_LIMIT - prefix.len() {
@@ -197,15 +192,11 @@ impl PassiveCheck {
                 return;
             }
             let mut lines = StreamErrorScanner::new();
-            for piece in prefix.chunks(16 * 1024) {
-                lines.feed(piece);
-            }
+            lines.feed(prefix);
             *self = Self::Lines(lines);
         }
         if let Self::Lines(lines) = self {
-            for piece in bytes.chunks(16 * 1024) {
-                lines.feed(piece);
-            }
+            lines.feed(bytes);
         }
     }
     /// 只有 HTTP 实体完整时才判伪成功；中断可能截在合法 JSON 当中，不能被误报为错误体。
@@ -360,7 +351,7 @@ pub(super) async fn forward_only_proxy(
                 let gone_flag = gone_flag.clone();
                 async move {
                     // 流结束时 tap 随这个 future 一起被丢弃，请求体的记录就此收尾
-                    let Some(chunk) = stream.next().await else {
+                    let Some(chunk) = next_client_chunk(&mut stream).await else {
                         tap.finish();
                         return None;
                     };
@@ -398,7 +389,14 @@ pub(super) async fn forward_only_proxy(
         // 缓冲），content-length 无从回填——这是本模式的代价之一，也是必然后果。
         builder = builder.body(reqwest::Body::wrap_stream(counted));
     }
-    let resp = match send_with_timeout(&state, builder.send()).await {
+    let sent =
+        send_with_timeout(&state, builder.send()).await.and_then(
+            |response| match unexpected_switch(&response, &rec, attempt) {
+                Some(failure) => Err(failure),
+                None => Ok(response),
+            },
+        );
+    let resp = match sent {
         Ok(r) => r,
         Err(failure) => {
             // 错误文本与目标 URL 都会进日志 / 最近错误 / 502 正文，已在源头归类、脱敏
@@ -416,7 +414,7 @@ pub(super) async fn forward_only_proxy(
             // 也不回 502：发起断开的客户端读不到响应，这里的状态码只是给日志与
             // 中间观测看的，取与缓冲路径同一事件一致的 400。
             if client_gone.load(AtomicOrdering::Relaxed) {
-                tracing::error!(code = %"client_body_aborted", error = %failure.message, target = %masked_target, "客户端请求体传输中断，已中止上游请求");
+                tracing::error!(code = %"client_body_aborted", error = %failure.message, target = %masked_target, "Client upload interrupted; upstream request aborted");
                 rec.try_ended(attempt, 0, None);
                 return Err(Terminal::client_body_aborted());
             }
@@ -428,7 +426,7 @@ pub(super) async fn forward_only_proxy(
             terminal.record_in(&state.stats);
             rec.try_ended(attempt, 0, Some(failure.for_history()));
             rec.decided(attempt, "default".to_string(), false);
-            tracing::warn!(code = %terminal.code(), last_code = failure.code, error = %failure.message, target = %masked_target, "上游请求失败（仅转发模式不重试）");
+            tracing::warn!(code = %terminal.code(), last_code = failure.code, error = %failure.message, target = %masked_target, "Upstream request failed; forward-only mode does not retry");
             return Err(terminal);
         }
     };
@@ -491,7 +489,9 @@ pub(super) async fn forward_response(
     };
     rec.phase(Phase::Forwarding);
     if status.is_client_error() || status.is_server_error() {
-        tap.failure = Some(AttemptFailure::response(status));
+        let failure = AttemptFailure::response(status);
+        failure.record_in(&state.stats);
+        tap.failure = Some(failure);
         rec.settle(
             crate::history::Outcome::UpstreamError,
             Some("upstream_failed"),
@@ -575,6 +575,7 @@ pub(super) async fn forward_response(
                                     ))
                                     .is_ok()
                         });
+                        let already_counted = tap.failure.is_some();
                         tap.failure = Some(failure.clone());
                         if handed_back {
                             // 接收方将取消这次交付。先结清历史、释放连接，再停在这一层；
@@ -583,7 +584,10 @@ pub(super) async fn forward_response(
                             drop(resp);
                             return std::future::pending().await;
                         }
-                        failure.record_in(&state.stats);
+                        // 失败统计按尝试计数；错误状态已经计过，断流仍记进该次尝试的明细。
+                        if !already_counted {
+                            failure.record_in(&state.stats);
+                        }
                         tracing::warn!(code=%failure.code, error=%failure.message, forwarded_bytes=forwarded, "forward upstream response interrupted");
                         tap.rec.settle(
                             crate::history::Outcome::UpstreamError,
@@ -606,7 +610,7 @@ pub(super) async fn forward_response(
         );
         let content =
             streams::Content::Flow(stream.map(|r| r.map_err(streams::End::attempt)).boxed());
-        return match streams::chain(
+        let result = match streams::chain(
             &state,
             ctx.expect("response chain context"),
             &meta,
@@ -619,18 +623,24 @@ pub(super) async fn forward_response(
         )
         .await
         {
-            Ok(output) => match output.response(&state, false).await {
-                Ok(response) => Ok(response),
-                Err(t) => {
-                    t.record_in(&state.stats);
-                    Err(t)
-                }
-            },
-            Err(t) => {
-                t.record_in(&state.stats);
-                Err(t)
-            }
+            Ok(output) => output.response(&state, false, attempt).await,
+            Err(t) => Err(t),
         };
+        return result.inspect_err(|t| {
+            if t.is_replay_read_failure() {
+                ReplayFailure::new(&state, rec, attempt).record(t, false);
+            } else {
+                t.record_in(&state.stats);
+            }
+        });
+    }
+    // 尚未交付响应头时先确认上游交出了首块或正常结束。交出首块之后仍逐块转发，
+    // 后续读错只能截断，不能更改已经选定的状态码。首块留在 peekable 中，不重复读取。
+    let mut stream = Box::pin(stream.peekable());
+    if let Some(Err(failure)) = stream.as_mut().peek().await {
+        let terminal = Terminal::upstream_failed(failure);
+        terminal.record_in(&state.stats);
+        return Err(terminal);
     }
     // 与 build_replay_response 同款收尾：header 逐条经 from_bytes 校验过、status
     // 已降级兜底，body() 的错误态不可能出现（框架保证，不做不可达分支）

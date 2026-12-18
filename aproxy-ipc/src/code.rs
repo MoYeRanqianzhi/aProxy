@@ -33,6 +33,8 @@ pub enum Family {
     Record,
     /// 安装码：install 的失败原因
     Install,
+    /// 桌面窗口内的故障对象，不映射到 CLI 退出码。
+    Desktop,
 }
 
 /// `details` 里一个键的类型。界面按它决定怎样显示（字节数换算成 MiB、毫秒换算成秒等）。
@@ -91,7 +93,8 @@ pub enum HttpStatus {
 pub enum ExitCode {
     /// 固定的退出码
     Fixed(u8),
-    /// 子进程报了退出码就用它的，没有时用这个
+    /// 子进程的退出码在 1 到 255 之间就用它的；没有退出码（被信号结束、拿不到）、是 0 或超出
+    /// 这个范围（例如 Windows 的 NTSTATUS）时用这个。原始的码另放在 `details.code` 里
     ChildOr(u8),
 }
 
@@ -249,6 +252,41 @@ const INSTALL: &[Family] = &[Family::Install];
 
 /// 整张码表。顺序就是文档里的顺序：按族分段，族内按登记的先后。
 pub const TABLE: &[Code] = &[
+    plain(
+        "desktop_format",
+        &[Family::Desktop],
+        "The format operation on the selected instance could not be completed.",
+        &[req("reason", T::String)],
+    ),
+    plain(
+        "desktop_format_fail",
+        &[Family::Desktop],
+        "The format program reported that the control operation failed.",
+        &[req("code", T::String), req("reason", T::String)],
+    ),
+    plain(
+        "desktop_package",
+        &[Family::Desktop],
+        "Package validation or a package operation failed.",
+        &[
+            req("reason", T::String),
+            opt("field", T::String),
+            opt("path", T::Path),
+            opt("limit", T::String),
+            opt("max", T::Integer),
+        ],
+    ),
+    plain(
+        "desktop_toml",
+        &[Family::Desktop],
+        "The desktop preferences file could not be edited.",
+        &[
+            req("kind", T::String),
+            opt("line", T::Integer),
+            opt("column", T::Integer),
+            opt("key", T::String),
+        ],
+    ),
     // ----- 数据面终态码 -----
     terminal(
         "inbound_host_rejected",
@@ -317,7 +355,7 @@ pub const TABLE: &[Code] = &[
     terminal(
         "format_unavailable",
         Http(503),
-        "A required format's circuit is open, so a request-direction stage cannot use it.",
+        "The circuit breaker is temporarily blocking calls to a required request-side format program, so the request cannot proceed.",
         &[
             req("format", T::String),
             req("stage", T::String),
@@ -328,7 +366,7 @@ pub const TABLE: &[Code] = &[
     terminal(
         "format_failed",
         Http(502),
-        "A forward request's request-side format failed or asked for a retry, and the request was not upgraded to retry.",
+        "In forward mode, a request-side format program failed or asked for a retry, and the request was not switched to retry mode.",
         &[
             req("format", T::String),
             req("stage", T::String),
@@ -339,13 +377,13 @@ pub const TABLE: &[Code] = &[
     terminal(
         "upstream_failed",
         Http(502),
-        "A forward request's upstream attempt failed and the request was not upgraded to retry.",
+        "In forward mode, the upstream attempt failed, and the request was not switched to retry mode.",
         &[req("last_code", T::Code)],
     ),
     terminal(
         "decode_failed",
         SseOnly,
-        "The stream is already committed, the upstream's content encoding cannot be carried, and decoding failed.",
+        "Response headers had already been sent to the client without a content encoding, and the body could not be decoded to match.",
         &[req("encoding", T::String)],
     ),
     terminal(
@@ -358,7 +396,7 @@ pub const TABLE: &[Code] = &[
     Code {
         name: "internal",
         families: &[Family::Terminal, Family::Ipc, Family::Operation],
-        summary: "A defect in aproxy itself.",
+        summary: "A defect in aProxy itself.",
         http: Some(Http(500)),
         exit: Some(Exit(EXIT_FAILED)),
         severity: None,
@@ -368,7 +406,7 @@ pub const TABLE: &[Code] = &[
     plain(
         "upstream_connect_failed",
         ATTEMPT,
-        "Could not connect to the upstream: DNS, refused, TLS.",
+        "Could not connect to the upstream server, for example because the DNS lookup failed, the connection was refused or the TLS handshake failed.",
         &[req("reason", T::String)],
     ),
     plain(
@@ -386,7 +424,7 @@ pub const TABLE: &[Code] = &[
     plain(
         "upstream_read_idle_timeout",
         ATTEMPT,
-        "Too long passed between two reads of the response body.",
+        "No data arrived on the response body for too long.",
         &[
             req("timeout_ms", T::Millis),
             req("received_bytes", T::Bytes),
@@ -450,6 +488,18 @@ pub const TABLE: &[Code] = &[
         &[req("supported", T::IntegerList)],
     ),
     plain(
+        "format_control_error",
+        IPC,
+        "The dedicated format control channel did not deliver a valid reply.",
+        &[req("reason", T::String)],
+    ),
+    plain(
+        "unknown_format",
+        IPC,
+        "No configured format has this name. Nothing was restarted.",
+        &[req("name", T::String)],
+    ),
+    plain(
         "unknown_op",
         IPC,
         "There is no such op. Nothing was done.",
@@ -465,12 +515,12 @@ pub const TABLE: &[Code] = &[
         "invalid_state",
         IPC,
         "Not allowed in the instance's current state.",
-        &[req("state", T::String)],
+        &[req("state", T::String), opt("reason", T::String)],
     ),
     plain(
         "condition_not_met",
         IPC,
-        "The condition of a conditional op does not hold.",
+        "The action was not performed because its condition did not hold, for example the instance had not been idle long enough to stop.",
         &[opt("idle_ms", T::Millis)],
     ),
     plain(
@@ -501,7 +551,7 @@ pub const TABLE: &[Code] = &[
         "home_invalid",
         OPERATION,
         Exit(EXIT_USAGE),
-        "APROXY_HOME does not satisfy the home rules.",
+        "aProxy could not determine its home directory. Set APROXY_HOME to an absolute path.",
         &[req("value", T::String)],
     ),
     exiting(
@@ -550,28 +600,35 @@ pub const TABLE: &[Code] = &[
         "port_in_use",
         OPERATION,
         Exit(EXIT_FAILED),
-        "The port is taken.",
+        "The port is already in use.",
         &[req("port", T::Integer), req("owner", T::String)],
     ),
     exiting(
         "start_failed",
         OPERATION,
         ChildOr(EXIT_FAILED),
-        "The daemon could not start.",
+        "The instance could not start.",
         &[opt("code", T::Integer), req("startup_log", T::StringList)],
     ),
     exiting(
         "ready_timeout",
         OPERATION,
         Exit(EXIT_FAILED),
-        "The instance did not reach serving within the time limit.",
+        "aProxy could not confirm within the time limit that the instance was ready to accept requests.",
         &[req("timeout_ms", T::Millis)],
+    ),
+    exiting(
+        "format_restart_failed",
+        OPERATION,
+        Exit(EXIT_FAILED),
+        "The format restart operation was not completed.",
+        &[req("port", T::Integer), req("reason", T::String)],
     ),
     exiting(
         "restart_unsupported",
         OPERATION,
         Exit(EXIT_FAILED),
-        "The target has no desired-state record (a foreground instance).",
+        "There is no usable desired-state record for this instance (for example, it runs in the foreground), so it cannot be restarted automatically.",
         &[req("port", T::Integer)],
     ),
     exiting(
@@ -649,21 +706,33 @@ pub const TABLE: &[Code] = &[
         &[],
     ),
     diagnostic(
+        "config_legacy_shape",
+        Severity::Info,
+        "A file uses the 0.1.x configuration shape; preview its migration before writing.",
+        &[],
+    ),
+    diagnostic(
         "config_unknown_key",
         Severity::Error,
-        "A key that is not recognized.",
+        "The key is not recognized.",
         &[],
     ),
     diagnostic(
         "config_not_supported",
         Severity::Error,
-        "A form whose shape is defined but which is not implemented yet.",
+        "This version recognizes the setting but does not support it yet.",
         &[],
+    ),
+    diagnostic(
+        "format_name_reserved",
+        Severity::Error,
+        "The format name is reserved for selecting all entries.",
+        &[req("name", T::String)],
     ),
     diagnostic(
         "config_conflict",
         Severity::Error,
-        "A combination of settings that exclude each other.",
+        "The configuration contains entries that conflict with each other.",
         &[],
     ),
     diagnostic(
@@ -681,19 +750,19 @@ pub const TABLE: &[Code] = &[
     diagnostic(
         "default_header_shared",
         Severity::Info,
-        "The defaults' header tables contain non-secret headers, which are sent to every target.",
+        "These default headers apply to every configuration that does not set them itself. If one carries a credential, set it only in the configurations that need it.",
         &[],
     ),
     diagnostic(
         "forward_default_unguarded",
         Severity::Warning,
-        "The default delivery is forward while the chain has a decide program or an optional request program: when they are unavailable, requests are not retried.",
+        crate::i18n::diagnostic::forward_default_unguarded(crate::i18n::Lang::En),
         &[],
     ),
     diagnostic(
         "forward_response_buffered",
         Severity::Info,
-        "The default delivery is forward and the chain has a response program; that layer gathers each response, so those responses are not streamed. Declare stream instead where the program supports it.",
+        crate::i18n::diagnostic::forward_response_buffered(crate::i18n::Lang::En),
         &[req("format", T::String)],
     ),
     diagnostic(
@@ -717,7 +786,7 @@ pub const TABLE: &[Code] = &[
     diagnostic(
         "file_permissions_too_open",
         Severity::Warning,
-        "The group or others can access the home or a config file.",
+        "Other users can access the aProxy home or a configuration file.",
         &[],
     ),
     diagnostic(
@@ -772,13 +841,13 @@ pub const TABLE: &[Code] = &[
     plain(
         "record_unreadable",
         RECORD,
-        "A persistent record cannot be parsed.",
+        "A saved record cannot be read.",
         &[],
     ),
     plain(
         "record_schema_too_new",
         RECORD,
-        "A persistent record has a schema newer than this version understands.",
+        "A saved record uses a newer format than this version understands.",
         &[req("schema", T::Integer)],
     ),
     // ----- 安装码 -----
@@ -800,7 +869,7 @@ pub const TABLE: &[Code] = &[
         "install_below_floor",
         INSTALL,
         Exit(EXIT_FAILED),
-        "The requested version is older than the oldest one this home can be moved to.",
+        "The requested version is too old to use this aProxy home's file layout and control protocol.",
         &[],
     ),
     exiting(
@@ -882,7 +951,8 @@ pub fn lookup(name: &str) -> Option<&'static Code> {
 
 /// 整张表的 JSON（一个数组，每个码一个对象），供界面与文档生成使用。
 pub fn table_json() -> serde_json::Value {
-    serde_json::to_value(TABLE).expect("码表只含字符串、整数与枚举，序列化不会失败")
+    serde_json::to_value(TABLE)
+        .expect("the code table contains only strings, numbers, and enums and must serialize")
 }
 
 #[cfg(test)]

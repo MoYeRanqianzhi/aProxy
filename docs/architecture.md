@@ -187,7 +187,7 @@ CLI 定义（cli.rs）、动作本身（ops/）与子命令的渲染（commands/
   实例的缓存；启动标记防 pid 复用。实例正常停止时收掉自己的目录，已退出的进程留下的目录由
   开始服务之后的实例与看护者清理），
   重试重放与响应回放流式读文件——进程内存与负载大小解耦。读写走 OS page
-  cache，SSD 上吞吐与纯内存持平（实测数据见 [benchmark-memory.md](benchmark-memory.md)）。
+  cache，SSD 上吞吐与纯内存持平（2026-09 在 Windows 上实测；0.2.0 的内存数字见 [benchmark.md](benchmark.md)）。
 
 生命周期保证：临时文件在请求结束（Drop）、回放流 EOF、重试丢弃三路删除；
 实例启动时清空本端口目录回收崩溃残留。磁盘写失败按 `SpoolFailed` 终态处理
@@ -215,15 +215,16 @@ CLI 定义（cli.rs）、动作本身（ops/）与子命令的渲染（commands/
 - **密钥**：配置里已知的密钥（`Config::known_secrets`）在入库时就被替换，头与体都是；按流
   替换，留一段「最长密钥减一」的尾巴等下一块，被块边界切开的密钥也换得掉。历史里从来没有
   这些密钥的原文，所以读出来的东西不需要再打码。认不出来的第三方密钥原样保留。
-- **不拖慢转发**：留在内存里的请求体（≤ 1 MiB）与重试重放共用同一份内存，不拷贝；溢写磁盘的
-  请求体，溢写之前攒的那 1 MiB 整块进历史，其余的与响应体一样拷进 64 KiB 的块。网络库交出
-  来的块不直接留——它们是读缓冲区的切片，留一小片会把整个缓冲区留住，实际占的内存就对不上
-  预算。64 KiB 的块与 1 MiB 的缓冲都循环使用（各至多留 8 MiB 空闲的），所以历史占的内存是
-  「预算加至多约 16 MiB」；丢体时内存的释放放在记录表的锁之外。验收的门槛是 64 并发、2 MiB
-  请求体的压测（`examples/loadgen` 对 `examples/mock_upstream`）下，没有订阅者时吞吐不低于
-  没有历史时的 95%、p99 不高于 110%；2026-11 在 Windows 上与前一个提交交替各跑七轮 30 秒，
-  平均是 96% 与 103%，进程的 CPU 时间多 3% 到 4%。单轮吞吐本身有 5% 上下的抖动（单轮的比值
-  从 93% 到 101%），比较时要交替跑、取平均，并对照 CPU 时间。
+- **不拖慢转发**：留在内存里的请求体与重试重放共用同一份内存，不拷贝；溢写磁盘的请求体，
+  溢写之前攒的那段缓冲整块进历史。其余的与响应体一样，先拷进自己的缓冲：起初只有几字节时
+  按需增长，超过 8 KiB 才取 64 KiB 的整块；入库时不满一块的按实长保存。网络库交出来的块
+  不直接留——它们是读缓冲区的切片，留一小片会把整个缓冲区留住，实际占的内存就对不上预算。
+  64 KiB 的块与 1 MiB 的缓冲都循环使用（各至多留 8 MiB 空闲的）。正文预算管的是入库的字节，
+  不包括空闲表、在途写者还没交出的块和记录本身。丢体时内存的释放放在记录表的锁之外。
+  验收的门槛是 64 并发、2 MiB 请求体的压测（`examples/loadgen` 对 `examples/mock_upstream`）下，
+  没有订阅者时吞吐不低于没有历史时的 95%、p99 不高于 110%；2026-11 在 Windows 上与前一个
+  提交交替各跑七轮 30 秒，平均是 96% 与 103%，进程的 CPU 时间多 3% 到 4%。单轮吞吐本身有
+  5% 上下的抖动（单轮的比值从 93% 到 101%），比较时要交替跑、取平均，并对照 CPU 时间。
 - **事件**：有订阅者时，请求开始与结束各发一个 `request` 事件（整条记录），中间的变化每条
   记录每秒至多一个（按事件的 `at` 算，相邻两个至少隔一秒），由一个 250 毫秒一轮的任务补发；没有订阅者时不序列化任何东西。每个订阅者
   排队 1024 个事件，跟不上的丢最旧的并收到 `lagged`（丢了几个），之后该重取快照与列表。推送
@@ -242,7 +243,9 @@ CLI 定义（cli.rs）、动作本身（ops/）与子命令的渲染（commands/
   的 Host 各式各样，默认拦截会破坏既有用法（另有非回环监听告警）。
 - **Origin 校验**（防网页跨站调用）：任何带 `Origin` 头的请求默认拒绝，除非
   精确匹配 `allowed_origins`（不区分大小写、忽略末尾 `/`）；与监听地址无关。
-  CLI 类客户端不发 `Origin`，对它们零影响。
+  浏览器的 no-cors GET/HEAD 可以不带 `Origin`，所以不带 `Origin` 而
+  `Sec-Fetch-Site` 为 `same-site` / `cross-site` 的请求同样拒绝（同一码，
+  `details.origin` 为空）。CLI 类客户端两个头都不发，对它们零影响。
 - 两个列表都支持 `"*"` 关闭对应校验；`[]` 等同未配置。分层：config.toml >
   settings.json 的 `defaults.allowed_hosts`/`defaults.allowed_origins` > 内置空。
 - 被拒请求本地回 403，文案点名配置项与修法：**绝不转发、绝不注入 api_key、
@@ -335,12 +338,19 @@ format 链同样在这个节拍内：请求链在保活通道的后台任务里�
 （默认 320s），无限重试。客户端断开立即中止上游请求并停止重试（计费保护）。
 
 例外——**重试规则**（`[[retry.rules]]` 配置，`path` 正则对「路径?查询串」
-整体匹配并自动锚定，`status` 限定状态码，`max_attempts` 必填；哪些请求受限由
+整体匹配并自动锚定，`status` 限定状态码，`body` 正则搜索完整正文，`max_attempts` 必填；哪些请求受限由
 用户按上游配置，不内置任何 URL）：按书写顺序取第一条全部匹配器都成立的规则，
 第 N 次带上游响应的失败命中且 N ≥ `max_attempts` 时原样透传并终止重试；
 `max_attempts = 0` 是不限，写在宽规则前面当豁免。网络错误不触发，继续重试——
 部分上游对特定端点确定性报错，重试到天荒地老也不可能成功，只会让客户端永远
 等不到终态。
+
+`body` 不参与判断响应是否失败。只有路径和状态码匹配、前面没有规则胜出且没有按请求设置的次数上限时，
+才在阻塞线程按 `Content-Encoding` 逆序严格解码并搜索完整 UTF-8 正文。同一次尝试只为规则读取一遍；明文
+内存体直接借用，落盘体流式读入，保留原件供透传。不用日志快照或 `decide` 的头尾预览做匹配。原始体与
+明文各限 8 MiB；超限、编码未知、损坏、读不全或非 UTF-8 时，本次规则表不给上限，防止跳过可能命中的豁免。
+`decide` 仍能推翻规则表或按请求设置的上限。
+
 保活适用的请求同样如此：达上限时响应头尚未提交（常态——失败都很快）就原样
 透传；只有响应头已被保活节拍以骨架提交的，才因无法再透传真实状态码而改以终态
 SSE `event: error` 事件收场。透传的响应状态码与体保真，只多 `x-aproxy-error:
@@ -367,6 +377,12 @@ JSON 回来，带同一个 `seq`；回信对不上、多出一行、不是合法
 | `stream` | 判定成功的响应逐块：open、data、close、abort | 每块的输出字节；open 时可改头并给出 `abort_tail` |
 | `heartbeat` | 每一拍保活 | 这一拍的字节 |
 | `notify` | 请求结束之后 | 空回信；aproxy 不在数据通路上等它 |
+
+`response` 的输入仍是一条完整的协议 1 消息。启用磁盘缓冲时，压缩体按块解码，解码副本和
+待发送的 JSON 行超过 1 MiB 都溢写临时文件；写入 worker 时逐块读取，不把落盘正文整体拉回
+内存，也不改变文本与 base64 的选择。准备失败按本地 I/O 记录，不记入 format 熔断器；取消或
+交付结束后清理临时文件。这个驻留界限针对实例准备输入的过程：format 程序自己的整行解析、
+回信解析和替换正文仍有独立的内存开销。需要端到端逐块处理时应使用 `stream` 阶段。
 
 几条贯穿各阶段的规则：
 
@@ -399,6 +415,15 @@ forward 的请求，链上有程序要请求体或摘要、或有程序声明了
 否则请求体直流上游。forward 请求只有 2xx 的响应经过 response 与 stream；response 程序要整个
 响应，那一层会先攒齐。默认保持 retry、由判断类程序把安全的请求改成 forward，是有意的：判断
 程序坏了，退路是无限重试而不是不重试。
+
+**单独重启与 control。** `aproxy restart <目标> --format all|<name>`（窗口的实例页也能做）只换
+某些条目的进程，不换实例、不重读 config.toml：新进程先握手，通过之后才接手；已经发出的消息在
+旧进程上收尾，同一请求之后的消息交给新进程（所以按请求的事实要放进 `state`）。握手不过就什么
+都不替换，与 `restart` 预检不过时旧实例照常运行是同一个道理。程序可以在 hello 回复里提供
+`control`：第一次有调用时，aproxy 用它给的参数另起一个同一程序的进程，只收 `stage:"control"`
+的调用，方法与含义由作者定；这个进程不占请求的 worker，也不碰熔断器。每个条目同时只办一个
+调用、最多 16 个排队，连排队与启动在内以 5 秒为限。扩展经 `api.formats` 调用它，做与某个
+format 配对的界面。
 
 官方角色与这些阶段的对应（`convert`、`keys`、`route`、`policy`、`adaptive`、`rewrite`、
 `heartbeat`）见 aproxy-format skill；配置键见 aproxy-cli skill 的 `config-toml.md`。
@@ -442,6 +467,17 @@ forward 请求的请求侧 format 失败且没有升级为 retry）、`upstream_
 仅转发模式整体旁路本节：不缓冲完整请求体、不进重试循环、不发心跳——
 见下一节。
 
+## 流内错误：按事件检查，按原始字节回放
+
+内存与落盘路径都用 `aproxy-ipc/src/inspection.rs` 判定 SSE 事件和 NDJSON 行。SSE 只略过流首的一个 UTF-8 BOM，
+把 CR、LF、CRLF 都当作行尾，同一事件里的 `data:` 行用换行连接，再判断 JSON 顶层的非 null `error` 或
+`type: "error"`。`type: "response.failed"` 还检查 `response.status` 是否为 `failed` 或 `response.error` 是否非 null；
+不递归搜索任意嵌套错误，也不把 `response.incomplete` 本身当作失败。
+
+跨块残行最多留末尾 512 KiB。跨行拼接另有 512 KiB 预算，超出时退回逐行检查，下一个事件恢复拼接；
+省略事件间空行、把多个独立 JSON 连在一起的上游也能逐行检查。这些边界只影响判定，不裁剪发给客户端的字节。
+`forward` 只旁路记录流内错误，不重试已经交付的内容。
+
 ## 压缩响应体：检查解码、转发不解码
 
 agent 客户端普遍发 `accept-encoding: gzip, deflate, br, zstd`，而上游字节必须
@@ -450,13 +486,12 @@ agent 客户端普遍发 `accept-encoding: gzip, deflate, br, zstd`，而上游�
 必然失败（HTTP 200 携带 error JSON 不再触发重试）、`is_stream_error_body` 的
 SSE 行扫描全失效（流尾 error 事件检测不到）、预览只剩 hex 摘要（brotli 没有
 magic number，连「这是压缩体」都认不出；2026-09-14 的 Cloudflare brotli 404
-页事故即此）。`src/decode.rs` 因此解出一份**副本**喂给检查路径，两条路径互不
+页事故即此）。`aproxy-ipc/src/decode.rs` 因此解出一份**副本**喂给检查路径，两条路径互不
 影响：**检查解码、转发不解码**。
 
 已知边界：解码只接在内存判定路径（`should_retry_response`）上。磁盘路径
 （响应 >1 MiB）的增量扫描器（`proxy::StreamErrorScanner`）吃的仍是原始字节，
-压缩体上不判内容（仍按状态码判），只为日志预览解一份头部快照——>1 MiB 的压缩
-错误体现实中不存在，为它改造成流式解码的收益与风险不成比例。
+不能可靠识别压缩流中的错误事件（仍按状态码判），只为日志预览解一份头部快照。
 
 ## 仅转发模式（delivery = "forward"）
 
@@ -518,9 +553,14 @@ settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌�
 401。密钥头按名字识别（`aproxy_ipc::redact::is_secret_header`）；名字不常见的凭据头不会被识别，
 会随每个目标继承，文档因此建议这类头写进各实例的 config.toml。
 
+`config check` 与 `config show` 走同一个文件快照和启动分层解析器，不带 `start` 的覆盖参数。前者报告静态校验结论，
+后者的 `--chain` 只解释来源和顺序：`programs` 用与启动相同的查找过程继续列出遮挡项，`spec` 只读本 home 的
+期望状态记录而不联系实例，`network` 和 `headers` 标明依赖实际请求的部分。所有链路都不执行配置里的命令。
+
 `config.toml` 人类可读可写、可多份（多开各自指定）；`settings.json` 是整个 home 的程序状态，
 **全局唯一**，分节存放：`schema`、`language`、`aliases`、`default_config`、`config_dirs`、
-`defaults`、`watchdog`、`logs`、`instances`、`update`、`ui`（不透明，界面私有）。它被严格解析：
+`defaults`、`watchdog`、`logs`、`instances`、`update`、`ui`（保留不用：只查它是对象、写入时原样保留；
+界面偏好存在 `<home>/desktop/` 下，不在这里）。它被严格解析：
 未知键、类型不对、取值非法、更高 `schema` 都是 error 级诊断；没有自动迁移，0.1.x 的平铺字段
 按未知键（`watchdog` 布尔值则按类型不对）报错。写入走 config.toml 同一把写锁与原子写，只打补丁目标键，并因可能含明文密钥而以
 所有者私有权限落盘（`write_atomic_private`）。无效文件不参与任何实例的启动：`main` 在分派
@@ -572,7 +612,7 @@ settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌�
 
 全局单看护进程（没有公开子命令，同二进制以内部入口 `aproxy __watchdog --home <dir>` 分离
 启动），把「进程级死亡/挂死 → 永久断流直到人工发现」降级为「秒级检出 → 退避重拉」。实测
-+2.4% 体积、+2.9MB 常驻、热路径零损耗（[benchmark-watchdog.md](benchmark-watchdog.md)）。
++2.4% 体积、+2.9MB 常驻、热路径零损耗（2026-09 在 Windows 上实测）。
 
 - **进程身份**：一律按「pid + 进程创建时间」核验，与二进制文件名无关（改名
   部署的实例同样受看护）。实例在注册表登记 `process_start`（Windows FILETIME /
@@ -584,7 +624,11 @@ settings.json 的 `defaults` 段收的就是 config.toml 的键（同名同嵌�
   唤醒主循环处理，崩溃实例在其启动耗时内回来，不等扫描周期。主动强停的一方
   （`stop --force`）因此必须在终止**之前**摘掉期望状态记录
   （终止失败再放回），否则看护者会先于它的收尾读到「记录在 = 崩溃」，把刚
-  强停的实例拉回来；`restart --force` 则保留记录，两边用同一份规格，看护者抢先拉起也算收敛。
+  强停的实例拉回来。`restart`（含 `--force`）保留记录，看护者可能在两次探测之间就接管
+  原端点。新进程先绑定 TCP，再发布登记。若重启命令拉起的子进程在自己的交接文件中报告
+  目标地址已被占用，命令再用至多一秒等候登记，不重复启动。确认旧进程已退、新代已就绪、
+  监听地址及新发布的完整拉起规格符合预检结果，且登记仍指向该代，才算重启成功。只使用
+  相同配置文件的其他实例不能据此认领。
 - **挂死检测**：实例侧独立 ticker 每 10s 写心跳（8 字节毫秒时间戳）：Windows 写命名共享
   内存节 `Local\aproxy-<home_id>-heart-<端口>`（`home_id` 同控制管道），unix 写 run 目录里的
   文件 `run/<端口>.heart`（在 home 里，不用 `/dev/shm`；写入交给阻塞线程池，文件系统卡住
@@ -692,7 +736,8 @@ CLI 覆盖、settings 注入、validate）干跑一遍，换监听地址时再�
 
 ## 安装与升级（install）
 
-`aproxy install` 把二进制安全落位到 `~/.aproxy/bin/`，对客户端 ≈ 无感。
+`aproxy install` 把二进制安全落位到 `~/.aproxy/bin/`，再逐个重启实例；
+每次重启沿用优雅停止的 10 秒宽限，超过 10 秒的在途请求会被中断，新进程就绪前的新连接可能失败。
 四条铁律：先标记（状态文件先于一切动作，崩溃可识别；它是 `<home>/install/state.json`，
 代码与文档里习称 install.state）、先下载后
 rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC PrepareSwap
@@ -763,10 +808,14 @@ rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC Pre
   （CLI 入口、看护者拉起的）在安装者健在时一律不接手
 - **download**：有序下载链条 github → npm → cargo-binstall → cargo
   （settings `update.download_chain` 严格数组可配 + url 模板通道，CDN 域名不硬
-  编码）；github=.sha256 强校验、npm=integrity 强校验（跟随 ~/.npmrc
-  镜像）、cargo=本地编译自证；下载代理（`update.download_proxy`/`--download-proxy`）
-  与上游请求代理绝对分离
-- **skills**：skill 文档支线（并行下载、失败不影响安装、原子目录替换）
+  编码）；github 必须取到发布附带的 `.sha256` 并一致；npm（跟随 ~/.npmrc 镜像）
+  校验 registry 的 `dist.integrity`（SHA-512），只有 `dist.shasum` 的旧镜像退到
+  SHA-1；url 模板与 cargo-binstall 取得到 `.sha256` 就比对，不一致即失败，取不到
+  （以及 npm 两种摘要都没有）时记一条未独立校验的警告后继续；cargo 信任 crates.io
+  的源码、本地编译。任何渠道的产物落位前都要先跑通 `--version`。下载代理
+  （`update.download_proxy`/`--download-proxy`）与上游请求代理绝对分离
+- **skills**：skill 文档支线：二进制落位之后才更新（交棒时由发起者在看到本次安装
+  done 之后更新），失败不影响安装，原子目录替换
 - **force**（`aproxy install --force`，契约 C6–C8）：普通安装失败、卡住或装着的版本坏了
   时的兜底。从 0.2.0 起，任意版本的强制安装都要能装任意版本、结束任意版本启动的进程，
   所以它只依赖冻结的 C1–C8，不走 IPC、不读注册表与 install.state、不读写配置与
@@ -797,8 +846,9 @@ rename（staging 备料校验全过才动 bin）、ACK 齐了才交换（IPC Pre
 ## 桌面界面（aproxy-desktop）
 
 `aproxy desktop` 打开的窗口：Tauri 2 外壳加嵌入的前端（`aproxy-desktop/ui/`，Vite + Svelte 5 +
-TypeScript）。0.2.0 各 alpha 版的界面是预览版，数据全部来自前端的 mock 后端，界面顶部常驻
-「预览版 · 演示数据」标签。
+TypeScript）。窗口显示的是这个 home 下真实的实例、请求历史与配置：数据由 aproxy 本体读取
+（`src/desktop/`），经 Tauri 命令交给页面。在浏览器里打开开发服务器时没有 Tauri，页面换用演示
+后端，顶部常驻「演示数据」标签，免得把假的实例当成这台电脑上正在跑的。
 
 **两种变体。** 根包的 `desktop` 特性（默认开）就是对 aproxy-desktop 的可选依赖；
 `--no-default-features` 出无界面的 headless 版本，依赖树里没有任何界面 crate（CI 用
@@ -848,13 +898,33 @@ Layouts 留在右上角，页面画标题栏的其余部分；`src/titlebar.rs` 
 切换；支持与否由 Rust 判定（build ≥ 22523，且 window-vibrancy 在隐藏的窗口上试用成功），
 系统的「透明效果」关着时设置页标明 Mica 会显示为纯色。
 
-**不联网、权限最小。** CSP 只放行嵌入的资源与 IPC，吉祥物的沙箱页单独加 `script-src
-blob:`；窗口只许停在嵌入的页面上，按平台精确比对源（Windows 只认 `http://tauri.localhost`，
-其余平台只认 `tauri://localhost`，带端口的都不认：Linux 与 macOS 上
-`http(s)://tauri.localhost` 是真实的回环地址），CSP 不管顶层导航，这一条就是闸门；权限
-（`capabilities/main.json`）只授权页面用到的窗口接口与本包的三个命令，自定义命令经 app
-manifest 纳入权限检查。各项取舍写在
-`aproxy-desktop/src/lib.rs` 的开头（`tauri.conf.json` 写不了注释）。
+**数据怎样到页面。** 页面与 Rust 之间的约定在 `aproxy-ipc/src/desktop/`（DTO、错误码、事件帧），
+与窗口一同发版，不是给第三方的稳定协议；页面一侧对应的类型在 `ui/src/lib/backend/contract.ts`。
+aproxy-desktop 只做传输：`bridge.rs` 的命令自己解码请求体，把结果交回页面；读写的逻辑在
+aproxy 的 `src/desktop/`，经 `Options` 注入。实例的读取与操作走实例 IPC，与命令行用同一条控制
+通道；有副作用的操作带着页面当时看到的运行标识，端口换了主人就拒绝，不会落到别的实例上。
+页面接上一个事件通道（`attach`），逐帧确认；缺帧或积压时 Rust 先发 `resync`，页面从快照重来。
+错误只给码与固定的细节，句子都在页面的字典里；密钥在 Rust 一侧打码之后才离开。
+
+**主题与扩展。** 主题包（`theme.json` 的颜色，可选的 `theme.css`）与扩展包（一个 ES module）装在
+`<home>/desktop/extensions/`。安装只接受本地的 ZIP 或解开的目录（文件选择或拖进窗口）：Rust 先
+完整读一遍，校验清单、路径与各项上限，再由页面把适用的风险逐条讲清（闭源、与 GitHub release
+的摘要对不上、仓库星数少、核对不了），每条单独确认之后才落盘。不做沙箱：启用的扩展在主页面里
+运行，能做页面能做的一切，风险由安装前的提醒负责（用户 2026-11-23 定）。包里的文件经自定义协议
+`aproxy-pkg` 提供，地址的第一段带这次激活的代号（`<id>~<代号>`），升级之后相对引用的模块、
+图片与字体不会沿用页面缓存里的旧内容。窗口偏好、启用列表与扩展的设置在
+`<home>/desktop/desktop.toml`，扩展的数据在 `<home>/desktop/extension-data/<id>/`。
+
+**联网与权限。** 窗口自己只在两处联网：检查与下载更新，以及安装包时可选地匿名查询 GitHub
+（仓库信息与 release 的摘要）；扩展联网是扩展的事，安装前已经提醒。CSP 放行嵌入的资源、IPC、
+`aproxy-pkg` 与 HTTPS（扩展可以加载远程的模块与资源），`object-src`、`base-uri`、`form-action`
+一律禁止；Tauri 对 CSP 的补写只关掉 style-src 这一项（加了 nonce，浏览器就会忽略
+`'unsafe-inline'`，动态样式随之失效）。窗口只许停在嵌入的页面上，按平台精确比对源（Windows
+只认 `http://tauri.localhost`，其余平台只认 `tauri://localhost`，带端口的都不认：Linux 与 macOS
+上 `http(s)://tauri.localhost` 是真实的回环地址），新窗口与下载一律拒绝；CSP 不管顶层导航，
+这一条就是闸门。权限（`capabilities/main.json`）只授权页面用到的窗口接口、事件监听与本包的
+命令，不含 `core:default`；命令表在 `command_list.rs`，构建脚本核对它与权限文件两个方向一致。
+各项取舍写在 `aproxy-desktop/src/lib.rs` 的开头（`tauri.conf.json` 写不了注释）。
 
 **前端产物。** `generate_context!` 在编译期把 `aproxy-desktop/dist/` 嵌进二进制。dist 不进
 git，缺失时 build.rs 报错并给出构建步骤，不拿占位页面凑数——凑出来的二进制看起来正常、
@@ -865,9 +935,9 @@ tauri-build 每次构建都在包根写 `gen/schemas/`，包里没有这些文�
 构建一次本包，校验构建写出的内容逐字节相同，就不算改动（2026-10-12 在 Windows 上实测，做法
 见 `aproxy-desktop/Cargo.toml` 的 include 说明）。
 
-**接缝。** 界面组件只经 Backend 接口（`ui/src/lib/backend/types.ts`）取数据、发命令，预览版
-用的是 mock 实现；接真实数据时换成 IPC 实现，aproxy-desktop 里加相应的命令。aproxy-desktop
-需要的 home 与运行时由 bin 经 `Options` 交进去。浏览器开发模式（`npm run dev`）里另有原型件
+**接缝。** 界面组件只经 `Link` 接口（`ui/src/lib/backend/link.ts`）发命令、收事件：窗口里是
+Tauri 实现（`tauri.ts`），浏览器里是演示实现（`demo/`），两者的命令表、事件与错误完全相同。
+aproxy-desktop 需要的 home 与运行时由 bin 经 `Options` 交进去。浏览器开发模式（`npm run dev`）里另有原型件
 （`ui/src/proto/`：审核工具条、模拟的窗口按钮与 Mica、吉祥物预览页），只在开发服务器里动态
 加载，生产构建不含它们；它们的文案与吉祥物预览页的 `#/mascots` 路由也只在开发构建里。
 
@@ -892,13 +962,11 @@ tauri-build 每次构建都在包根写 `gen/schemas/`，包里没有这些文�
   任务下载已经发布的每个 0.2.0 版本（预发布也算；清单在 ci.yml 的 `PREV_VERSIONS`，每发一个
   版本加一个）的无界面资产，让它与当前构建互相强制安装——谁执行、装上谁、被结束的进程是谁
   启动的，四种组合都走——断言进程按台账结束、二进制换好、端口放开
-  （`tests/force_cross_version.rs`，同样平时 `#[ignore]`）。macos-build 只要求两种变体都
-  编得过。macOS 测试是独立 job，**已知红**（`/proc` 依赖，见「平台」）：不设
-  skip 也不设 `continue-on-error`，红色就是「未完成」的如实信号，独立成 job 后不淹没其他
-  平台的结论
-- **发布门禁**（`release.yml`）：tag 触发后先构建一次前端，再在 windows 与 ubuntu 上按
-  两种变体复跑 fmt/clippy/test/`--version` 冒烟（tag 可能落后于 main），全绿才进入构建；
-  macOS 不进门禁。构建出 20 个二进制（每个平台 desktop 与 headless 各一份，musl 只有
+  （`tests/force_cross_version.rs`，同样平时 `#[ignore]`）。macOS 与 windows、ubuntu 同为
+  门槛：两种变体都跑 clippy、全量测试与 `--version` 冒烟
+- **发布门禁**（`release.yml`）：tag 触发后先构建一次前端，再在 windows、ubuntu 与 macOS 上按
+  两种变体复跑 fmt/clippy/test/`--version` 冒烟（tag 可能落后于 main），全绿才进入构建。
+  构建出 22 个二进制（每个平台 desktop 与 headless 各一份，musl 只有
   headless；Linux gnu 的带界面版在 `ubuntu:22.04` 容器里构建），每个都核对嵌着的 C5 版本行、
   能跑的再真的执行 `--version`；之后由 `examples/release-manifest.rs` 生成发布清单
   `aproxy-manifest.json` 并用强制安装读清单的代码读回核对。渠道发布幂等：npm 与 crates.io
@@ -915,18 +983,17 @@ tauri-build 每次构建都在包根写 `gen/schemas/`，包里没有这些文�
 |---|---|
 | Windows（x64 / x86 / arm64） | 全功能（开发与主测试平台） |
 | Linux（x86_64 / aarch64，glibc 与 musl） | 全功能；headless 的 gnu 产物 glibc 下限 2.28，带界面的 gnu 产物要 glibc 2.34 与 WebKitGTK 2.40；更低的 glibc 与 musl 系统用 musl 产物（只有 headless） |
-| macOS（Apple Silicon / Intel） | 提供预构建二进制，但未经真机验证；看门狗、`aproxy install` 与依赖进程查询的实例管理用到 Linux 专有接口（`/proc`），在 macOS 上不可用或退化 |
+| macOS（Apple Silicon / Intel） | 全功能；CI 在 Apple Silicon 上跑全部测试，看护者、安装与桌面窗口在 GitHub 的 macOS runner 上实测过；Intel 版交叉编译，没有在 Intel 上运行过 |
 
-unix 分支（UDS IPC、run 目录里的心跳文件、`/proc` 进程查询、单步 rename 交换）按
-**Linux** 实现：`#[cfg(unix)]` 路径读 `/proc` 取进程创建时间，macOS 上没有它，所以 macOS 上
-进程创建时间读取，以及一切靠「pid + 创建时间」核验身份的环节（看护者的收养与处决、
-`stop --force`、靠创建时间判定安装者存活的 install 宣告）无法工作。这部分需要在 macOS 真机上补齐实现与验证（后续贡献者），
-补齐之前 README 的平台矩阵如实标注为暂不支持。macOS 的代理转发路径不依赖它们，
-可用。
+unix 分支（UDS IPC、run 目录里的心跳文件、单步 rename 交换）在 Linux 与 macOS 上共用；进程查询
+分平台实现：Linux 读 `/proc`，macOS 用 `proc_pidinfo`（创建时间取 `proc_bsdinfo` 的启动秒与微秒、
+僵尸按进程状态判定、镜像路径用 `proc_pidpath`），所以一切靠「pid + 创建时间」核验身份的环节
+（看护者的收养与处决、`stop --force`、install 宣告）在两个平台上同样工作，见 `src/process.rs` 与
+`aproxy-ipc/src/registry.rs`。
 
 桌面界面另有平台前提：Windows 要 WebView2 运行时（Windows 11 自带）；Linux 的带界面构建
 动态链接 WebKitGTK 4.1，缺库时整个二进制都起不来，所以 musl 只有 headless，没有图形界面的
-机器也该用 headless；macOS 只保证两种变体都编得过。`aproxy install` 与 `install --force`
+机器也该用 headless；macOS 用系统自带的 WebKit，不需要另装。`aproxy install` 与 `install --force`
 不预先猜本机缺什么，只看下载下来的二进制自己的 `--version` 能不能跑：系统要求属于目标版本的
 构建，会随以后的发布变化（换构建基线、换 WebKitGTK 的 API 与 soname），而安装器的代码随正在
 运行的旧版本永远不变——强制安装尤其要能装以后任何一版。没写 `--variant` 时按
@@ -966,9 +1033,9 @@ Ubuntu 22.04 等系统启动即报 `GLIBC_2.39 not found`（alpha.17 实测如�
 
 - **0.1.x**：0.1.0 是首个稳定版（此前为 `0.1.0-alpha.*` 预发布）；无 UI，纯 CLI + 守护。
 - **0.2.0**：当前开发线（`0.2.0-alpha.*` 预发布）。与 0.1.x 互不兼容、不能原地升级
-  （迁移步骤见 CHANGELOG），可安装版本的下限是 0.2.0；引入桌面界面（各 alpha 版是显示演示
-  数据的预览版，见「桌面界面」）。
-- 发布产物：x86_64 的 Windows 与 Linux gnu 同时提供 baseline 与 x86-64-v3
-  （AVX2）两种指令集变体。`aproxy install` 运行时检测 AVX2，只在这两个目标上选 v3
+  （迁移步骤见 CHANGELOG），可安装版本的下限是 0.2.0；引入桌面界面与主题、扩展（早期的 alpha
+  版只显示演示数据，现在接的是真实数据，见「桌面界面」）。
+- 发布产物：x86_64 的 Windows、Linux gnu 与 macOS 同时提供 baseline 与 x86-64-v3
+  （AVX2）两种指令集变体。`aproxy install` 运行时检测 AVX2，只在这三个目标上选 v3
   （它按名字找资产，别的目标取 `-v3` 只会 404）；强制安装按发布清单选，清单里没有 v3
   档就用 baseline；一键安装脚本保守地装 baseline；musl 与其他架构只有 baseline。

@@ -13,6 +13,7 @@
 use super::*;
 use crate::config::file::Stage;
 use crate::history::{Phase, Recorder, SentHead};
+use std::pin::{Pin, pin};
 
 /// 从 forward_once 的完整响应里拆出、要交付给客户端的一份上游响应。
 pub(super) struct UpstreamResponse {
@@ -55,20 +56,21 @@ pub(super) enum Outcome {
     SpoolFailed(StorageOp, String),
 }
 
-/// 判定一次尝试的结果。只看结果本身、第几次尝试与路径已经匹配的重试规则（`rules`，见
-/// `AppState::retry_rules_for`），不碰任何状态，所以可以单测；重试与否的细则在
-/// `needs_retry_response`（状态码、错误体、流内错误事件）。
+/// 先由 `needs_retry_response` 判定失败（状态码、错误体、流内错误事件），再决定
+/// 重试上限。只有确实要看正文的规则才进入等待；此时照常保活，客户端离开返回 None。
 ///
 /// 规则只封顶「上游有响应」的失败：网络错误是真正的瞬时类，仍然无限重试，而且它没有响应
-/// 可供交付。第一条状态码也匹配的规则生效：第 N 次尝试失败且 N ≥ 它的 `max_attempts` 就停；
+/// 可供交付。第一条全部条件匹配的规则生效：第 N 次尝试失败且 N ≥ 它的 `max_attempts` 就停；
 /// `max_attempts = 0` 的规则是豁免——它命中了，排在后面的规则就不再看，照常重试。
-pub(super) fn classify(
+async fn classify(
     attempt: u32,
     result: ForwardResult,
     rules: &[(usize, &CompiledRetryRule)],
     override_max: Option<u32>,
-) -> Outcome {
-    match result {
+    secrets: &aproxy_ipc::redact::Secrets,
+    r: &mut Responder,
+) -> Option<Outcome> {
+    Some(match result {
         ForwardResult::NetworkError(failure, partial_head) => Outcome::Retry {
             partial_head,
             response_bytes: failure.received_bytes(),
@@ -85,7 +87,8 @@ pub(super) fn classify(
             body,
             disk_scan,
         } => {
-            let failed = needs_retry_response(attempt, &status, &raw_headers, &body, &disk_scan);
+            let failed =
+                needs_retry_response(attempt, &status, &raw_headers, &body, &disk_scan, secrets);
             let response = UpstreamResponse {
                 status,
                 headers,
@@ -93,12 +96,33 @@ pub(super) fn classify(
                 body,
             };
             if !failed {
-                return Outcome::Deliver(response);
+                return Some(Outcome::Deliver(response));
             }
             let failure = AttemptFailure::response(status);
-            let limit = override_max
-                .map(|n| (None, n))
-                .or_else(|| first_matching_rule(rules, status.as_u16()).map(|(i, n)| (Some(i), n)));
+            let limit = if let Some(max) = override_max {
+                Some((None, max))
+            } else {
+                // 路径已按原始请求预筛。只在第一个状态候选需要正文时才离开同步路径，
+                // 否则即使后面还有正文规则，也不会为它读盘、解码或提交保活头。
+                let first = rules
+                    .iter()
+                    .position(|(_, rule)| rule.matches_status(status));
+                match first.map(|i| &rules[i..]) {
+                    None => None,
+                    Some([(i, rule), ..]) if rule.body.is_none() => {
+                        Some((Some(*i), rule.max_attempts))
+                    }
+                    Some(candidates) => {
+                        let check = match_retry_body(&response, candidates);
+                        // 2xx 非 SSE 可能按上限直接透传真实 JSON。决定下一次尝试之前，
+                        // 不能因为等待匹配就把上游读体时暂缓的心跳提交成 SSE。
+                        let preserve = status.is_success() && !is_event_stream(&response.headers);
+                        r.wait_after_head(pin!(check), preserve, "retry body")
+                            .await?
+                            .map(|(i, max)| (Some(i), max))
+                    }
+                }
+            };
             match limit {
                 Some((rule, max)) if max > 0 && attempt >= max => Outcome::Exhausted {
                     response,
@@ -116,7 +140,7 @@ pub(super) fn classify(
                 },
             }
         }
-    }
+    })
 }
 
 /// 尝试循环的出口：结果怎样交给客户端（见模块文档）。
@@ -216,12 +240,16 @@ impl Responder {
         }
     }
 
-    /// 等 `fut` 完成。None = 客户端已断开（只有保活出口会感知到；`fut` 随之被 drop，在途的
-    /// 上游连接关闭）。保活出口在等待期间照常心跳或提交骨架头；`head_rx` 是本次尝试的响应头
-    /// 通知，见 [`Responder::head_channel`]。
+    /// 等 `fut` 完成。None = 客户端已断开（只有保活出口会感知到；结束等待就丢弃操作，
+    /// 关闭在途的上游连接）。保活出口在等待期间照常心跳或提交骨架头；`head_rx` 是本次尝试的
+    /// 响应头通知，见 [`Responder::head_channel`]。
+    ///
+    /// 在创建操作的地方用 `pin!`，整个等待链只传指针。若进了 async fn 才固定，状态机既要
+    /// 容纳传进来的大 future，又要给固定后的它留位置；最大的分支会撑大每个请求，包括没走
+    /// 该分支的。逐层按值传还会让调试构建的 poll 栈帧叠到 Windows 的 1 MiB 主线程栈之外。
     pub(super) async fn wait<F: std::future::Future>(
         &mut self,
-        fut: F,
+        fut: Pin<&mut F>,
         head_rx: Option<HeadRx>,
         during: &str,
     ) -> Option<F::Output> {
@@ -242,10 +270,11 @@ impl Responder {
     /// 积欠的骨架心跳保留给可能发生的下一次尝试，而不是写进这个响应。
     async fn wait_after_head<F: std::future::Future>(
         &mut self,
-        fut: F,
+        fut: Pin<&mut F>,
         preserve_non_sse: bool,
         during: &str,
     ) -> Option<F::Output> {
+        // 两条分支都借用同一份操作，尤其不要把整个转换 future 再按值传进 wait。
         if preserve_non_sse
             && let Self::Keepalive { sink, .. } = self
             && !sink.is_committed()
@@ -329,6 +358,25 @@ impl Responder {
         }
     }
 
+    /// 只有成功读到回放体时才交出上游响应及其放弃码；本地读盘失败有自己的错误响应。
+    pub(super) fn respond_replay(
+        &mut self,
+        result: Result<Response, Terminal>,
+        trace: &RequestTrace,
+        give_up: Option<&str>,
+    ) {
+        let response = match result {
+            Ok(mut response) => {
+                if let Some(code) = give_up {
+                    mark_given_up(response.headers_mut(), code, trace);
+                }
+                response
+            }
+            Err(t) => t.into_response(trace),
+        };
+        self.respond(response);
+    }
+
     /// 往已提交的响应体里写一块。false = 客户端已断开
     pub(super) async fn send(&mut self, chunk: Result<Bytes, std::io::Error>) -> bool {
         match self {
@@ -347,7 +395,7 @@ impl Responder {
         }
     }
 
-    fn log_client_gone(&self, during: &str) {
+    pub(super) fn log_client_gone(&self, during: &str) {
         if let Self::Keepalive { sink, .. } = self {
             sink.log_client_gone(during);
         }
@@ -359,7 +407,7 @@ impl Responder {
         match self {
             Self::Buffered { out: Some(resp) } => resp,
             _ => {
-                tracing::error!(code = %"internal", "尝试循环没有交出响应");
+                tracing::error!(code = %"internal", "attempt loop ended without a response");
                 Terminal::internal("the attempt loop ended without a response").into_response(trace)
             }
         }
@@ -436,8 +484,16 @@ pub(super) async fn finish_chain_stop(
         rec.settle(crate::history::Outcome::FormatResponse, Some(t.code()));
         let bytes = Bytes::from(response.body.into_bytes().unwrap_or_default());
         if r.is_committed() {
-            decide::committed_terminal(state, r, trace, t, &headers, SpooledBody::Memory(bytes))
-                .await;
+            decide::committed_terminal(
+                state,
+                r,
+                trace,
+                attempt,
+                t,
+                &headers,
+                SpooledBody::Memory(bytes),
+            )
+            .await;
         } else if let Ok(status) = StatusCode::from_u16(response.status) {
             mark_given_up(&mut headers, t.code(), trace);
             if delivers_body(client_head, status) {
@@ -447,6 +503,22 @@ pub(super) async fn finish_chain_stop(
         }
     } else {
         r.finish(t, trace).await;
+    }
+}
+
+/// 收集还没给出结果就被丢弃时，保留已读的字节；客户端取消不算上游故障。
+struct GatherAttempt<'a> {
+    rec: &'a Recorder,
+    attempt: u32,
+    received: u64,
+    finished: bool,
+}
+
+impl Drop for GatherAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.rec.try_ended(self.attempt, self.received, None);
+        }
     }
 }
 
@@ -535,12 +607,12 @@ pub(super) async fn run_attempts(
             });
             rec.backoff(delay);
             if delay.is_zero() {
-                tracing::warn!(attempt, "立即重试");
+                tracing::warn!(attempt, "Retrying immediately");
                 // 进程池关闭后取位可立即失败；零退避的连续失败也要把执行机会还给停机与断连任务。
                 tokio::task::consume_budget().await;
             } else {
-                tracing::warn!(attempt, delay_ms = delay.as_millis() as u64, "重试延迟");
-                if r.wait(tokio::time::sleep(delay), None, "退避等待")
+                tracing::warn!(attempt, delay_ms = delay.as_millis() as u64, "Retry delay");
+                if r.wait(pin!(tokio::time::sleep(delay)), None, "Waiting for backoff")
                     .await
                     .is_none()
                 {
@@ -574,7 +646,11 @@ pub(super) async fn run_attempts(
             && let Some(upload) = pending.take()
         {
             let Some(result) = r
-                .wait(upload.buffer(state, &mut req, &rec), None, "client upload")
+                .wait(
+                    pin!(upload.buffer(state, &mut req, &rec)),
+                    None,
+                    "client upload",
+                )
                 .await
             else {
                 return;
@@ -609,7 +685,7 @@ pub(super) async fn run_attempts(
                 &trace,
                 attempt,
             );
-            finish_forward(r, live, &trace).await;
+            finish_forward(r, pin!(live), &trace).await;
             return;
         }
         record_try(
@@ -631,7 +707,11 @@ pub(super) async fn run_attempts(
             trace.attempts += 1;
             let (head_tx, head_rx) = r.head_channel();
             let Some(head) = r
-                .wait(send_prepared(state, &req), None, "upstream head")
+                .wait(
+                    pin!(send_prepared(state, &req, &rec, attempt)),
+                    None,
+                    "upstream head",
+                )
                 .await
             else {
                 return;
@@ -642,7 +722,7 @@ pub(super) async fn run_attempts(
                         && (!retry::is_retryable_status(resp.status().as_u16())
                             || started.is_none()) =>
                 {
-                    // 只在可能升级的响应链上设交接点。不拉取首块来探测错误，否则会破坏实时转发。
+                    // 只在可能升级的响应链上设交接点。直通响应在交付前读错时直接返回终态。
                     let (tx, failure) = if started.is_some()
                         && resp.status().is_success()
                         && (state.has_format(Stage::Response) || state.has_format(Stage::Stream))
@@ -652,20 +732,19 @@ pub(super) async fn run_attempts(
                     } else {
                         (None, None)
                     };
-                    let stream = forward_response(
-                        state.clone(),
-                        &req.method,
-                        &req.target_url,
-                        req.ctx.as_ref(),
-                        &trace,
-                        attempt,
-                        resp,
-                        tx,
-                    );
                     // 外层 open 可以无限等待。整包层一旦报告上游中断，马上释放未交付的链；
                     // 若两边同时就绪，已经送达的错误仍先于响应头；交付之后则关闭这条回路。
                     let delivery = async {
-                        tokio::pin!(stream);
+                        let mut stream = pin!(forward_response(
+                            state.clone(),
+                            &req.method,
+                            &req.target_url,
+                            req.ctx.as_ref(),
+                            &trace,
+                            attempt,
+                            resp,
+                            tx,
+                        ));
                         if let Some(mut rx) = failure {
                             tokio::select! {
                                 biased;
@@ -679,7 +758,8 @@ pub(super) async fn run_attempts(
                         }
                         Ok(stream.await)
                     };
-                    match r.wait(delivery, None, "forward response").await {
+                    let result = r.wait(pin!(delivery), None, "forward response").await;
+                    match result {
                         None => return,
                         Some(Err(f)) => f,
                         Some(Ok(response)) => {
@@ -692,11 +772,25 @@ pub(super) async fn run_attempts(
                     }
                 }
                 Ok(resp) => {
-                    let gather =
-                        gather_response(state, resp, max_spool_bytes, head_tx, &rec, attempt);
-                    let Some(result) = r.wait(gather, head_rx, "upstream body").await else {
+                    let mut progress = GatherAttempt {
+                        rec: &rec,
+                        attempt,
+                        received: 0,
+                        finished: false,
+                    };
+                    let gather = gather_response(
+                        state,
+                        resp,
+                        max_spool_bytes,
+                        head_tx,
+                        &rec,
+                        attempt,
+                        &mut progress.received,
+                    );
+                    let Some(result) = r.wait(pin!(gather), head_rx, "upstream body").await else {
                         return;
                     };
+                    progress.finished = true;
                     result
                 }
                 Err(f) => *f,
@@ -706,12 +800,18 @@ pub(super) async fn run_attempts(
             .as_ref()
             .and_then(|c| c.max_attempts)
             .filter(|_| !forward);
-        let mut outcome = classify(
+        let Some(mut outcome) = classify(
             attempt,
             result,
             if forward { &[] } else { &rules },
             override_max,
-        );
+            state.history.secrets(),
+            r,
+        )
+        .await
+        else {
+            return;
+        };
         let mut voted_by = None;
         let mut explicit_reroute = None;
         reroute = true;
@@ -733,7 +833,7 @@ pub(super) async fn run_attempts(
             let preserve_non_sse =
                 matches!(&outcome, Outcome::Deliver(v) if !is_event_stream(&v.headers));
             let Some(votes) = r
-                .wait_after_head(query, preserve_non_sse, "format decide")
+                .wait_after_head(pin!(query), preserve_non_sse, "format decide")
                 .await
             else {
                 return;
@@ -793,7 +893,7 @@ pub(super) async fn run_attempts(
                     let failure = previous.unwrap_or_else(|| {
                         let mut f = AttemptFailure::new(
                             "format_decision",
-                            format!("format '{name}' rejected the successful attempt"),
+                            super::failure_text::decision(aproxy_ipc::i18n::Lang::En, name),
                             serde_json::json!({"format":name}),
                         );
                         f.status = original.as_ref().map(|r| r.status.as_u16());
@@ -839,6 +939,7 @@ pub(super) async fn run_attempts(
                                 state,
                                 r,
                                 &trace,
+                                attempt,
                                 terminal,
                                 original,
                                 patch,
@@ -953,7 +1054,7 @@ pub(super) async fn run_attempts(
                     code = %failure.code,
                     details = %serde_json::Value::Object(failure.details.clone()),
                     reason = %failure.message,
-                    "本次尝试失败，重试"
+                    "Upstream attempt failed; retrying"
                 );
                 rec.decided_with_reroute(attempt, by, true, explicit_reroute);
                 // 需要重试时不在这里提交——保活出口的提交只由节拍与可提交的上游响应头推动，
@@ -993,15 +1094,23 @@ pub(super) async fn run_attempts(
                         body,
                     } = response;
                     rec.phase(Phase::Replaying);
-                    rec.response_bytes(body.len());
-                    let mut resp = replay_failure_as_is(status, headers, &raw_headers, body).await;
-                    mark_given_up(resp.headers_mut(), terminal.code(), &trace);
+                    if matches!(body, SpooledBody::Memory(_)) {
+                        rec.response_bytes(body.len());
+                    }
                     // 客户端拿到的是上游的失败响应原样，不是 aproxy 自产的错误体
                     rec.settle(
                         crate::history::Outcome::UpstreamError,
                         Some(terminal.code()),
                     );
-                    r.respond(resp);
+                    let response = replay_failure_as_is(
+                        ReplayFailure::new(state, &rec, attempt),
+                        status,
+                        headers,
+                        &raw_headers,
+                        body,
+                    )
+                    .await;
+                    r.respond_replay(response, &trace, Some(terminal.code()));
                 } else {
                     // 已提交：状态行已发出，真实 status 与头无法交付，以终态 error 事件收场
                     drop(response);
@@ -1016,7 +1125,7 @@ pub(super) async fn run_attempts(
                 tracing::error!(
                     attempt,
                     code = %terminal.code(),
-                    "上游响应体超出 spool 上限，终止重试"
+                    "Upstream response body exceeded the spool limit; ending retries"
                 );
                 r.finish(terminal, &trace).await;
                 return;
@@ -1029,7 +1138,7 @@ pub(super) async fn run_attempts(
                     (op == StorageOp::ReadRequest).then(|| terminal.for_history()),
                 );
                 terminal.record_in(&state.stats);
-                tracing::error!(attempt, code = %terminal.code(), error = %e, "本地 spool 故障，终止重试");
+                tracing::error!(attempt, code = %terminal.code(), error = %e, "Local spool failure; ending retries");
                 r.finish(terminal, &trace).await;
                 return;
             }
@@ -1040,7 +1149,7 @@ pub(super) async fn run_attempts(
 /// forward 一定在提交前选定；只在等待上游或转换时监测客户端断开，不启动保活。
 async fn finish_forward(
     r: &mut Responder,
-    response: impl std::future::Future<Output = Result<Response, Terminal>>,
+    response: Pin<&mut impl std::future::Future<Output = Result<Response, Terminal>>>,
     trace: &RequestTrace,
 ) {
     let Some(response) = r.wait(response, None, "forward response").await else {
@@ -1076,8 +1185,18 @@ async fn finish_forward_failure(
             Some("upstream_failed"),
         );
         rec.phase(Phase::Forwarding);
-        rec.response_bytes(v.body.len());
-        r.respond(replay_failure_as_is(v.status, v.headers, &v.raw_headers, v.body).await);
+        if matches!(v.body, SpooledBody::Memory(_)) {
+            rec.response_bytes(v.body.len());
+        }
+        let response = replay_failure_as_is(
+            ReplayFailure::new(state, rec, attempt),
+            v.status,
+            v.headers,
+            &v.raw_headers,
+            v.body,
+        )
+        .await;
+        r.respond_replay(response, trace, None);
     } else {
         let t = if chain_failed {
             Terminal::new(
@@ -1121,6 +1240,7 @@ async fn deliver(
     }
     let upstream_sse = is_event_stream(&headers);
     let rec = &trace.rec;
+    let replay = ReplayFailure::new(state, rec, logical_attempt);
     if state.has_format(Stage::Stream) {
         rec.phase(Phase::Transforming);
         let meta =
@@ -1143,13 +1263,16 @@ async fn deliver(
             headers,
             streams::Content::Saved(body),
         );
-        let result = r.wait_after_head(setup, !upstream_sse, "stream open").await;
+        let result = r
+            .wait_after_head(pin!(setup), !upstream_sse, "stream open")
+            .await;
         let Some(result) = result else { return };
         let result = match result {
             Ok(output) => {
                 // 已按当前头选择表示；打开回放文件期间不能再改成另一种提交方式。
-                let finish = output.response(state, r.is_committed());
-                let Some(response) = r.wait_after_head(finish, true, "stream replay").await else {
+                let finish = output.response(state, r.is_committed(), logical_attempt);
+                let Some(response) = r.wait_after_head(pin!(finish), true, "stream replay").await
+                else {
                     return;
                 };
                 response
@@ -1177,7 +1300,15 @@ async fn deliver(
                 }
             }
             Err(t) => {
-                t.record_in(&state.stats);
+                if t.is_replay_read_failure() {
+                    if r.is_committed() {
+                        replay.abort(r, &t).await;
+                        return;
+                    }
+                    replay.record(&t, false);
+                } else {
+                    t.record_in(&state.stats);
+                }
                 r.finish(t, trace).await;
             }
         }
@@ -1188,7 +1319,7 @@ async fn deliver(
     }
     let transform = transform_response_if_configured(state, req, status, headers, body);
     let transformed = r
-        .wait_after_head(transform, !upstream_sse, "响应转换")
+        .wait_after_head(pin!(transform), !upstream_sse, "response transformation")
         .await;
     let Some((status, headers, body)) = transformed else {
         return;
@@ -1196,9 +1327,11 @@ async fn deliver(
     if !r.is_committed() {
         // 提交前就成功：保真快速路径（上游 status 与转换后的响应头）
         rec.phase(Phase::Replaying);
-        rec.response_bytes(body.len());
-        let resp = replay_transformed(attempt, status, headers, &raw_headers, body).await;
-        r.respond(resp);
+        if matches!(body, SpooledBody::Memory(_)) {
+            rec.response_bytes(body.len());
+        }
+        let resp = replay_transformed(replay, status, headers, &raw_headers, body).await;
+        r.respond_replay(resp, trace, None);
         return;
     }
 
@@ -1213,12 +1346,10 @@ async fn deliver(
                 .get(http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("-"),
-            "已以 text/event-stream 提交的保活响应里回放的是非 SSE 的成功响应体（响应头已发出，无法撤回）；\
-             若该实例的上游会对 stream:true 请求回非 SSE 的流（如 NDJSON）且常需重试，\
-             建议为该实例设置 keepalive_trigger = \"accept\""
+            "Replaying a successful non-SSE body on an already committed text/event-stream response; headers cannot be changed. If the upstream returns non-SSE streams such as NDJSON for stream:true and often needs retries, set keepalive_trigger = \"accept\" for this instance."
         );
     }
-    let mut body = match encoding_to_undo(&headers) {
+    let body = match encoding_to_undo(&headers) {
         None => body,
         Some(encoding) => {
             // 已提交的响应头里不带 content-encoding，上游无视 identity 仍压缩了响应时只能解码
@@ -1229,7 +1360,7 @@ async fn deliver(
                 state.spool_dir.clone(),
                 max_spool_bytes,
             );
-            let Some(decoded) = r.wait(decode, None, "回放前解码").await else {
+            let Some(decoded) = r.wait(pin!(decode), None, "decoding before replay").await else {
                 return;
             };
             match decoded {
@@ -1237,19 +1368,23 @@ async fn deliver(
                     tracing::info!(
                         attempt,
                         encoding = %encoding,
-                        "上游无视 identity 仍压缩了响应：已提交的响应头不含 content-encoding，回放前已完整解码（保活通道）"
+                        "Upstream sent compressed data despite identity; decoded it before replay because committed keepalive headers have no content-encoding"
                     );
                     decoded
                 }
-                Err(e) => {
-                    let terminal = Terminal::decode_failed(&encoding);
+                Err(ReplayDecodeError::Read(error)) => {
+                    replay.abort(r, &ReplayFailure::terminal(&error)).await;
+                    return;
+                }
+                Err(ReplayDecodeError::Decode(e)) => {
+                    let terminal = Terminal::decode_failed(&encoding, state.history.secrets());
                     terminal.record_in(&state.stats);
                     tracing::warn!(
                         attempt,
                         code = %terminal.code(),
                         encoding = %encoding,
                         error = %e,
-                        "已提交的响应无法回放上游压缩体且解码失败，以终态 error 事件收场（保活通道）"
+                        "Could not decode compressed upstream data for the committed stream; ending with a terminal error event"
                     );
                     r.send(Ok(terminal.sse_event(trace))).await;
                     return;
@@ -1261,31 +1396,41 @@ async fn deliver(
         attempt,
         status = %status,
         bytes = body.len(),
-        "上游成功，回放到已提交的响应（保活通道）"
+        "Upstream succeeded; replaying to the committed keepalive response"
     );
     // 空 body 直接结束流，不注入任何上游未发送的字节
     if body.is_empty() {
         return;
     }
     rec.phase(Phase::Replaying);
-    let mut stream = body.into_stream().await;
-    // 已经交给客户端的响应体字节数，记进请求记录
-    let mut replayed = 0u64;
-    while let Some(item) = stream.next().await {
-        let bytes = item.as_ref().map_or(0, |chunk| chunk.len() as u64);
-        if !r.send(item).await {
-            // 客户端在回放中断开：Drop 链负责删临时文件
-            r.log_client_gone("回放");
-            break;
-        }
-        replayed += bytes;
-    }
-    rec.response_bytes(replayed);
+    replay.send(r, body).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 没有正文候选的判定必须第一轮 poll 就返回，连运行时也不需要。
+    fn classify(
+        attempt: u32,
+        result: ForwardResult,
+        rules: &[(usize, &CompiledRetryRule)],
+        override_max: Option<u32>,
+        secrets: &aproxy_ipc::redact::Secrets,
+    ) -> Outcome {
+        use futures_util::FutureExt as _;
+        super::classify(
+            attempt,
+            result,
+            rules,
+            override_max,
+            secrets,
+            &mut Responder::Buffered { out: None },
+        )
+        .now_or_never()
+        .expect("classification should not wait")
+        .unwrap()
+    }
 
     fn response(status: u16, body: &'static str) -> ForwardResult {
         ForwardResult::Response {
@@ -1299,13 +1444,25 @@ mod tests {
 
     #[test]
     fn success_is_delivered() {
-        let out = classify(1, response(200, r#"{"id":"msg_1"}"#), &[], None);
+        let out = classify(
+            1,
+            response(200, r#"{"id":"msg_1"}"#),
+            &[],
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Deliver(r) if r.status == 200));
     }
 
     #[test]
     fn error_status_and_error_content_are_retried() {
-        let out = classify(1, response(503, "overloaded"), &[], None);
+        let out = classify(
+            1,
+            response(503, "overloaded"),
+            &[],
+            None,
+            &Default::default(),
+        );
         assert!(matches!(
             out,
             Outcome::Retry { ref failure, .. }
@@ -1320,6 +1477,7 @@ mod tests {
             ),
             &[],
             None,
+            &Default::default(),
         );
         // 状态码是成功的，失败在体里：记的是另一个码
         assert!(matches!(
@@ -1333,6 +1491,7 @@ mod tests {
         CompiledRetryRule {
             path: None,
             status: status.map(<[u16]>::to_vec),
+            body: None,
             max_attempts,
         }
     }
@@ -1349,6 +1508,7 @@ mod tests {
                 ),
                 &[(1, &limit)],
                 None,
+                &Default::default(),
             );
             assert!(
                 matches!(
@@ -1367,24 +1527,82 @@ mod tests {
         let limit = rule(None, 3);
         let rules = [(1, &limit)];
         for attempt in 1..3 {
-            let out = classify(attempt, response(404, "not found"), &rules, None);
+            let out = classify(
+                attempt,
+                response(404, "not found"),
+                &rules,
+                None,
+                &Default::default(),
+            );
             assert!(matches!(out, Outcome::Retry { .. }), "第 {attempt} 次");
         }
-        let out = classify(3, response(404, "not found"), &rules, None);
+        let out = classify(
+            3,
+            response(404, "not found"),
+            &rules,
+            None,
+            &Default::default(),
+        );
         assert!(matches!(
             out,
             Outcome::Exhausted { response, failure, rule: Some(1) }
                 if response.status == 404 && failure.status == Some(404)
         ));
         // 计数口径是尝试序号：已经超过上限的尝试同样停
-        let out = classify(7, response(404, "not found"), &rules, None);
+        let out = classify(
+            7,
+            response(404, "not found"),
+            &rules,
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Exhausted { .. }));
         // 没有规则时不封顶
-        let out = classify(13, response(404, "not found"), &[], None);
+        let out = classify(
+            13,
+            response(404, "not found"),
+            &[],
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Retry { .. }));
         // 规则不改变成功的响应
-        let out = classify(9, response(200, "{}"), &rules, None);
+        let out = classify(9, response(200, "{}"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Deliver(_)));
+    }
+
+    /// 无须正文时不能排队进阻塞池，也不能让后面的正文条件改变先匹配的规则或请求覆盖。
+    #[test]
+    fn retry_body_is_lazy_and_never_turns_success_into_failure() {
+        let mut body = rule(Some(&[503]), 1);
+        body.body = Some(Arc::new(regex::Regex::new("overloaded").unwrap()));
+        let cap = rule(None, 2);
+        let check = |status, rules: &[(usize, &CompiledRetryRule)], limit| {
+            classify(
+                2,
+                response(status, "overloaded"),
+                rules,
+                limit,
+                &Default::default(),
+            )
+        };
+        assert!(matches!(
+            check(503, &[(1, &body)], Some(0)),
+            Outcome::Retry { rule: None, .. }
+        ));
+        assert!(matches!(
+            check(503, &[(1, &cap), (2, &body)], None),
+            Outcome::Exhausted { rule: Some(1), .. }
+        ));
+        assert!(matches!(
+            check(500, &[(1, &body), (2, &cap)], None),
+            Outcome::Exhausted { rule: Some(2), .. }
+        ));
+        body.status = None;
+        assert!(matches!(
+            check(200, &[(1, &body)], None),
+            Outcome::Deliver(_)
+        ));
     }
 
     /// 第一条状态码也匹配的规则生效；`max_attempts = 0` 的规则是豁免，挡住后面的宽规则。
@@ -1397,19 +1615,25 @@ mod tests {
         let rules = [(2, &exempt_429), (3, &only_404), (5, &wide)];
 
         // 429 命中豁免：永远重试，不落到宽规则上
-        let out = classify(50, response(429, "slow down"), &rules, None);
+        let out = classify(
+            50,
+            response(429, "slow down"),
+            &rules,
+            None,
+            &Default::default(),
+        );
         assert!(matches!(out, Outcome::Retry { .. }));
         // 404 命中第二条：第 1 次就停
-        let out = classify(1, response(404, "nope"), &rules, None);
+        let out = classify(1, response(404, "nope"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Exhausted { rule: Some(3), .. }));
         // 其余状态码落到宽规则：第 2 次停
-        let out = classify(1, response(500, "boom"), &rules, None);
+        let out = classify(1, response(500, "boom"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Retry { .. }));
-        let out = classify(2, response(500, "boom"), &rules, None);
+        let out = classify(2, response(500, "boom"), &rules, None, &Default::default());
         assert!(matches!(out, Outcome::Exhausted { rule: Some(5), .. }));
         // 200 但内容是错误：状态码是 200，同样按规则匹配
         let body = r#"{"type":"error","error":{"type":"overloaded_error"}}"#;
-        let out = classify(2, response(200, body), &rules, None);
+        let out = classify(2, response(200, body), &rules, None, &Default::default());
         assert!(matches!(
             out,
             Outcome::Exhausted { rule: Some(5), ref failure, .. } if failure.code == "upstream_error_body"
@@ -1419,14 +1643,14 @@ mod tests {
     #[test]
     fn local_spool_failures_end_the_request() {
         assert!(matches!(
-            classify(1, ForwardResult::TooLarge, &[], None),
+            classify(1, ForwardResult::TooLarge, &[], None, &Default::default()),
             Outcome::TooLarge
         ));
         assert!(matches!(
             classify(
                 1,
                 ForwardResult::SpoolFailed(StorageOp::WriteResponse, "disk full".into()),
-                &[], None
+                &[], None, &Default::default()
             ),
             Outcome::SpoolFailed(StorageOp::WriteResponse, e) if e == "disk full"
         ));

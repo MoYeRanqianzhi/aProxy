@@ -7,6 +7,7 @@
 //! 占位对象可以原样写回：[`restore_placeholders`] 把写回的值里的占位对象换回原值，对不上
 //! 就拒绝，而不是去猜。
 
+use aproxy_ipc::i18n::diagnostic::Reason;
 use std::path::Path;
 
 use aproxy_ipc::diag::{Diagnostic, Level};
@@ -130,26 +131,11 @@ pub fn effective_value(resolved: &Resolved, file: Option<&Value>) -> Value {
             "heartbeat": String::from_utf8_lossy(cfg.keepalive_heartbeat()),
         })),
     );
-    let rules: Vec<Value> = cfg
-        .retry_rules
-        .iter()
-        .map(|rule| {
-            let mut entry = Map::new();
-            if let Some(path) = &rule.path {
-                entry.insert("path".to_string(), path.clone().into());
-            }
-            if let Some(status) = &rule.status {
-                entry.insert("status".to_string(), json!(status));
-            }
-            entry.insert("max_attempts".to_string(), rule.max_attempts.into());
-            Value::Object(entry)
-        })
-        .collect();
     put(
         "retry",
         Some(json!({
             "max_backoff_secs": cfg.max_retry_backoff_secs,
-            "rules": rules,
+            "rules": cfg.retry_rules,
         })),
     );
     put(
@@ -428,9 +414,9 @@ fn unmatched(key: &str, file: &Path) -> EditError {
         key: Some(key.to_string()),
         line: None,
         column: None,
-        message: format!(
-            "{key} was written back as a secret placeholder, but there is no stored value to keep there; enter the secret again"
-        ),
+        message: Reason::NoStoredSecret {
+            key: key.to_owned(),
+        },
         details: Map::new(),
     }])
 }
@@ -515,6 +501,28 @@ pub fn json_to_toml(value: &Value) -> Option<Toml> {
 /// `args` 里其余的参数过一遍 URL 打码（参数里常有带口令的地址）。这个形状只用来显示，
 /// 不能写回。`value` 是 [`redacted`] 之后的。
 pub fn for_display(mut value: Value) -> Value {
+    redact_arg_urls(&mut value);
+    placeholders_as_text(&mut value);
+    value
+}
+
+/// format 沿用生效文档里的文件形状；条目未通过解析时，只展示解析器实际接受的程序。
+/// 参数里的 URL 同样打码，但 JSON 中的密钥仍是占位对象，不转换成面向终端的文本。
+pub fn override_values(resolved: &Resolved, file: Option<&Value>) -> Value {
+    let mut values = effective_value(resolved, file);
+    if resolved.errors().any(|d| {
+        d.key
+            .as_deref()
+            .is_some_and(|k| k == "format" || k.starts_with("format["))
+    }) {
+        values["format"] = json!(resolved.config.formats);
+    }
+    let mut values = redacted(values);
+    redact_arg_urls(&mut values);
+    values
+}
+
+fn redact_arg_urls(value: &mut Value) {
     let formats = value.get_mut("format").and_then(Value::as_array_mut);
     for entry in formats.into_iter().flatten() {
         let args = entry.get_mut("args").and_then(Value::as_array_mut);
@@ -526,8 +534,6 @@ pub fn for_display(mut value: Value) -> Value {
             }
         }
     }
-    placeholders_as_text(&mut value);
-    value
 }
 
 fn placeholders_as_text(value: &mut Value) {
@@ -567,7 +573,11 @@ fn fill_table(table: &mut Table, map: &Map<String, Value>) {
                 let mut tables = ArrayOfTables::new();
                 for item in items {
                     let mut nested = Table::new();
-                    fill_table(&mut nested, item.as_object().expect("上面核对过都是对象"));
+                    fill_table(
+                        &mut nested,
+                        item.as_object()
+                            .expect("both values were checked to be objects"),
+                    );
                     tables.push(nested);
                 }
                 table.insert(name, Item::ArrayOfTables(tables));

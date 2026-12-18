@@ -11,9 +11,14 @@
 //! 改到别的端口、或监听端口 0 由系统分配，ping 原端口要么永远不通，要么 ping 到别的进程
 //! （restart 换端口误报「未就绪」的实测教训）；pid 是唯一可靠的锚点。
 //!
-//! 子进程没有控制台，配置错误、端口绑定失败这类原因只会写进 startup.log（全部实例共用的追加
-//! 文件）。拉起之前记下它的长度，失败时只取这次新增的内容，免得把陈年旧账当成这次的原因。
+//! 子进程没有控制台，配置错误、端口绑定失败这类原因会写进 startup.log（全部实例共用的追加
+//! 文件）。拉起之前记下它的长度，失败时只取这次新增的内容；本次交接槽另可带有诊断参数。
 
+/// 私有启动诊断；公开错误文档仍只带原有的码、字段与英文摘录。
+#[path = "i18n/startup.rs"]
+pub mod startup;
+use aproxy_ipc::i18n::Lang;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,14 +39,17 @@ pub enum SpawnError {
     /// 不必空等到时限
     Exited {
         pid: u32,
+        /// 拉起者从自己的子进程取得的退出码；旁观者或 Unix 信号退出时没有数值。
+        code: Option<u32>,
         startup_log: StartupLog,
         /// 子进程离开前写回交接文件的格式诊断，与别的实例的日志无关。
         format: Option<Box<crate::transform::StartupError>>,
+        /// 仅从本次拉起的规格槽读取，不从共享日志或旁观者的文件推测。
+        report: Option<Box<startup::LaunchReport>>,
     },
     /// 时限内没有就绪。`start` 是 spawn 之后立刻读到的进程创建时间（身份锚点）：回收卡住的
-    /// 子进程时按「pid + 创建时间」核验再终止，等待期间 pid 若已被系统复用给别的进程，届时
-    /// 现读的创建时间必然对不上，绝不误杀；None = 没读到（进程瞬间退出或平台不支持），此时
-    /// 不要终止它。`alive` = 时限到时它确认仍在运行
+    /// 子进程时，Windows 在同一句柄上核验并终止；没有锚点就不按 pid 终止。unix 的拉起者
+    /// 持有自己的 Child，不必由 pid 重新定位。`alive` = 时限到时它确认仍在运行
     TimedOut {
         pid: u32,
         start: Option<u64>,
@@ -53,23 +61,99 @@ pub enum SpawnError {
 impl std::fmt::Display for SpawnError {
     /// 一句不带 startup.log 摘录的说明（摘录见 [`StartupLog::excerpt`]，由调用方决定要不要附上）
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render(Lang::En))
+    }
+}
+
+/// 启动摘要只存显示需要的事实，不保存 io::Error 里不可序列化的句柄。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum SpawnSummary {
+    Spawn(String),
+    Exited(u32),
+    TimedOut { pid: u32, alive: bool },
+}
+impl SpawnSummary {
+    fn render(&self, lang: Lang) -> String {
         match self {
-            Self::Spawn(e) => write!(f, "spawn 失败: {e}"),
-            Self::Exited { pid, .. } => write!(f, "新实例（pid {pid}）启动后立即退出"),
-            Self::TimedOut { pid, alive, .. } => write!(
-                f,
-                "新实例（pid {pid}）未在预期时间内就绪（{}）",
+            Self::Spawn(error) => startup::spawn(lang, error),
+            Self::Exited(pid) => startup::exited(lang, *pid),
+            Self::TimedOut { pid, alive } => startup::timeout(
+                lang,
+                *pid,
                 if *alive {
-                    "进程存活"
+                    startup::alive(lang)
                 } else {
-                    "进程状态不可判"
-                }
+                    startup::unknown(lang)
+                },
             ),
         }
     }
 }
 
+/// 安装续作等待者不再持有子进程；摘要和采样时的日志片段足以重现原来的说明。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedLaunch {
+    summary: SpawnSummary,
+    log: Option<StartupLog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<Box<startup::LaunchReport>>,
+}
+impl FailedLaunch {
+    /// 不重新读取当前日志；只在原来的块与私有报告吻合时翻译其中的行。
+    pub(crate) fn render(&self, lang: Lang) -> String {
+        let mut s = self.summary.render(lang);
+        if let Some(log) = &self.log {
+            s.push_str(&log.excerpt_with(lang, self.report.as_deref()));
+        }
+        s
+    }
+}
 impl SpawnError {
+    fn summary(&self) -> SpawnSummary {
+        match self {
+            Self::Spawn(e) => SpawnSummary::Spawn(e.to_string()),
+            Self::Exited { pid, .. } => SpawnSummary::Exited(*pid),
+            Self::TimedOut { pid, alive, .. } => SpawnSummary::TimedOut {
+                pid: *pid,
+                alive: *alive,
+            },
+        }
+    }
+    fn report(&self) -> Option<&startup::LaunchReport> {
+        match self {
+            Self::Exited { report, .. } => report.as_deref(),
+            _ => None,
+        }
+    }
+    /// 保留私有启动证据：路径仅供显示，写入非 Unicode 路径时也不能让安装状态序列化失败。
+    pub(crate) fn evidence(&self) -> FailedLaunch {
+        FailedLaunch {
+            summary: self.summary(),
+            log: self.startup_log().map(|l| StartupLog {
+                path: l.path.to_string_lossy().as_ref().into(),
+                lines: l.lines.clone(),
+            }),
+            report: self
+                .report()
+                .filter(|r| {
+                    self.startup_log()
+                        .is_some_and(|log| r.localized_lines(&log.lines, Lang::En).is_some())
+                })
+                .cloned()
+                .map(Box::new),
+        }
+    }
+    /// 单独排版故障摘要，使清点/日志和终端可以共用原因而不共用语言。
+    pub fn render(&self, lang: Lang) -> String {
+        self.summary().render(lang)
+    }
+    /// 公开证据始终是原始日志；只在能关联到本次交接槽时才在中文终端排版自己的记录。
+    pub fn excerpt(&self, lang: Lang) -> String {
+        self.startup_log()
+            .map(|log| log.excerpt_with(lang, self.report()))
+            .unwrap_or_default()
+    }
+
     /// 这次拉起期间 startup.log 新增的内容（spawn 本身失败时没有）
     pub fn startup_log(&self) -> Option<&StartupLog> {
         match self {
@@ -82,7 +166,7 @@ impl SpawnError {
 }
 
 /// startup.log 在一次拉起期间新增的内容（最多末尾 [`StartupLog::MAX_LINES`] 行，去掉空行）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupLog {
     pub path: PathBuf,
     pub lines: Vec<String>,
@@ -117,18 +201,28 @@ impl StartupLog {
     /// 可直接拼在错误说明后面的片段：有新增内容时逐行列出；没有时指路（运行日志按启动随机
     /// 命名，父进程无法预知文件名，只能指向目录）
     pub fn excerpt(&self) -> String {
-        if self.lines.is_empty() {
-            return format!(
-                "，原因通常记录在:\n  {}\n  {}",
+        self.excerpt_in(Lang::En, &self.lines)
+    }
+
+    fn excerpt_with(&self, lang: Lang, report: Option<&startup::LaunchReport>) -> String {
+        let lines = report
+            .filter(|_| lang == Lang::Zh)
+            .and_then(|r| r.localized_lines(&self.lines, lang));
+        self.excerpt_in(lang, lines.as_deref().unwrap_or(&self.lines))
+    }
+    fn excerpt_in(&self, lang: Lang, lines: &[String]) -> String {
+        if lines.is_empty() {
+            return startup::look(
+                lang,
                 self.path.display(),
                 self.path
                     .parent()
                     .unwrap_or_else(|| Path::new(""))
-                    .display()
+                    .display(),
             );
         }
-        let mut out = format!("。{} 本次新增内容:", self.path.display());
-        for line in &self.lines {
+        let mut out = startup::excerpt(lang, self.path.display());
+        for line in lines {
             out.push_str("\n  ");
             out.push_str(line);
         }
@@ -155,12 +249,41 @@ pub async fn spawn_from_spec(
     home: &Path,
     exe: &Path,
     spec: &InstanceSpec,
+    launch: &spec::Launch,
     timeout: Duration,
+) -> Result<InstanceStatus, SpawnError> {
+    spawn_from_spec_with_timeout_action(
+        home,
+        exe,
+        spec,
+        launch,
+        timeout,
+        OnReadyTimeout::LeaveRunning,
+    )
+    .await
+}
+
+/// 普通启动超时不剥夺实例随后就绪的机会；只有准备回退时才清走占着端口的子进程。
+#[derive(Clone, Copy)]
+pub(crate) enum OnReadyTimeout {
+    LeaveRunning,
+    StopBeforeRollback,
+}
+
+/// 只对自己拉起的进程执行超时策略；旁观者不持有子进程，也不经过此路径。
+pub(crate) async fn spawn_from_spec_with_timeout_action(
+    home: &Path,
+    exe: &Path,
+    spec: &InstanceSpec,
+    launch: &spec::Launch,
+    timeout: Duration,
+    on_timeout: OnReadyTimeout,
 ) -> Result<InstanceStatus, SpawnError> {
     let run_dir = home.join("run");
     let mark = startup_log_len(home);
-    let spec_path = spec::write_spec_file(&run_dir, spec).map_err(SpawnError::Spawn)?;
-    let result = launch_and_wait(home, exe, spec, &spec_path, mark, timeout).await;
+    let spec_path =
+        spec::write_spec_file(&run_dir, spec, Some(launch)).map_err(SpawnError::Spawn)?;
+    let result = launch_and_wait(home, exe, spec, &spec_path, mark, timeout, on_timeout).await;
     let _ = std::fs::remove_file(&spec_path);
     result
 }
@@ -172,6 +295,7 @@ async fn launch_and_wait(
     spec_path: &Path,
     mark: u64,
     timeout: Duration,
+    on_timeout: OnReadyTimeout,
 ) -> Result<InstanceStatus, SpawnError> {
     let args = [
         "__serve".to_string(),
@@ -194,8 +318,79 @@ async fn launch_and_wait(
         env: &env,
         cwd: Some(home),
     };
-    let pid = daemon::spawn_detached_with(exe, &args, &launch).map_err(SpawnError::Spawn)?;
-    wait_ready(home, pid, spec_path, None, mark, timeout).await
+    #[cfg(unix)]
+    let mut child = tokio::process::Command::from(daemon::detached_command(exe, &args, &launch))
+        .spawn()
+        .map_err(SpawnError::Spawn)?;
+    #[cfg(unix)]
+    let pid = child.id().expect("刚拉起、尚未收割的子进程有 pid");
+    #[cfg(windows)]
+    let (pid, child) =
+        daemon::spawn_detached_process(exe, &args, &launch).map_err(SpawnError::Spawn)?;
+    let mut result = wait_ready(home, pid, spec_path, None, mark, timeout).await;
+    if let Err(SpawnError::Exited { code, .. }) = &mut result {
+        #[cfg(unix)]
+        {
+            *code = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|s| s.code())
+                .map(|n| n as u32);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            *code = crate::process::handle_exit_code(child.as_raw_handle() as isize);
+        }
+    }
+    if matches!(on_timeout, OnReadyTimeout::StopBeforeRollback)
+        && matches!(result, Err(SpawnError::TimedOut { .. }))
+    {
+        // unix 上保留 Child 直到决策结束：尚未 wait 的子进程即使已经退出，pid 也不会复用。
+        // kill 同时 wait；其余路径只丢弃句柄，不杀进程，Tokio 负责后续收割。
+        #[cfg(unix)]
+        match tokio::time::timeout(Duration::from_secs(5), child.kill()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(pid, error = %e, "Could not terminate the unready process; attempting rollback")
+            }
+            Err(_) => tracing::warn!(
+                pid,
+                "Could not confirm the unready process exited; attempting rollback"
+            ),
+        }
+        #[cfg(windows)]
+        if let Err(SpawnError::TimedOut {
+            alive: true, start, ..
+        }) = &result
+        {
+            reap_unready_child(pid, *start).await;
+        }
+    }
+    result
+}
+
+/// Windows 回滚前按最初的创建时间核验身份并终止，不依据就绪超时单独判死。
+#[cfg(windows)]
+async fn reap_unready_child(pid: u32, start: Option<u64>) {
+    let Some(start) = start else {
+        tracing::warn!(
+            pid,
+            "Cannot verify the unready process creation time; leaving it running and attempting rollback"
+        );
+        return;
+    };
+    if let Err(e) = crate::process::terminate_verified_process(pid, start) {
+        tracing::warn!(pid, error = %e, "Could not terminate the unready process; attempting rollback");
+        return;
+    }
+    for _ in 0..50 {
+        if crate::process::process_exited(pid) == Some(true) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// 旁观者只能看到本次运行的已脱敏错误，不能接触原始启动规格。文件名只含两个数字；
@@ -251,6 +446,9 @@ async fn wait_ready(
         tracing::debug!(pid, "waiting for existing instance readiness");
     }
     let deadline = std::time::Instant::now() + timeout;
+    // 刚拉起的实例常在几毫秒内就能服务；慢握手则回到每 100 ms 检查一次，避免
+    // 整个就绪窗口都在高频遍历注册表。旁观者和启动者都先立即检查一次。
+    let mut interval = Duration::from_millis(4);
     loop {
         if let Some(rec) = daemon::registry_find_pid_in(&run_dir, pid)
             && let Ok(live) = daemon::ipc_ping_in(&run_dir, daemon::port_of(&rec.listen_addr)).await
@@ -262,21 +460,36 @@ async fn wait_ready(
         }
         let exited = crate::process::process_exited(pid) == Some(true);
         // 旁观者只看本次运行原子发布的终态；拉起者的交接文件在退出前还可能含有原始规格。
-        let format = if exited || expected_id.is_some() {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum ResultFile {
+            Format(Box<crate::transform::StartupError>),
+            Launch(Box<startup::LaunchReport>),
+        }
+        let result = if exited || expected_id.is_some() {
             std::fs::File::open(result_path)
                 .ok()
                 .and_then(|f| serde_json::from_reader(f).ok())
         } else {
             None
         };
+        // 旁观者只读已登记实例公开给它的握手故障；绑定之前的原因只属于持有交接槽的启动者。
+        let (format, report) = match result {
+            Some(ResultFile::Format(e)) => (Some(e), None),
+            Some(ResultFile::Launch(e)) if exited && expected_id.is_none() => (None, Some(e)),
+            _ => (None, None),
+        };
         if exited || format.is_some() {
             return Err(SpawnError::Exited {
                 pid,
+                code: None,
                 format,
+                report,
                 startup_log: StartupLog::since(home, mark),
             });
         }
-        if std::time::Instant::now() > deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             return Err(SpawnError::TimedOut {
                 pid,
                 start,
@@ -284,6 +497,45 @@ async fn wait_ready(
                 startup_log: StartupLog::since(home, mark),
             });
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(interval.min(deadline - now)).await;
+        interval = (interval * 2).min(Duration::from_millis(100));
+    }
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// 模拟迟迟不登记的二进制；回退开始前必须已收割，而不只是按 pid 发过信号。
+    #[tokio::test]
+    async fn rollback_timeout_reaps_its_own_child() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join("unready");
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = spec::capture(None, Default::default(), &home.path().join("test.log"));
+        let err = spawn_from_spec_with_timeout_action(
+            home.path(),
+            &exe,
+            &spec,
+            &spec::Launch::new("start"),
+            Duration::ZERO,
+            OnReadyTimeout::StopBeforeRollback,
+        )
+        .await
+        .unwrap_err();
+        let SpawnError::TimedOut { pid, .. } = err else {
+            panic!("{err:?}")
+        };
+        // WNOHANG 不等进程退出；已收割时内核返回 ECHILD，而非正在运行或尚有退出码可取。
+        assert_eq!(
+            unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 }

@@ -80,10 +80,19 @@ pub enum Feed {
 #[serde(tag = "kind", content = "target", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Change {
+    /// Host-projected discovery data changed independently of a run (e.g. watchdog).
+    Home,
     /// A port appeared, disappeared, changed run or changed state. Reread instances.
     Instance(u16),
     /// The named run's records changed or were evicted. Reread requests.
     Requests(RunKey),
+    /// An active record finished on an established stream, never during resync.
+    Completed {
+        /// Run whose cache contains the transition.
+        run: RunKey,
+        /// Instance-generated ID of the finished request.
+        request_id: String,
+    },
 }
 
 /// Caller-facing failure categories. Transport diagnostics may contain paths or peer text and are not DTOs.
@@ -114,8 +123,14 @@ type Result<T> = std::result::Result<T, IpcError>;
 type Events = BoxStream<'static, Result<Value>>;
 type Records = BTreeMap<u64, Arc<RequestSummary>>;
 
+/// Trusted host projection evaluated on discovery's blocking worker. Raw membership
+/// and watchdog records stay on the Rust side. Return true to invalidate home cards.
+pub type ScanObserver =
+    Arc<dyn Fn(&[enumerate::Enumerated], Option<enumerate::WatchdogView>) -> bool + Send + Sync>;
+
+type Scan = (Vec<InstanceSummary>, bool);
 trait Source: Send + Sync + 'static {
-    fn scan(&self) -> BoxFuture<'_, Vec<InstanceSummary>>;
+    fn scan(&self) -> BoxFuture<'_, Option<Scan>>;
     fn subscribe<'a>(
         &'a self,
         port: u16,
@@ -129,55 +144,96 @@ trait Source: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Value>>;
 }
 struct Local {
-    home: PathBuf,
+    observer: Option<ScanObserver>,
     dir: PathBuf,
 }
+fn instance_summary(i: enumerate::Enumerated) -> InstanceSummary {
+    let liveness = match i.liveness {
+        Liveness::Live => Presence::Live,
+        Liveness::Unresponsive => Presence::Unresponsive,
+        Liveness::Down => Presence::Down,
+        Liveness::Incompatible => Presence::Incompatible,
+        Liveness::Unknown => Presence::Unknown,
+    };
+    let history_unavailable = i
+        .status
+        .as_ref()
+        .filter(|s| {
+            !s.features
+                .iter()
+                .any(|f| f == crate::wire::FEATURE_REDACTED_CLIENT_FIELDS)
+        })
+        .map(|_| HistoryUnavailable::SourceRedactionMissing);
+    InstanceSummary {
+        port: i.port,
+        run: i.instance.as_ref().map(|r| RunKey {
+            port: i.port,
+            instance_id: r.instance_id.clone(),
+        }),
+        pid: i.instance.as_ref().map(|r| r.pid),
+        started_at: i.instance.as_ref().map(|r| r.started_at),
+        version: i.instance.as_ref().map(|r| r.version.clone()),
+        launch_reason: i.instance.as_ref().map(|r| match r.launch_reason.as_str() {
+            "" => "unknown".into(),
+            reason => reason.to_owned(),
+        }),
+        launch_note: i
+            .instance
+            .and_then(|r| (!r.launch_note.is_empty()).then_some(r.launch_note)),
+        liveness,
+        restore_pending: i.restore_pending,
+        restore_reason: i.restore_reason,
+        reads: i
+            .status
+            .as_ref()
+            .map(|s| {
+                let has = |op| s.ops.iter().any(|o| o == op);
+                ReadCapabilities {
+                    history_feed: has("requests") && has("subscribe"),
+                    detail: has("request"),
+                    body: has("body"),
+                }
+            })
+            .unwrap_or_default(),
+        history_unavailable,
+        feed: if liveness == Presence::Live {
+            Feed::Joining
+        } else {
+            Feed::Offline
+        },
+        state: i.status.map(|mut s| {
+            if history_unavailable.is_some() {
+                s.activity.last_error = None;
+            }
+            StateSnapshot {
+                state: lifecycle(s.state),
+                activity: s.activity.into(),
+            }
+        }),
+    }
+}
 impl Source for Local {
-    fn scan(&self) -> BoxFuture<'_, Vec<InstanceSummary>> {
+    fn scan(&self) -> BoxFuture<'_, Option<Scan>> {
         async {
-            enumerate::enumerate_in(&self.home)
-                .await
-                .instances
-                .into_iter()
-                .map(|i| {
-                    let liveness = match i.liveness {
-                        Liveness::Live => Presence::Live,
-                        Liveness::Unresponsive => Presence::Unresponsive,
-                        Liveness::Down => Presence::Down,
-                        Liveness::Incompatible => Presence::Incompatible,
-                        Liveness::Unknown => Presence::Unknown,
-                    };
-                    InstanceSummary {
-                        port: i.port,
-                        run: i.instance.as_ref().map(|r| RunKey {
-                            port: i.port,
-                            instance_id: r.instance_id.clone(),
-                        }),
-                        pid: i.instance.as_ref().map(|r| r.pid),
-                        started_at: i.instance.as_ref().map(|r| r.started_at),
-                        version: i.instance.map(|r| r.version),
-                        liveness,
-                        restore_pending: i.restore_pending,
-                        restore_reason: i.restore_reason,
-                        feed: if liveness == Presence::Live {
-                            Feed::Joining
-                        } else {
-                            Feed::Offline
-                        },
-                        state: i.status.map(|s| StateSnapshot {
-                            state: match s.state {
-                                crate::wire::InstanceState::Starting => "starting",
-                                crate::wire::InstanceState::Serving => "serving",
-                                crate::wire::InstanceState::SwapPrepared => "swap_prepared",
-                                crate::wire::InstanceState::Stopping => "stopping",
-                                crate::wire::InstanceState::Unknown => "unknown",
-                            }
-                            .into(),
-                            activity: s.activity.into(),
-                        }),
-                    }
+            let members = match enumerate::membership_in(&self.dir).await {
+                Ok((members, _)) => members,
+                // A pristine home has no run directory yet, but it still has an empty
+                // membership. Other IO errors are inconclusive, not removals.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return None,
+            };
+            let (members, changed) = if let Some(observer) = self.observer.clone() {
+                let dir = self.dir.clone();
+                enumerate::discovery_io(move |_| {
+                    let watchdog = enumerate::read_watchdog(&dir, &mut Vec::new());
+                    let changed = observer(&members, watchdog);
+                    (members, changed)
                 })
-                .collect()
+                .await
+            } else {
+                (members, false)
+            };
+            Some((members.into_iter().map(instance_summary).collect(), changed))
         }
         .boxed()
     }
@@ -250,10 +306,9 @@ fn merge(
     events: impl IntoIterator<Item = Arc<RequestSummary>>,
 ) -> Records {
     for r in page.into_iter().chain(events) {
-        if !cached
-            .get(&r.request_seq)
-            .is_some_and(|old| old.ended_at.is_some() && r.ended_at.is_none())
-        {
+        if !cached.get(&r.request_seq).is_some_and(|old| {
+            (old.ended_at.is_some(), old.revision) > (r.ended_at.is_some(), r.revision)
+        }) {
             cached.insert(r.request_seq, r);
         }
     }
@@ -306,6 +361,8 @@ fn records(run: &RunIdentity, rows: Vec<RequestSummary>) -> Result<Vec<Arc<Reque
 }
 
 struct Entry {
+    // Largest observed sequence survives cache eviction, but never a run replacement.
+    high_water: u64,
     info: InstanceSummary,
     records: Records,
 }
@@ -314,6 +371,7 @@ struct Store {
     ports: BTreeMap<u16, Entry>,
 }
 struct Shared {
+    join_slot: tokio::sync::Semaphore,
     data: Mutex<Store>,
     changes: broadcast::Sender<Change>,
 }
@@ -328,10 +386,29 @@ impl Shared {
         let entry = store.ports.get_mut(&port).unwrap();
         let key = entry.info.run.clone().unwrap();
         let mut old = std::mem::take(&mut entry.records);
+        if !full {
+            // A delayed receiver need not reconstruct whether a terminal record
+            // came from paging. Only an observed live transition is actionable.
+            for (seq, r) in &rows {
+                if r.ended_at.is_some()
+                    && old
+                        .get(seq)
+                        .is_some_and(|previous| previous.ended_at.is_none())
+                {
+                    self.notify(Change::Completed {
+                        run: key.clone(),
+                        request_id: r.request_id.clone(),
+                    });
+                }
+            }
+        }
         if full {
             old.retain(|n, r| r.ended_at.is_some() || rows.contains_key(n));
         }
         entry.records = merge(old, rows.into_values(), []);
+        entry.high_water = entry
+            .high_water
+            .max(entry.records.last_key_value().map_or(0, |(seq, _)| *seq));
         trim(&mut entry.records, PER_RUN_LIMIT);
         if let Some(s) = state {
             entry.info.feed = Feed::Streaming;
@@ -363,22 +440,65 @@ impl Shared {
     }
 }
 
+enum Observation {
+    Request(Arc<RequestSummary>),
+    State(Box<StateSnapshot>),
+    Lost,
+    Other,
+}
+fn observation(run: &RunIdentity, frame: Option<Result<Value>>) -> Result<Observation> {
+    let Some(mut event) = frame.transpose()? else {
+        return Ok(Observation::Lost);
+    };
+    Ok(match event["event"].as_str() {
+        Some("request") => {
+            let row = decode(event["data"].take())?;
+            check_record(run, &row)?;
+            Observation::Request(Arc::new(row))
+        }
+        Some("state") => Observation::State(decode(event["data"].take())?),
+        Some("lagged" | "closing") => Observation::Lost,
+        Some(_) => Observation::Other,
+        None => return Err(invalid()),
+    })
+}
+
 async fn follow(source: &dyn Source, shared: &Shared, port: u16, run: &RunIdentity) -> Result<()> {
+    // One staged window per home rather than one extra window per discovered run.
+    // Wait before subscribing so a queued join holds neither a socket nor an ack.
+    let permit = shared.join_slot.acquire().await.unwrap();
     let (ack, mut events) = source.subscribe(port, run).await?;
-    let Opening { snapshot, requests } = decode(ack)?;
+    let Opening {
+        mut snapshot,
+        requests,
+    } = decode(ack)?;
     let mut cut = merge(Records::new(), records(run, requests)?, []);
     let mut cursor = None;
     loop {
-        let page = source
-            .read(
-                port,
-                run,
-                ReadOp::Requests {
-                    before: cursor.as_ref().map(|(_, id): &(u64, String)| id.clone()),
-                    limit: Some(MAX_LIST as u64),
+        let mut page = source.read(
+            port,
+            run,
+            ReadOp::Requests {
+                before: cursor.as_ref().map(|(_, id): &(u64, String)| id.clone()),
+                limit: Some(MAX_LIST as u64),
+            },
+        );
+        // A ready loss marker/EOF invalidates even a simultaneously ready final page.
+        // Keep the page future alive and fold events into the same bounded cut.
+        let page = loop {
+            match future::select(events.next(), page.as_mut()).await {
+                Either::Right((result, _)) => break result?,
+                Either::Left((event, _)) => match observation(run, event)? {
+                    Observation::Lost => return Ok(()),
+                    Observation::State(s) => snapshot = *s,
+                    Observation::Request(r) => {
+                        cut = merge(cut, [], [r]);
+                        trim(&mut cut, PER_RUN_LIMIT);
+                    }
+                    Observation::Other => (),
                 },
-            )
-            .await?;
+            }
+        };
         let Page { more, requests } = decode(page)?;
         let rows = records(run, requests)?;
         let mut below = cursor.as_ref().map(|(n, _)| *n);
@@ -399,16 +519,13 @@ async fn follow(source: &dyn Source, shared: &Shared, port: u16, run: &RunIdenti
         }
     }
     shared.commit(port, cut, true, Some(snapshot));
-    while let Some(event) = events.next().await {
-        let mut event = event?;
-        match event["event"].as_str() {
-            Some("request") => {
-                let r: RequestSummary = decode(event["data"].take())?;
-                check_record(run, &r)?;
-                shared.commit(port, [(r.request_seq, Arc::new(r))].into(), false, None);
+    drop(permit);
+    loop {
+        match observation(run, events.next().await)? {
+            Observation::Request(r) => {
+                shared.commit(port, [(r.request_seq, r)].into(), false, None);
             }
-            Some("state") => {
-                let state = decode(event["data"].take())?;
+            Observation::State(state) => {
                 shared
                     .data
                     .lock()
@@ -417,12 +534,11 @@ async fn follow(source: &dyn Source, shared: &Shared, port: u16, run: &RunIdenti
                     .get_mut(&port)
                     .unwrap()
                     .info
-                    .state = Some(state);
+                    .state = Some(*state);
                 shared.notify(Change::Instance(port));
             }
-            Some("lagged" | "closing") => break,
-            Some(_) => {}
-            None => return Err(invalid()),
+            Observation::Lost => break,
+            Observation::Other => (),
         }
     }
     Ok(())
@@ -430,19 +546,33 @@ async fn follow(source: &dyn Source, shared: &Shared, port: u16, run: &RunIdenti
 
 /// The sole owner of background IO for a home. Create on a Tokio runtime with IO and time enabled.
 pub struct HomeView {
+    wake: Arc<tokio::sync::Notify>,
     source: Arc<dyn Source>,
     shared: Arc<Shared>,
-    driver: tokio::task::JoinHandle<()>,
+    driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+fn discovery_timer(interval: Duration) -> tokio::time::Interval {
+    let mut timer = tokio::time::interval(interval.max(Duration::from_secs(2)));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
 }
 impl HomeView {
-    /// Start discovery immediately, then rescan with the supplied nonzero interval.
+    /// Start discovery immediately, then rescan at the requested interval (minimum two seconds).
     pub fn open(home: PathBuf, interval: Duration) -> Self {
-        let mut timer = tokio::time::interval(interval);
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self::open_observed(home, interval, None)
+    }
+    /// Open the same single-driver view with an optional host-side projection of the
+    /// discovery sample. The observer never runs on a window callback or holds a cache lock.
+    pub fn open_observed(
+        home: PathBuf,
+        interval: Duration,
+        observer: Option<ScanObserver>,
+    ) -> Self {
+        let timer = discovery_timer(interval);
         Self::start(
             Arc::new(Local {
+                observer,
                 dir: home.join("run"),
-                home,
             }),
             stream::unfold(timer, |mut timer| async move {
                 timer.tick().await;
@@ -453,15 +583,32 @@ impl HomeView {
     }
     fn start(source: Arc<dyn Source>, ticks: BoxStream<'static, ()>) -> Self {
         let shared = Arc::new(Shared {
+            join_slot: tokio::sync::Semaphore::new(1),
             data: Mutex::default(),
             changes: broadcast::channel(128).0,
         });
-        let driver = tokio::spawn(drive(source.clone(), shared.clone(), ticks));
+        // Notify retains at most one permit while enumeration is in progress. A manual
+        // refresh wakes this same driver; it never opens a second subscription.
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let manual = stream::unfold(wake.clone(), |wake| async move {
+            wake.notified().await;
+            Some(((), wake))
+        });
+        let driver = tokio::spawn(drive(
+            source.clone(),
+            shared.clone(),
+            stream::select(ticks, manual).boxed(),
+        ));
         Self {
             source,
             shared,
-            driver,
+            driver: Mutex::new(Some(driver)),
+            wake,
         }
+    }
+    /// Schedule a discovery pass without waiting for enumeration or a successful join.
+    pub fn rescan(&self) {
+        self.wake.notify_one();
     }
     /// Subscribe before taking an initial snapshot. Lagged receivers can reread without reconnecting.
     pub fn changes(&self) -> broadcast::Receiver<Change> {
@@ -480,18 +627,34 @@ impl HomeView {
     }
     /// Recent summaries newest first; a retired run never aliases its successor.
     pub fn requests(&self, key: &RunKey) -> Vec<RequestSummary> {
-        self.shared
-            .data
-            .lock()
-            .unwrap()
+        self.recent_window(key).0
+    }
+    /// Atomically sample both the cache and its run-local upper sequence. Accepted request
+    /// numbers are allocated from requests_total; a state-only sample is enough to bound an empty cache.
+    pub fn recent_window(&self, key: &RunKey) -> (Vec<RequestSummary>, u64) {
+        let store = self.shared.data.lock().unwrap();
+        let Some(e) = store
             .ports
             .get(&key.port)
             .filter(|e| e.info.run.as_ref() == Some(key))
-            .into_iter()
-            .flat_map(|e| e.records.values().rev().map(|r| (**r).clone()))
-            .collect()
+        else {
+            return Default::default();
+        };
+        (
+            e.records.values().rev().map(|r| (**r).clone()).collect(),
+            e.high_water.max(
+                e.info
+                    .state
+                    .as_ref()
+                    .map_or(0, |s| s.activity.requests_total),
+            ),
+        )
     }
-    fn identity(&self, key: &RunKey) -> std::result::Result<RunIdentity, ReadFailure> {
+    fn identity(
+        &self,
+        key: &RunKey,
+        supports: impl FnOnce(ReadCapabilities) -> bool,
+    ) -> std::result::Result<RunIdentity, ReadFailure> {
         self.shared
             .data
             .lock()
@@ -499,12 +662,57 @@ impl HomeView {
             .ports
             .get(&key.port)
             .filter(|e| e.info.run.as_ref() == Some(key) && e.info.liveness == Presence::Live)
-            .and_then(|e| e.info.pid)
-            .map(|pid| RunIdentity {
-                pid,
-                instance_id: key.instance_id.clone(),
-            })
             .ok_or(ReadFailure::RunChanged)
+            .and_then(|e| {
+                if e.info.history_unavailable.is_some() || !supports(e.info.reads) {
+                    return Err(ReadFailure::Unavailable);
+                }
+                Ok(RunIdentity {
+                    pid: e.info.pid.ok_or(ReadFailure::RunChanged)?,
+                    instance_id: key.instance_id.clone(),
+                })
+            })
+    }
+    /// Read one exclusive descending archive page without caching it or subscribing.
+    /// The caller keeps a sequence, not a path or an arbitrary request ID. An empty
+    /// recent cache may still have an archive: `None` asks the verified run for its head.
+    pub async fn older_requests(
+        &self,
+        key: &RunKey,
+        before: Option<u64>,
+        limit: usize,
+    ) -> std::result::Result<(Vec<RequestSummary>, bool), ReadFailure> {
+        if !(1..=MAX_LIST).contains(&limit) {
+            return Err(ReadFailure::Unavailable);
+        }
+        let run = self.identity(key, |r| r.history_feed)?;
+        let page: Page = decode(
+            self.source
+                .read(
+                    key.port,
+                    &run,
+                    ReadOp::Requests {
+                        before: before.map(|seq| format!("{}-{seq}", run.instance_id)),
+                        limit: Some(limit as u64),
+                    },
+                )
+                .await?,
+        )?;
+        if self.identity(key, |r| r.history_feed)?.pid != run.pid {
+            return Err(ReadFailure::RunChanged);
+        }
+        if page.requests.len() > limit || (page.more && page.requests.is_empty()) {
+            return Err(ReadFailure::Unavailable);
+        }
+        let mut bound = before;
+        for row in &page.requests {
+            check_record(&run, row)?;
+            if bound.is_some_and(|b| row.request_seq >= b) {
+                return Err(ReadFailure::Unavailable);
+            }
+            bound = Some(row.request_seq);
+        }
+        Ok((page.requests, page.more))
     }
     /// Fetch metadata without retaining it or reading any body.
     pub async fn detail(
@@ -512,7 +720,7 @@ impl HomeView {
         key: &RunKey,
         id: &str,
     ) -> std::result::Result<RequestDetail, ReadFailure> {
-        let run = self.identity(key)?;
+        let run = self.identity(key, |r| r.detail)?;
         let detail: RequestDetail = decode(
             self.source
                 .read(
@@ -524,6 +732,9 @@ impl HomeView {
                 )
                 .await?,
         )?;
+        if self.identity(key, |r| r.detail)?.pid != run.pid {
+            return Err(ReadFailure::RunChanged);
+        }
         check_record(&run, &detail.record)?;
         if detail.record.request_id != id {
             return Err(ReadFailure::Unavailable);
@@ -540,7 +751,7 @@ impl HomeView {
         offset: u64,
         limit: u64,
     ) -> std::result::Result<BodyChunk, ReadFailure> {
-        let run = self.identity(key)?;
+        let run = self.identity(key, |r| r.body)?;
         Ok(decode(
             self.source
                 .read(
@@ -558,14 +769,19 @@ impl HomeView {
         )?)
     }
     /// Stop and wait for all IO futures to be dropped before returning.
-    pub async fn shutdown(mut self) {
-        self.driver.abort();
-        let _ = (&mut self.driver).await;
+    pub async fn shutdown(&self) {
+        let driver = self.driver.lock().unwrap().take();
+        if let Some(driver) = driver {
+            driver.abort();
+            let _ = driver.await;
+        }
     }
 }
 impl Drop for HomeView {
     fn drop(&mut self) {
-        self.driver.abort();
+        if let Some(driver) = self.driver.get_mut().unwrap().take() {
+            driver.abort();
+        }
     }
 }
 
@@ -601,6 +817,12 @@ async fn drive(source: Arc<dyn Source>, shared: Arc<Shared>, ticks: BoxStream<'s
             }
         };
         let Some(scan) = scan else { break };
+        let Some((scan, home_changed)) = scan else {
+            continue;
+        };
+        if home_changed {
+            shared.notify(Change::Home);
+        }
         let mut store = shared.data.lock().unwrap();
         let mut previous = std::mem::take(&mut store.ports);
         for mut info in scan {
@@ -609,13 +831,24 @@ async fn drive(source: Arc<dyn Source>, shared: Arc<Shared>, ticks: BoxStream<'s
             let same = old
                 .as_ref()
                 .is_some_and(|e| e.info.run == info.run && e.info.pid == info.pid);
-            if (!same || info.liveness != Presence::Live)
+            let safe = info.history_unavailable.is_none();
+            let may_join = safe && info.reads.history_feed;
+            if !may_join && info.liveness == Presence::Live {
+                info.feed = Feed::Polling;
+            }
+            if (!same || !may_join || info.liveness != Presence::Live)
                 && let Some((_, h)) = handles.remove(&p)
             {
                 h.abort();
             }
             if let Some(e) = &old {
-                if same && info.liveness == Presence::Live && e.info.liveness == Presence::Live {
+                if same
+                    && may_join
+                    && e.info.reads.history_feed
+                    && e.info.history_unavailable.is_none()
+                    && info.liveness == Presence::Live
+                    && e.info.liveness == Presence::Live
+                {
                     info.feed = e.info.feed;
                     // A scan started before the last state event; don't regress a live stream.
                     if info.feed == Feed::Streaming {
@@ -625,7 +858,8 @@ async fn drive(source: Arc<dyn Source>, shared: Arc<Shared>, ticks: BoxStream<'s
                     shared.notify(Change::Requests(key.clone()));
                 }
             }
-            if !handles.contains_key(&p)
+            if may_join
+                && !handles.contains_key(&p)
                 && info.liveness == Presence::Live
                 && let (Some(key), Some(pid)) = (&info.run, info.pid)
             {
@@ -660,8 +894,15 @@ async fn drive(source: Arc<dyn Source>, shared: Arc<Shared>, ticks: BoxStream<'s
             store.ports.insert(
                 p,
                 Entry {
+                    high_water: old
+                        .as_ref()
+                        .filter(|_| same && safe)
+                        .map_or(0, |e| e.high_water),
                     info,
-                    records: old.filter(|_| same).map(|e| e.records).unwrap_or_default(),
+                    records: old
+                        .filter(|_| same && safe)
+                        .map(|e| e.records)
+                        .unwrap_or_default(),
                 },
             );
         }

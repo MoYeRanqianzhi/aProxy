@@ -32,8 +32,8 @@ pub(super) fn manifest_for(files: &[(&str, &[u8])]) -> Value {
 pub(super) fn package(home: &Path, manifest: Option<&Value>, files: &[(&str, &[u8])]) -> PathBuf {
     let path = home.join("test.zip");
     let mut w = zip::ZipWriter::new(fs::File::create(&path).unwrap());
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     if let Some(m) = manifest {
         w.start_file(MARKER, opts).unwrap();
         w.write_all(&serde_json::to_vec(m).unwrap()).unwrap();
@@ -174,10 +174,10 @@ fn rejected_archives_do_not_change_installation() {
     }
     let repeated = vec![b'a'; MAX_FILE as usize];
     let large = [("s/f", repeated.as_slice())];
-    let zip = package(home, Some(&manifest_for(&large)), &large);
-    assert!(archive::install(home, &zip, "1.0.0").is_err());
     assert_eq!(fs::read(home.join("skills/manifest.json")).unwrap(), marker);
     assert_eq!(fs::read(home.join("skills").join(f[0].0)).unwrap(), f[0].1);
+    let zip = package(home, Some(&manifest_for(&large)), &large);
+    archive::install(home, &zip, "1.0.0").unwrap();
 }
 /// zip 内的链接不应当变成正文，即使链接文本的长度、摘要都与清单一致。
 #[test]
@@ -185,7 +185,8 @@ fn zip_symlink_is_not_a_document() {
     let h = tempfile::tempdir().unwrap();
     let zip = h.path().join("link.zip");
     let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
-    let opts = zip::write::SimpleFileOptions::default();
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     w.start_file(MARKER, opts).unwrap();
     w.write_all(&serde_json::to_vec(&manifest_for(&[("s/a", b"target")])).unwrap())
         .unwrap();
@@ -204,11 +205,13 @@ fn reads_only_the_current_verified_utf8_buffer() {
     f.push(("s/nonutf", b"\xff"));
     assert!(matches!(list(home).unwrap(), Listing::Absent));
     fs::create_dir_all(home.join("skills/old")).unwrap();
+    assert!(matches!(list(home).unwrap(), Listing::Absent));
+    fs::write(home.join("skills/old/SKILL.md"), b"old").unwrap();
     assert!(matches!(list(home).unwrap(), Listing::Legacy));
     let zip = package(home, Some(&manifest_for(&f)), &f);
     archive::install(home, &zip, "1.0.0").unwrap();
     assert!(
-        matches!(list(home).unwrap(),Listing::Installed(s) if s.len()==3 && !s[0].matches_binary)
+        matches!(list(home).unwrap(),Listing::Installed(s) if s.len()==3 && s[0].matches_binary == (env!("CARGO_PKG_VERSION")=="1.0.0"))
     );
     assert_eq!(show(home, "aproxy-cli", None).unwrap(), f[0].1);
     assert!(show(home, "aproxy-cli/references", Some("a.md")).is_err());
@@ -249,4 +252,366 @@ fn only_one_writer_publishes_and_stale_staging_is_ignored() {
     for (k, b) in files {
         assert_eq!(fs::read(home.join("skills").join(k)).unwrap(), b);
     }
+}
+
+/// 缺少所有权凭据时，即使升级包里有同名目录也不能移走用户的文件。
+#[test]
+fn unowned_destination_survives_even_with_unreadable_manifest() {
+    for broken in [false, true] {
+        let h = tempfile::tempdir().unwrap();
+        let f = docs();
+        let z = package(h.path(), Some(&manifest_for(&f[..1])), &f[..1]);
+        archive::install(h.path(), &z, "1.0.0").unwrap();
+        let root = h.path().join("skills");
+        let collision = if broken {
+            fs::write(root.join(MARKER), b"bad").unwrap();
+            "aproxy-cli"
+        } else {
+            fs::create_dir(root.join("aproxy-format")).unwrap();
+            "aproxy-format"
+        };
+        let note = root.join(collision).join("notes");
+        fs::write(&note, b"keep").unwrap();
+        let marker = fs::read(root.join(MARKER)).unwrap();
+        let z = package(h.path(), Some(&manifest_for(&f)), &f);
+        let msg = archive::install(h.path(), &z, "1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains(collision) && msg.contains("aproxy skill install"));
+        assert_eq!(fs::read(note).unwrap(), b"keep");
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), marker);
+    }
+}
+
+/// 清单在目录表内但本地头不可读时，不能给出旧版没有清单的提示。
+#[test]
+fn unreadable_marker_is_not_a_missing_marker() {
+    let h = tempfile::tempdir().unwrap();
+    let f = docs();
+    let z = package(h.path(), Some(&manifest_for(&f)), &f);
+    let mut bytes = fs::read(&z).unwrap();
+    // 目录头与本地头都标记为加密，结构一致性检查通过，但 by_name 无法打开清单。
+    let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    bytes[6] |= 1;
+    bytes[central + 8] |= 1;
+    let mut index = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    index.validate_header_consistency().unwrap();
+    assert!(index.by_name(MARKER).is_err());
+    fs::write(&z, bytes).unwrap();
+    assert!(matches!(
+        super::issue::Issue::from_io(&archive::verify_package(&z, "1.0.0", None).unwrap_err()),
+        super::issue::Issue::Archive
+    ));
+}
+
+/// 重名或两套头给出不同的名字时，连未登记成员也不能让不同读者看成不同的包。
+#[test]
+fn member_names_agree_and_are_unique() {
+    let h = tempfile::tempdir().unwrap();
+    let f = docs();
+    let mut members = f.to_vec();
+    members.extend([("extra-A", &b""[..]), ("extra-B", &b""[..])]);
+    let z = package(h.path(), Some(&manifest_for(&f)), &members);
+    let original = fs::read(&z).unwrap();
+    for duplicate in [false, true] {
+        let mut data = original.clone();
+        let indices: Vec<_> = data
+            .windows(7)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b"extra-B").then_some(i))
+            .collect();
+        assert_eq!(indices.len(), 2);
+        for i in indices.into_iter().take(if duplicate { 2 } else { 1 }) {
+            data[i + 6] = b'A';
+        }
+        fs::write(&z, data).unwrap();
+        assert!(matches!(
+            super::issue::Issue::from_io(&archive::install(h.path(), &z, "1.0.0").unwrap_err()),
+            super::issue::Issue::Archive
+        ));
+    }
+}
+
+/// 即使解压结果与清单完全相符也不能接受打包器不写的压缩格式。
+#[test]
+fn deflate_not_accepted_for_verified_document() {
+    let h = tempfile::tempdir().unwrap();
+    let path = h.path().join("test.zip");
+    let mut w = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    w.start_file(
+        MARKER,
+        opts.compression_method(zip::CompressionMethod::Stored),
+    )
+    .unwrap();
+    w.write_all(&serde_json::to_vec(&manifest_for(&[("s/a", b"a")])).unwrap())
+        .unwrap();
+    w.start_file(
+        "s/a",
+        opts.compression_method(zip::CompressionMethod::Deflated),
+    )
+    .unwrap();
+    w.write_all(b"a").unwrap();
+    w.finish().unwrap();
+    assert!(
+        archive::install(h.path(), &path, "1.0.0")
+            .unwrap_err()
+            .to_string()
+            .contains("compression method")
+    );
+}
+
+/// 渠道包即使能编译，少一个文档、内容不同或自带另一份有效清单也不能发布。
+#[test]
+fn crate_verifier_checks_translated_contents_and_original_marker() {
+    let h = tempfile::tempdir().unwrap();
+    let f = docs();
+    let m = manifest_for(&f);
+    let zip = package(h.path(), Some(&m), &f);
+    let path = h.path().join("dist.crate");
+    for case in ["same", "missing", "content", "marker"] {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        ));
+        let mut marker = m.clone();
+        if case == "marker" {
+            marker["future"] = json!(false);
+        }
+        let bytes = serde_json::to_vec(&marker).unwrap();
+        for (k, b) in f.into_iter().chain([(MARKER, bytes.as_slice())]) {
+            if case == "missing" && k == f[0].0 {
+                continue;
+            }
+            let b = if case == "content" && k == f[0].0 {
+                &b"wrong"[..]
+            } else {
+                b
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_size(b.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("aproxy-1.0.0/.agents/skills/{k}"), b)
+                .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        assert_eq!(
+            archive::verify_package(&zip, "1.0.0", Some(&path)).is_ok(),
+            case == "same",
+            "{case}"
+        );
+    }
+}
+
+/// 持锁模拟各个改名边界与清理中断。未提交的事务回滚，已提交的只回收备份。
+#[test]
+fn resume_interrupted_publication_at_each_boundary() {
+    for phase in 0..=6 {
+        let h = tempfile::tempdir().unwrap();
+        let root = h.path().join("skills");
+        let old = [("s/a", &b"old"[..])];
+        let new = [("s/a", &b"new"[..])];
+        let zip = package(h.path(), Some(&manifest_for(&old)), &old);
+        archive::install(h.path(), &zip, "1.0.0").unwrap();
+        let mine = root.join(".staging-other");
+        fs::create_dir(&mine).unwrap();
+        fs::write(mine.join("notes"), b"keep").unwrap();
+        let mut guard = super::skill_lock(h.path()).unwrap();
+        let private = super::private_root(&root, &mut guard).unwrap();
+        let active = private.join("active");
+        fs::create_dir(&active).unwrap();
+        let stage = super::workspace(&active).unwrap().keep();
+        let incoming = stage.join("incoming");
+        let previous = stage.join("previous");
+        if phase >= 1 {
+            fs::create_dir_all(incoming.join("s")).unwrap();
+            fs::write(incoming.join("s/a"), b"new").unwrap();
+            fs::write(
+                incoming.join(MARKER),
+                serde_json::to_vec(&manifest_for(&new)).unwrap(),
+            )
+            .unwrap();
+            fs::create_dir(&previous).unwrap();
+        }
+        if phase >= 2 {
+            fs::rename(root.join(MARKER), previous.join(MARKER)).unwrap();
+        }
+        if phase >= 3 {
+            fs::rename(root.join("s"), previous.join("s")).unwrap();
+        }
+        if phase >= 4 {
+            fs::rename(incoming.join("s"), root.join("s")).unwrap();
+        }
+        if phase >= 5 {
+            fs::rename(incoming.join(MARKER), root.join(MARKER)).unwrap();
+        }
+        if phase >= 6 {
+            fs::rename(&active, private.join("spent")).unwrap();
+        }
+        drop(guard);
+        let mut guard = super::skill_lock(h.path()).unwrap();
+        assert_eq!(super::private_root(&root, &mut guard).unwrap(), private);
+        super::recover(&root, &private).unwrap();
+        super::recover(&root, &private).unwrap();
+        assert_eq!(
+            super::installed::show(h.path(), "s", Some("a")).unwrap(),
+            if phase >= 5 { b"new" } else { b"old" }
+        );
+        assert!(!active.exists() && !private.join("spent").exists());
+        assert_eq!(fs::read(mine.join("notes")).unwrap(), b"keep");
+    }
+}
+/// 仅仅名字像工作区不构成清理授权；锁内记录与目录凭据不配套时不能接管。
+#[test]
+fn unrelated_workspace_is_not_adopted() {
+    let h = tempfile::tempdir().unwrap();
+    let mut guard = super::skill_lock(h.path()).unwrap();
+    let root = h.path().join("skills");
+    let private = super::private_root(&root, &mut guard).unwrap();
+    drop(guard);
+    fs::write(private.join("owner"), b"wrong").unwrap();
+    fs::create_dir(private.join("spent")).unwrap();
+    let mut guard = super::skill_lock(h.path()).unwrap();
+    assert!(super::private_root(&root, &mut guard).is_err());
+    assert!(private.join("spent").is_dir());
+}
+
+/// 清单本身的位置若是用户目录，不能作为损坏的标记文件移走并随备份清理。
+#[test]
+fn directory_at_marker_survives() {
+    let h = tempfile::tempdir().unwrap();
+    let occupied = h.path().join("skills").join(MARKER);
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("note"), b"keep").unwrap();
+    let f = docs();
+    let z = package(h.path(), Some(&manifest_for(&f)), &f);
+    assert!(
+        archive::install(h.path(), &z, "1.0.0")
+            .unwrap_err()
+            .to_string()
+            .contains(MARKER)
+    );
+    assert_eq!(fs::read(occupied.join("note")).unwrap(), b"keep");
+}
+
+/// 键长度、深度和数量分别测量；恰等于上限是合法输入，不得误写成大于等于。
+#[test]
+fn exact_manifest_boundaries() {
+    let parse = |key: &str| {
+        Manifest::parse(&serde_json::to_vec(&manifest_for(&[(key, b"")])).unwrap()).is_ok()
+    };
+    for (n, ok) in [(1024, true), (1025, false)] {
+        assert_eq!(parse(&format!("s/{}", "a".repeat(n - 2))), ok);
+    }
+    for (n, ok) in [(32, true), (33, false)] {
+        assert_eq!(parse(&vec!["s"; n].join("/")), ok);
+    }
+    let mut m = manifest_for(&[]);
+    for j in 0..MAX_FILES {
+        m["files"][format!("s/{j}")] = record(b"");
+    }
+    for j in 0..MAX_TOTAL / MAX_FILE {
+        m["files"][format!("s/{j}")]["size"] = json!(MAX_FILE);
+    }
+    let mut b = serde_json::to_vec(&m).unwrap();
+    b.resize(MAX_MANIFEST as usize, b' ');
+    assert!(Manifest::parse(&b).is_ok());
+}
+/// 用合法的额外成员精确填满 ZIP 预算，比上限多一个字节时诊断才应是压缩包过大。
+#[test]
+fn zip_size_boundary_and_original_marker_bytes() {
+    let h = tempfile::tempdir().unwrap();
+    let f = docs();
+    let mut m = serde_json::to_vec_pretty(&manifest_for(&f)).unwrap();
+    m.extend_from_slice(b" \n");
+    let z = h.path().join("pad.zip");
+    let write_zip = |pad| {
+        let mut w = zip::ZipWriter::new(fs::File::create(&z).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        w.start_file(MARKER, opts).unwrap();
+        w.write_all(&m).unwrap();
+        for (k, b) in f {
+            w.start_file(k, opts).unwrap();
+            w.write_all(b).unwrap();
+        }
+        w.start_file("ignored", opts).unwrap();
+        std::io::copy(&mut std::io::Read::take(std::io::repeat(0), pad), &mut w).unwrap();
+        w.finish().unwrap();
+    };
+    write_zip(0);
+    let pad = archive::MAX_ARCHIVE - fs::metadata(&z).unwrap().len();
+    write_zip(pad);
+    assert_eq!(fs::metadata(&z).unwrap().len(), archive::MAX_ARCHIVE);
+    archive::install(h.path(), &z, "1.0.0").unwrap();
+    assert_eq!(fs::read(h.path().join("skills").join(MARKER)).unwrap(), m);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&z)
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    assert!(matches!(
+        super::issue::Issue::from_io(&archive::install(h.path(), &z, "1.0.0").unwrap_err()),
+        super::issue::Issue::Size
+    ));
+}
+/// 目录与设备/FIFO 的 Unix 类型位不能被普通文件名或完全匹配的摘要抵消。
+#[test]
+fn directory_and_special_members_are_not_documents() {
+    let h = tempfile::tempdir().unwrap();
+    let f = [("s/doc", &b""[..])];
+    let z = package(h.path(), Some(&manifest_for(&f)), &f);
+    let original = fs::read(&z).unwrap();
+    let last = original
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .unwrap();
+    for mode in [0o040755u32, 0o010644, 0o020644] {
+        let mut data = original.clone();
+        data[last + 5] = 3; // 条目由 Unix 写出，外部属性的高位才是 mode。
+        data[last + 38..last + 42].copy_from_slice(&(mode << 16).to_le_bytes());
+        fs::write(&z, data).unwrap();
+        assert!(
+            archive::install(h.path(), &z, "1.0.0")
+                .unwrap_err()
+                .to_string()
+                .contains("entry type")
+        );
+    }
+}
+/// 两套头一致也不代表 stored 长度可信；正文与清单相配但声明的存储范围较短必须拒绝。
+#[test]
+fn stored_sizes_agree_independent_of_manifest_and_header_agreement() {
+    let h = tempfile::tempdir().unwrap();
+    let f = [("s/a", &b"abc"[..])];
+    let z = package(h.path(), Some(&manifest_for(&f)), &f);
+    let mut bytes = fs::read(&z).unwrap();
+    let local = bytes.windows(4).rposition(|w| w == b"PK\x03\x04").unwrap();
+    let central = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+    bytes[local + 18..local + 22].copy_from_slice(&2u32.to_le_bytes());
+    bytes[central + 20..central + 24].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&z, bytes).unwrap();
+    assert!(
+        archive::install(h.path(), &z, "1.0.0")
+            .unwrap_err()
+            .to_string()
+            .contains("compression method")
+    );
+}
+
+/// 大量合法的未登记条目也会占索引；包本身远小于字节上限，白名单仅一篇。
+#[test]
+fn extra_members_count_toward_directory_budget() {
+    let h = tempfile::tempdir().unwrap();
+    let names: Vec<_> = (0..2 * MAX_FILES).map(|i| format!("x{i}")).collect();
+    let mut f = vec![("s/a", &b""[..])];
+    let m = manifest_for(&f);
+    f.extend(names.iter().map(|n| (n.as_str(), &b""[..])));
+    let z = package(h.path(), Some(&m), &f);
+    assert!(matches!(
+        super::issue::Issue::from_io(&archive::install(h.path(), &z, "1.0.0").unwrap_err()),
+        super::issue::Issue::Entries
+    ));
 }

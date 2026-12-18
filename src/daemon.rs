@@ -75,7 +75,7 @@ pub fn own_spool_dir() -> PathBuf {
 /// 请求体与响应体留在内存里。
 pub fn prepare_spool_dir(dir: &std::path::Path) {
     if let Err(e) = crate::fsx::create_dir_all(dir) {
-        tracing::warn!(error = %e, dir = %dir.display(), "spool 目录创建失败（磁盘缓存将不可用，回退纯内存）");
+        tracing::warn!(error = %e, dir = %dir.display(), "Cannot create the spool directory; disk buffering is unavailable, using memory instead");
     }
 }
 
@@ -87,7 +87,7 @@ pub fn remove_spool_dir(dir: &std::path::Path) -> bool {
         if path.extension().is_some_and(|ext| ext == "spooltmp")
             && let Err(e) = std::fs::remove_file(&path)
         {
-            tracing::warn!(error = %e, path = %path.display(), "spool 残留清理失败");
+            tracing::warn!(error = %e, path = %path.display(), "Could not clean up leftover spool files");
         }
     }
     std::fs::remove_dir(dir).is_ok()
@@ -226,7 +226,11 @@ impl ControlState {
 
     /// 写本实例的期望状态记录。已经收到过不带 `keep_restore` 的 shutdown 时不写，返回
     /// `Ok(false)`。
-    pub fn write_restore(&self, spec: &crate::spec::InstanceSpec) -> io::Result<bool> {
+    pub fn write_restore(
+        &self,
+        spec: &crate::spec::InstanceSpec,
+        claim: Option<&crate::spec::RestoreClaim>,
+    ) -> io::Result<bool> {
         let stopped = self
             .stop_requested
             .lock()
@@ -234,8 +238,12 @@ impl ControlState {
         if *stopped {
             return Ok(false);
         }
-        crate::spec::write_restore_in(std::path::Path::new(&self.run_dir), self.port(), spec)?;
-        Ok(true)
+        crate::spec::publish_restore_in(
+            std::path::Path::new(&self.run_dir),
+            self.port(),
+            spec,
+            claim,
+        )
     }
 
     /// 兑现不带 `keep_restore` 的 shutdown：记下「用户要它停下」，删掉期望状态记录。
@@ -269,11 +277,13 @@ pub struct IpcStats {
     /// 与请求记录使用同一组凭据做替换；没有请求历史的空计数器没有配置密钥。
     history: Option<Arc<crate::history::History>>,
     /// 池的生命期由实例持有；IPC 仅读取快照，不延长进程生命期。
-    pub(crate) formats: Vec<std::sync::Weak<crate::transform::Pool>>,
+    pub(crate) formats: Vec<std::sync::Weak<crate::transform::FormatSlot>>,
     /// 实例阶段变动唤醒状态读者；熔断变化另有带快照的有界队列。
     pub state_changed: Arc<tokio::sync::Notify>,
     /// 控制端点已上线，但格式程序尚未全部协商，或启动记录尚未落盘。
     pub starting: std::sync::atomic::AtomicBool,
+    /// HTTP 排空由所有停止来源共用；IPC 的 shutdown 通知只是其中一种来源。
+    pub(crate) draining_formats: std::sync::atomic::AtomicBool,
     /// 最近一次收到客户端请求的时刻（Unix 毫秒；即 AppState::last_activity_ms，
     /// 同一 Arc 由 serve_forever 组装进来）
     pub last_activity_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -534,7 +544,7 @@ impl IpcStats {
 /// 创建时间（0）= 证明不了身份——两者都拒绝，杀错进程不可逆。
 ///
 /// 返回 Err 的信息已含原因，调用方直接展示。
-pub fn force_terminate(info: &InstanceRecord) -> Result<(), String> {
+pub fn force_terminate(info: &InstanceRecord) -> Result<(), crate::process::TerminationError> {
     crate::process::terminate_marked_process(info.pid, &info.start)
 }
 
@@ -561,15 +571,60 @@ pub fn append_startup_log(line: &str) {
 /// 忙、超时、应答无法采信都不算——挂死的实例正是「端点还在、却不应答」，
 /// 据此报「已停止」会掩盖一个仍占着端口的进程。
 pub async fn wait_until_gone(port: &str, timeout: Duration) -> bool {
+    wait_until_gone_in(&run_dir(), port, timeout).await
+}
+
+/// 只等待给定主目录的控制端点退出，不能用另一个 home 的同号端口判定成功。
+pub async fn wait_until_gone_in(run_dir: &std::path::Path, port: &str, timeout: Duration) -> bool {
+    matches!(
+        wait_for_shutdown_in(run_dir, port, timeout, None).await,
+        ShutdownWait::Gone
+    )
+}
+
+/// 重启保留期望记录，看护者可能在两次探测之间接走端点。接管不等于端点消失，
+/// 也不一定是要重启的实例：把这次应答交给重启方，核对同一代的就绪状态与规格。
+pub(crate) enum ShutdownWait {
+    Gone,
+    Replaced(Box<InstanceStatus>),
+    TimedOut,
+}
+
+/// 仅收到重启停机确认后才允许换代。必须确知原进程退出，不能靠登记消失或查询失败
+/// 推断它已退出；普通停止仍只接受端点消失。
+pub(crate) async fn wait_for_shutdown_in(
+    run_dir: &std::path::Path,
+    port: &str,
+    timeout: Duration,
+    restarting: Option<&InstanceRecord>,
+) -> ShutdownWait {
+    const DRAIN_INTERVAL: Duration = Duration::from_millis(200);
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut interval = Duration::from_millis(2);
     loop {
-        if let Err(IpcError::Unreachable(_)) = ipc_ping(port).await {
-            return true;
+        // shutdown 先应答再通知服务退出。紧跟着的 ping 可能碰到连接刚好断开；这里已有
+        // 整段等待的重试，单次探测不再套用普通 ping 的三次重试和固定间隔。
+        match ipc_request_in(run_dir, port, IpcOp::Ping).await {
+            Err(IpcError::Unreachable(_)) => return ShutdownWait::Gone,
+            Ok(live)
+                if restarting.is_some_and(|old| {
+                    live.instance.pid != old.pid
+                        && live.instance.instance_id != old.instance_id
+                        && crate::process::process_exited(old.pid) == Some(true)
+                }) =>
+            {
+                return ShutdownWait::Replaced(Box::new(live));
+            }
+            // 有请求在排空时维持低频探测。活动计数只决定下一次何时问，绝不证明已退出。
+            Ok(live) if live.activity.in_flight > 0 => interval = DRAIN_INTERVAL,
+            _ => {}
         }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return ShutdownWait::TimedOut;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep_until((now + interval).min(deadline)).await;
+        interval = (interval * 4).min(DRAIN_INTERVAL);
     }
 }
 
@@ -612,138 +667,161 @@ pub fn spawn_detached_with(
 ) -> io::Result<u32> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-        use windows_sys::Win32::System::Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-            CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
-        };
-
-        /// Windows 命令行引号规则：含空格/制表符/引号的参数包引号；
-        /// 参数内的 `"` 转成 `""`，引号前的连续 `\` 翻倍（闭引号前同样翻倍）。
-        fn quote_arg(arg: &str) -> String {
-            if !arg.is_empty()
-                && !arg
-                    .chars()
-                    .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '"'))
-            {
-                return arg.to_string();
-            }
-            let mut out = String::with_capacity(arg.len() + 2);
-            out.push('"');
-            let mut backslashes = 0usize;
-            for c in arg.chars() {
-                match c {
-                    '\\' => backslashes += 1,
-                    '"' => {
-                        out.push_str(&"\\".repeat(backslashes * 2 + 1));
-                        out.push('"');
-                        backslashes = 0;
-                    }
-                    _ => {
-                        out.push_str(&"\\".repeat(backslashes));
-                        out.push(c);
-                        backslashes = 0;
-                    }
-                }
-            }
-            // 闭引号前的 `\` 同样要翻倍，否则会被当作转义引号
-            out.push_str(&"\\".repeat(backslashes * 2));
-            out.push('"');
-            out
-        }
-
-        let mut cmdline = quote_arg(&exe.display().to_string());
-        for arg in args {
-            cmdline.push(' ');
-            cmdline.push_str(&quote_arg(arg));
-        }
-        let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut cmdline_wide: Vec<u16> = cmdline.encode_utf16().chain(Some(0)).collect();
-        // 没有要改的变量时传 NULL（继承），省掉一次整块复制
-        let env_block = (!launch.env.is_empty()).then(|| windows_env_block(launch.env));
-        let env_ptr = env_block
-            .as_ref()
-            .map_or(std::ptr::null(), |block| block.as_ptr().cast());
-        let cwd_wide: Option<Vec<u16>> = launch
-            .cwd
-            .map(|dir| dir.as_os_str().encode_wide().chain(Some(0)).collect());
-        let cwd_ptr = cwd_wide
-            .as_ref()
-            .map_or(std::ptr::null(), |dir| dir.as_ptr());
-
-        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        let mut create = |flags: u32| -> Result<(), u32> {
-            let ok = unsafe {
-                CreateProcessW(
-                    exe_wide.as_ptr(),
-                    cmdline_wide.as_mut_ptr(),
-                    std::ptr::null(), // lpProcessAttributes：默认安全描述符
-                    std::ptr::null(), // lpThreadAttributes：默认安全描述符
-                    0,                // bInheritHandles=FALSE：核心目的，杜绝句柄泄漏
-                    flags,
-                    env_ptr,
-                    cwd_ptr,
-                    &si,
-                    &mut pi,
-                )
-            };
-            if ok == 0 {
-                Err(unsafe { GetLastError() })
-            } else {
-                Ok(())
-            }
-        };
-        let base = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        if create(base | CREATE_BREAKAWAY_FROM_JOB).is_err() {
-            // 作业不允许脱出（或别的原因）：去掉标志再试。这一次的错误才是要报的错误——
-            // 可执行文件不在、没有权限这类原因两次都会失败
-            create(base).map_err(|code| io::Error::from_raw_os_error(code as i32))?;
-            append_startup_log(&format!(
-                "warning: pid {} could not leave the launcher's job object and stays inside it; ending that job ends this process too",
-                pi.dwProcessId
-            ));
-        }
-        let pid = pi.dwProcessId;
-        // 守护进程只关心 pid；句柄持有会导致进程退出通知与资源泄漏
-        unsafe {
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-        Ok(pid)
+        spawn_detached_process(exe, args, launch).map(|(pid, _)| pid)
     }
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let mut cmd = Command::new(exe);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (name, value) in launch.env {
-            match value {
-                Some(value) => cmd.env(name, value),
-                None => cmd.env_remove(name),
-            };
-        }
-        if let Some(dir) = launch.cwd {
-            cmd.current_dir(dir);
-        }
-        // SAFETY: 闭包在 fork 之后、exec 之前的子进程里运行，只调用 setsid 这一个
-        // async-signal-safe 的系统调用，不分配内存、不碰锁
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        Ok(cmd.spawn()?.id())
+        Ok(detached_command(exe, args, launch).spawn()?.id())
     }
+}
+
+/// 把原始进程句柄交给需要观察退出状态的拉起者；只要 pid 的路径立即释放句柄。
+#[cfg(windows)]
+pub(crate) fn spawn_detached_process(
+    exe: &std::path::Path,
+    args: &[String],
+    launch: &Launch<'_>,
+) -> io::Result<(u32, std::os::windows::io::OwnedHandle)> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    /// Windows 命令行引号规则：含空格/制表符/引号的参数包引号；
+    /// 参数内的 `"` 转成 `""`，引号前的连续 `\` 翻倍（闭引号前同样翻倍）。
+    fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty()
+            && !arg
+                .chars()
+                .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '"'))
+        {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.push_str(&"\\".repeat(backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        // 闭引号前的 `\` 同样要翻倍，否则会被当作转义引号
+        out.push_str(&"\\".repeat(backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    let mut cmdline = quote_arg(&exe.display().to_string());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(arg));
+    }
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut cmdline_wide: Vec<u16> = cmdline.encode_utf16().chain(Some(0)).collect();
+    // 没有要改的变量时传 NULL（继承），省掉一次整块复制
+    let env_block = (!launch.env.is_empty()).then(|| windows_env_block(launch.env));
+    let env_ptr = env_block
+        .as_ref()
+        .map_or(std::ptr::null(), |block| block.as_ptr().cast());
+    let cwd_wide: Option<Vec<u16>> = launch
+        .cwd
+        .map(|dir| dir.as_os_str().encode_wide().chain(Some(0)).collect());
+    let cwd_ptr = cwd_wide
+        .as_ref()
+        .map_or(std::ptr::null(), |dir| dir.as_ptr());
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut create = |flags: u32| -> Result<(), u32> {
+        let ok = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                cmdline_wide.as_mut_ptr(),
+                std::ptr::null(), // lpProcessAttributes：默认安全描述符
+                std::ptr::null(), // lpThreadAttributes：默认安全描述符
+                0,                // bInheritHandles=FALSE：核心目的，杜绝句柄泄漏
+                flags,
+                env_ptr,
+                cwd_ptr,
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    };
+    let base = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    if create(base | CREATE_BREAKAWAY_FROM_JOB).is_err() {
+        // 作业不允许脱出（或别的原因）：去掉标志再试。这一次的错误才是要报的错误——
+        // 可执行文件不在、没有权限这类原因两次都会失败
+        create(base).map_err(|code| io::Error::from_raw_os_error(code as i32))?;
+        append_startup_log(&format!(
+            "warning: pid {} could not leave the launcher's job object and stays inside it; ending that job ends this process too",
+            pi.dwProcessId
+        ));
+    }
+    // SAFETY: CreateProcessW 成功后两个句柄都归本进程；主线程句柄不再使用，
+    // 进程句柄保留到观测结束，哪怕子进程在首次轮询前就已退出也不会丢失退出码。
+    unsafe {
+        CloseHandle(pi.hThread);
+        Ok((
+            pi.dwProcessId,
+            OwnedHandle::from_raw_handle(pi.hProcess as _),
+        ))
+    }
+}
+
+/// 准备独立会话与标准流；需要管理子进程的启动者从同一份命令取得自己的 Child。
+#[cfg(unix)]
+pub(crate) fn detached_command(
+    exe: &std::path::Path,
+    args: &[String],
+    launch: &Launch<'_>,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (name, value) in launch.env {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+    if let Some(dir) = launch.cwd {
+        cmd.current_dir(dir);
+    }
+    // SAFETY: 闭包在 fork 之后、exec 之前的子进程里运行，只调用 setsid 这一个
+    // async-signal-safe 的系统调用，不分配内存、不碰锁
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// 在当前进程的环境上套用 `changes`，写成 CreateProcessW 要的环境块：UTF-16 的
@@ -801,7 +879,7 @@ pub fn write_instance_file_in(run_dir: &std::path::Path, info: &InstanceRecord) 
         schema: INSTANCE_SCHEMA,
         record: info.clone(),
     };
-    let json = serde_json::to_string(&file).expect("序列化实例信息失败");
+    let json = serde_json::to_string(&file).expect("instance information must serialize");
     crate::fsx::write_atomic_private(&path, (json + "\n").as_bytes())
 }
 
@@ -894,7 +972,7 @@ pub fn collect_garbage_in(run_dir: &std::path::Path, logs_dir: &std::path::Path)
             hearts.push((port.to_string(), path));
         } else if let Some(writer) = leftover_writer_pid(&name)
             && older_than(&path, GC_MIN_AGE_SECS)
-            && (crate::process::process_exited(writer) != Some(false)
+            && (crate::process::process_exited(writer) == Some(true)
                 || (name.ends_with(".result") && startup_writer_reused(&path, writer)))
             && std::fs::remove_file(&path).is_ok()
         {
@@ -1020,7 +1098,23 @@ pub fn retire_moved_port_records_in(
     old_port: &str,
     new_port: &str,
 ) -> bool {
+    retire_port_if_observed(run_dir, old_port, new_port, None)
+}
+
+/// 等待新进程就绪期间旧端口可能已有后继期望；只退役启动时那份记录。
+pub(crate) fn retire_port_if_observed(
+    run_dir: &std::path::Path,
+    old_port: &str,
+    new_port: &str,
+    observed: Option<&crate::spec::RestoreEntry>,
+) -> bool {
     if old_port == new_port {
+        return false;
+    }
+    let Ok(_lock) = crate::spec::restore_lock(run_dir) else {
+        return false;
+    };
+    if observed.is_some_and(|e| !matches!(crate::spec::read_restore_in(run_dir,old_port),Ok(Some(ref actual)) if actual==e)) {
         return false;
     }
     if let Some(rec) = read_instance_file_in(run_dir, old_port)
@@ -1029,7 +1123,7 @@ pub fn retire_moved_port_records_in(
     {
         return false;
     }
-    crate::spec::remove_restore_in(run_dir, old_port);
+    let _ = std::fs::remove_file(crate::spec::restore_path_in(run_dir, old_port));
     let _ = std::fs::remove_file(instance_file_path_in(run_dir, old_port));
     true
 }
@@ -1065,6 +1159,14 @@ pub fn remove_registry_files(listen_addr: &str) {
     remove_socket_file(port_of(listen_addr));
 }
 
+/// 由外部停止者清理指定 home 的旧实例记录；不修改本进程监听器的退役标志。
+pub(crate) fn remove_stopped_files_in(run_dir: &std::path::Path, port: &str) {
+    let _ = std::fs::remove_file(instance_file_path_in(run_dir, port));
+    crate::watchdog::remove_heartbeat_file(run_dir, port);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(endpoint_for_in(run_dir, port));
+}
+
 // ---------------------------------------------------------------------------
 // 通用协议层：请求-响应各一行 JSON。两个平台的传输实现共用这套编解码。
 // ---------------------------------------------------------------------------
@@ -1085,15 +1187,41 @@ where
     // （Windows 上还占着一个管道实例，实例数有上限，占满后新连接全部失败）。
     // 正常客户端连上即发，几毫秒内完成
     const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
-    let mut limited = BufReader::new(reader).take(MAX_REQUEST_LINE);
+    // control 的 params 自身可到 64 KiB，另留出帧头；其他操作仍保持原来的截断边界。
+    let mut limited = BufReader::new(reader).take(MAX_REQUEST_LINE * 2);
     match tokio::time::timeout(REQUEST_READ_TIMEOUT, limited.read_line(&mut line)).await {
         Ok(read) => {
             read?;
         }
         Err(_) => return Ok(()),
     }
-    let op = match parse_request(&line) {
+    let parsed = parse_request(&line);
+    if line.len() > MAX_REQUEST_LINE as usize
+        && !matches!(
+            &parsed,
+            Ok(Parsed::Format(FormatOp::Call { .. }))
+                | Err(Rejection::FormatControl(ControlIssue::TooLarge))
+        )
+    {
+        return write_line(
+            &mut writer,
+            &Rejection::BadRequest {
+                reason: "incomplete_line",
+                arg: None,
+            }
+            .reply(),
+        )
+        .await;
+    }
+    let op = match parsed {
         Ok(Parsed::Control(op)) => op,
+        Ok(Parsed::Format(op)) => {
+            let reply = match format_operation(&state, op).await {
+                Ok(v) => ok_reply(&v.to_string()),
+                Err(e) => e.reply(),
+            };
+            return write_line(&mut writer, &reply).await;
+        }
         Ok(Parsed::Read(ReadOp::Subscribe)) => {
             // 请求行之后客户端不再发东西；读端留着，只为看出它关了连接
             return serve_events(limited.into_inner(), writer, state).await;
@@ -1163,13 +1291,94 @@ where
         result: Some(status),
         error: None,
     })
-    .expect("序列化 IPC 应答失败");
+    .expect("IPC replies must serialize");
     write_line(&mut writer, &reply).await?;
     // 应答先发出去再触发停止：客户端立刻拿到确认，服务随后优雅退出
     if matches!(op, IpcOp::Shutdown { .. }) {
         let _ = state.on_shutdown.send(true);
     }
     Ok(())
+}
+
+/// 先核对整个选择，再启动任何一次握手；未知条目不能使前面的有效条目被部分重启。
+async fn format_operation(
+    state: &ControlState,
+    op: FormatOp,
+) -> Result<serde_json::Value, Rejection> {
+    let check_serving = || {
+        if *state.on_shutdown.borrow()
+            || state
+                .stats
+                .draining_formats
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            Err(Rejection::InvalidState("stopping"))
+        } else {
+            Ok(())
+        }
+    };
+    check_serving()?;
+    if state
+        .stats
+        .starting
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(Rejection::InvalidState("starting"));
+    }
+    let slots: Vec<_> = state
+        .stats
+        .formats
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    // 配置名和展示名属于同一选择空间；两个条目都匹配时，不能优先选择其中任何一个。
+    let resolve = |name: &str| {
+        let mut hits = slots.iter().enumerate().filter(|(_, slot)| {
+            let p = slot.current();
+            p.entry.name == name || state.history.secrets().replace(&p.entry.name) == name
+        });
+        match (hits.next(), hits.next()) {
+            (Some((index, _)), None) => Ok(index),
+            _ => Err(Rejection::UnknownFormat(
+                state.history.secrets().replace(name),
+            )),
+        }
+    };
+    match op {
+        FormatOp::Call {
+            name,
+            method,
+            params,
+        } => {
+            let p = slots[resolve(&name)?].current();
+            p.control_call(&method, params)
+                .await
+                .map(|v| serde_json::json!(v))
+                .map_err(Rejection::FormatControl)
+        }
+        FormatOp::Restart { names } => {
+            let mut selected = vec![names.is_none(); slots.len()];
+            for name in names.iter().flatten() {
+                selected[resolve(name)?] = true;
+            }
+            let probes: Vec<_> = slots
+                .iter()
+                .zip(selected)
+                .filter(|(_, wanted)| *wanted)
+                .map(|(s, _)| s.reserve_restart())
+                .collect::<Result<_, _>>()?;
+            // 选区无冲突才启动，探测并行且各有 hello 期限，不排在其他调用的握手后面。
+            check_serving()?;
+            let entries = futures_util::future::join_all(probes)
+                .await
+                .into_iter()
+                .collect::<Result<_, _>>()?;
+            Ok(serde_json::json!(RestartReport {
+                config_reloaded: false,
+                entries
+            }))
+        }
+    }
 }
 
 /// 成功应答的一行（不含换行）。`result` 是已经写成 JSON 文本的结果。
@@ -1234,6 +1443,25 @@ const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 一次写出去的事件攒到这么多字节就不再往里加：一批写不完的留给下一轮
 const EVENT_BATCH_BYTES: usize = 256 * 1024;
 
+/// 信封与换行也占行长预算；只有省略了记录才写标记。
+fn opening_reply(
+    sub: &crate::history::Subscription,
+    snapshot: &str,
+    limit: usize,
+) -> io::Result<String> {
+    const MARK: &str = r#","requests_truncated":true"#;
+    let prefix = format!(r#"{{"snapshot":{snapshot},"requests":["#);
+    let fixed = ok_reply("").len() + prefix.len() + 3; // ]} 与换行
+    let too_long = || io::Error::new(io::ErrorKind::InvalidData, "snapshot exceeds reply limit");
+    let budget = limit.checked_sub(fixed).ok_or_else(too_long)?;
+    let (rows, truncated) = sub.opening_requests(budget, MARK.len());
+    if truncated && budget < MARK.len() {
+        return Err(too_long());
+    }
+    let mark = if truncated { MARK } else { "" };
+    Ok(ok_reply(&format!("{prefix}{rows}]{mark}}}")))
+}
+
 /// `subscribe`：先回一行应答（快照与在途的记录），之后每行一个事件，直到任一方关闭连接、
 /// 写不出去或实例退出。
 ///
@@ -1264,10 +1492,11 @@ where
     let mut view = SubscriberStatus::new(&state);
     // 最近一次发给这个订阅者的快照：之后只在它变了的时候再发
     let mut sent_snapshot = view.json();
-    let first = ok_reply(&format!(
-        r#"{{"snapshot":{sent_snapshot},"requests":{}}}"#,
-        subscription.in_flight
-    ));
+    let first = opening_reply(
+        &subscription,
+        &sent_snapshot,
+        aproxy_ipc::wire::MAX_REPLY_LINE,
+    )?;
     write_line(&mut writer, &first).await?;
 
     let mut seq = 0u64;
@@ -1398,7 +1627,7 @@ fn recover_subscription(
 /// 尚未交付的状态；否则短暂的 half_open 会被它之后的 closed 越过。
 struct SubscriberStatus {
     /// 配置位置、进程池和订阅者已收到的状态修订号，位置不受脱敏后名字重复的影响。
-    pools: Vec<(usize, std::sync::Weak<crate::transform::Pool>, u64)>,
+    pools: Vec<(usize, std::sync::Weak<crate::transform::FormatSlot>, u64)>,
     /// 最近一次取样的活动与实例状态，以及到当前事件为止的各池状态。
     snapshot: InstanceStatus,
 }
@@ -1449,7 +1678,7 @@ impl SubscriberStatus {
     }
     /// 初始应答和每一条 state 都使用 ping 的既有形状。
     fn json(&self) -> String {
-        serde_json::to_string(&self.snapshot).expect("序列化状态快照失败")
+        serde_json::to_string(&self.snapshot).expect("status snapshots must serialize")
     }
 }
 
@@ -1622,7 +1851,7 @@ mod imp {
                 match security.create(&ServerOptions::new(), &endpoint) {
                     Ok(next) => break next,
                     Err(e) => {
-                        tracing::warn!(error = %e, "控制管道新建监听实例失败，1 秒后重试");
+                        tracing::warn!(error = %e, "Could not create a control pipe listener; retrying in one second");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -1636,7 +1865,9 @@ mod imp {
                     });
                 }
                 // 客户端在服务端接上之前就断开等：只影响这一个连接
-                Err(e) => tracing::debug!(error = %e, "控制管道连接未建立，换一个监听实例继续"),
+                Err(e) => {
+                    tracing::debug!(error = %e, "Control pipe connection was not established; continuing with another listener")
+                }
             }
         }
     }
@@ -1691,7 +1922,7 @@ mod imp {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    format!("已有进程在 {endpoint} 上提供控制通道"),
+                    format!("another process is serving the control channel at {endpoint}"),
                 ));
             }
         }
@@ -1729,11 +1960,11 @@ mod imp {
                     match stream.peer_cred().map(|cred| cred.uid()) {
                         Ok(client) if accepted_client_uid(me, client) => {}
                         Ok(client) => {
-                            tracing::warn!(uid = client, "控制 socket 拒绝了另一个用户的连接");
+                            tracing::warn!(uid = client, "Control socket rejected a connection from another user");
                             continue;
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "控制 socket 读不出对端的身份，连接已拒绝");
+                            tracing::warn!(error = %e, "Could not identify the control socket peer; connection refused");
                             continue;
                         }
                     }
@@ -1753,10 +1984,10 @@ mod imp {
                         match bind_private(&path) {
                             Ok(fresh) => {
                                 listener = fresh;
-                                tracing::warn!(path = %path.display(), "控制 socket 文件被删除，已在原路径重建");
+                                tracing::warn!(path = %path.display(), "Control socket file was removed; recreated it at the original path");
                             }
                             Err(e) => {
-                                tracing::warn!(error = %e, "控制 socket 文件被删除，重建失败，1 秒后再试");
+                                tracing::warn!(error = %e, "Control socket file was removed and could not be recreated; retrying in one second");
                             }
                         }
                     }
@@ -1785,6 +2016,8 @@ mod tests {
 
     fn sample_info(port: &str) -> InstanceRecord {
         InstanceRecord {
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
             pid: 42,
             start: String::new(),
             instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -1856,19 +2089,18 @@ mod tests {
 
     // ---------------- 进程身份（pid + 创建时间，与二进制名称无关） ----------------
     //
-    // 被测对象是名字与 aProxy 无关的子进程（Windows PING.EXE / Linux sleep），
+    // 被测对象是名字与 aProxy 无关的子进程（Windows PING.EXE / unix sleep），
     // 由测试自己 spawn 并回收：旧的镜像名关卡会一律拒绝它，新判定只看 pid +
-    // 创建时间。macOS 读不到创建时间（不在本轮支持范围），只在 Windows/Linux
-    // 编译运行。端口用 597xx 段：没有其他测试在用，避免与「端点必须无人应答」
+    // 创建时间。端口用 597xx 段：没有其他测试在用，避免与「端点必须无人应答」
     // 的测试（59xxx）互相干扰。
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     use crate::process::tests::{spawn_unrelated_child, wait_child_exit};
 
     /// stop --force 的身份策略：登记时间不符（pid 复用）拒绝；无时间戳的旧
     /// 记录且端点无人应答（归属无从证明）拒绝；身份一致即终止——被杀的进程
     /// 名字与 aProxy 无关，证明判定不看名称
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn force_terminate_checks_identity_not_name() {
         let mut child = spawn_unrelated_child();
@@ -1879,14 +2111,11 @@ mod tests {
 
         info.start = format!("{start}0");
         let err = force_terminate(&info).unwrap_err();
-        assert!(
-            err.contains("已不是记录里的那个进程"),
-            "pid 复用应以身份不符拒绝: {err}"
-        );
+        assert!(matches!(err, crate::process::TerminationError::Gone(p) if p == pid));
 
         info.start = String::new();
         let err = force_terminate(&info).unwrap_err();
-        assert!(err.contains("核验"), "未登记启动标记应拒绝: {err}");
+        assert!(matches!(err, crate::process::TerminationError::Unmarked(p) if p == pid));
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             child.try_wait().unwrap().is_none(),
@@ -1914,7 +2143,35 @@ mod tests {
     /// 重拉/恢复落到新端口后退役旧端口记录：同端口不动；旧端口记录属于已死
     /// 进程 → 期望状态记录与实例记录一并删除；旧端口已被另一个在世实例接手（身份
     /// 核验通过，或旧版本记录 pid 在世无从核验）→ 记录归它，不动
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn port_move_does_not_remove_a_new_desire_published_during_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "59207";
+        crate::spec::write_restore_in(dir.path(), port, &sample_spec("original")).unwrap();
+        let observed = crate::spec::read_restore_in(dir.path(), port)
+            .unwrap()
+            .unwrap();
+        crate::spec::write_restore_in(dir.path(), port, &sample_spec("successor")).unwrap();
+        assert!(!retire_port_if_observed(
+            dir.path(),
+            port,
+            "59208",
+            Some(&observed)
+        ));
+        let current = crate::spec::read_restore_in(dir.path(), port)
+            .unwrap()
+            .unwrap();
+        assert_ne!(current, observed);
+        assert!(retire_port_if_observed(
+            dir.path(),
+            port,
+            "59208",
+            Some(&current)
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn retire_moved_port_records_only_touches_dead_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -2010,17 +2267,17 @@ mod tests {
 
         // 启动时写入
         let state = make();
-        assert!(state.write_restore(&spec).unwrap());
+        assert!(state.write_restore(&spec, None).unwrap());
         assert!(path.is_file());
         // stop：记录删掉，之后的写入被拒（启动途中收到 stop 的实例不会把记录写回来）
         state.forget_restore();
         assert!(!path.exists());
-        assert!(!state.write_restore(&spec).unwrap());
+        assert!(!state.write_restore(&spec, None).unwrap());
         assert!(!path.exists());
 
         // 带 keep_restore 的 shutdown 不走 forget_restore：经真实的请求处理验证
         let state = Arc::new(make());
-        assert!(state.write_restore(&spec).unwrap());
+        assert!(state.write_restore(&spec, None).unwrap());
         let (client, server) = tokio::io::duplex(4096);
         let handler = tokio::spawn(handle_conn(server, state.clone()));
         let line = IpcOp::STOP_KEEPING_RESTORE.request_line();
@@ -2074,6 +2331,237 @@ mod tests {
         recorder.client_status(200);
         recorder.end(true);
         id
+    }
+
+    /// 独立核对选择帧、拒绝与结果；协议的逐字比较不依赖客户端解码器。
+    #[tokio::test]
+    async fn format_restart_frames_are_pinned() {
+        let (state, _rx) = control(sample_info("0"));
+        let ask = |line: &'static str| {
+            let state = state.clone();
+            async move {
+                match parse_request(&format!("{line}\n")) {
+                    Ok(Parsed::Format(op)) => format_operation(&state, op)
+                        .await
+                        .map(|v| ok_reply(&v.to_string()))
+                        .unwrap_or_else(|e| e.reply()),
+                    Err(e) => e.reply(),
+                    _ => panic!("not a format op"),
+                }
+            }
+        };
+        let all = r#"{"v":1,"op":"restart_formats","args":{"names":null}}"#;
+        assert_eq!(FormatOp::Restart { names: None }.request_line(), all);
+        assert_eq!(
+            ask(all).await,
+            r#"{"v":1,"ok":true,"result":{"configReloaded":false,"entries":[]}}"#
+        );
+        let named = r#"{"v":1,"op":"restart_formats","args":{"names":["missing"]}}"#;
+        assert_eq!(
+            FormatOp::Restart {
+                names: Some(vec!["missing".into()])
+            }
+            .request_line(),
+            named
+        );
+        assert_eq!(
+            ask(named).await,
+            r#"{"v":1,"ok":false,"error":{"code":"unknown_format","message":"no configured format named missing","details":{"name":"missing"}}}"#
+        );
+        assert_eq!(
+            ask(r#"{"v":1,"op":"restart_formats"}"#).await,
+            r#"{"v":1,"ok":false,"error":{"code":"bad_request","message":"arg names is required","details":{"reason":"missing_arg","arg":"names"}}}"#
+        );
+        for line in [
+            r#"{"v":1,"op":"restart_formats","args":{"names":[]}}"#,
+            r#"{"v":1,"op":"restart_formats","args":{"names":["all","keys"]}}"#,
+            r#"{"v":1,"op":"restart_formats","args":{"names":true}}"#,
+        ] {
+            assert_eq!(
+                ask(line).await,
+                r#"{"v":1,"ok":false,"error":{"code":"bad_request","message":"arg names has the wrong type or value","details":{"reason":"invalid_arg","arg":"names"}}}"#
+            )
+        }
+        assert_eq!(
+            ask(r#"{"v":1,"op":"restart_formats","args":{"extra":true}}"#).await,
+            r#"{"v":1,"ok":false,"error":{"code":"unsupported_arg","message":"unknown arg: extra","details":{"args":["extra"]}}}"#
+        );
+        let entries = vec![
+            RestartOutcome::Restarted {
+                name: "a".into(),
+                program: Some("tool".into()),
+                version: Some("1".into()),
+            },
+            RestartOutcome::HandshakeFailed {
+                name: "b".into(),
+                reason: "invalid".into(),
+            },
+        ];
+        assert_eq!(
+            ok_reply(
+                &serde_json::to_string(&RestartReport {
+                    config_reloaded: false,
+                    entries
+                })
+                .unwrap()
+            ),
+            r#"{"v":1,"ok":true,"result":{"configReloaded":false,"entries":[{"outcome":"restarted","name":"a","program":"tool","version":"1"},{"outcome":"handshake-failed","name":"b","reason":"invalid"}]}}"#
+        );
+    }
+
+    /// 原始请求行和解码后的参数有独立预算；允许的参数仍可能在看到换行前触及读上限。
+    #[tokio::test]
+    async fn escaped_control_params_hit_the_raw_line_limit() {
+        let (state, _rx) = control(sample_info("0"));
+        let line = format!(
+            r#"{{"v":1,"op":"format_control","args":{{"name":"a","method":"echo","params":"{}"}}}}"#,
+            r"\u0061".repeat(25_000)
+        );
+        assert!(
+            matches!(parse_request(&(line.clone()+"\n")), Ok(Parsed::Format(FormatOp::Call{params,..})) if params.as_str().unwrap().len()==25_000)
+        );
+        let (client, server) = tokio::io::duplex(line.len() + 1);
+        let handler = tokio::spawn(handle_conn(server, state));
+        let reply = exchange_over(client, &line).await.unwrap();
+        assert_eq!(reply.trim_end(), Rejection::bad("incomplete_line").reply());
+        handler.await.unwrap().unwrap();
+    }
+    /// 无论由哪个来源开始 HTTP 排空，都不再接纳 format 写操作；重叠选择连空闲条目也不改。
+    #[tokio::test]
+    async fn format_restart_admission_is_atomic_and_stops_at_drain() {
+        let (cfg, diagnostics) = crate::config::file::parse(
+            "[[format]]\nname='a'\ncommand='f'\nstages=['request']\n[[format]]\nname='b'\ncommand='f'\nstages=['request']",
+            std::path::Path::new("unit.toml"),
+        );
+        assert!(diagnostics.is_empty());
+        let app = crate::proxy::AppState::new(crate::config::Config {
+            formats: cfg.format.unwrap(),
+            disk_cache: Some(false),
+            ..Default::default()
+        });
+        let (mut state, _rx) = control(sample_info("0"));
+        Arc::get_mut(&mut state).unwrap().stats = app.stats.clone();
+        let busy = app.formats.0[1].reserve_restart().unwrap();
+        let all = || format_operation(&state, FormatOp::Restart { names: None });
+        assert_eq!(
+            all().await.unwrap_err().reply(),
+            r#"{"v":1,"ok":false,"error":{"code":"invalid_state","message":"a selected format is already restarting","details":{"state":"serving","reason":"restart-in-progress"}}}"#
+        );
+        assert!(app.formats.0[0].snapshot().1["restarted_at"].is_null());
+        drop(app.formats.0[0].reserve_restart().unwrap());
+        drop(busy);
+        app.drain_idle_formats();
+        assert!(!*state.on_shutdown.borrow());
+        assert!(matches!(
+            all().await,
+            Err(Rejection::InvalidState("stopping"))
+        ));
+        assert!(matches!(
+            format_operation(
+                &state,
+                FormatOp::Call {
+                    name: "a".into(),
+                    method: "pid".into(),
+                    params: serde_json::Value::Null
+                }
+            )
+            .await,
+            Err(Rejection::InvalidState("stopping"))
+        ));
+    }
+    /// 控制调用的 JSON 参数不解释，错误分类与作者自己的 fail 分属协议的不同层。
+    #[test]
+    fn format_control_frames_are_pinned() {
+        let line = r#"{"v":1,"op":"format_control","args":{"name":"role","method":"switch.on","params":null}}"#;
+        let op = FormatOp::Call {
+            name: "role".into(),
+            method: "switch.on".into(),
+            params: serde_json::Value::Null,
+        };
+        assert_eq!(op.request_line(), line);
+        assert_eq!(
+            parse_request(&(line.to_string() + "\n")),
+            Ok(Parsed::Format(op))
+        );
+        let parse = |args: serde_json::Value| {
+            parse_request(
+                &(serde_json::json!({"v":1,"op":"format_control","args":args}).to_string() + "\n"),
+            )
+        };
+        let args = serde_json::json!({"name":"role","method":"switch","params":{}});
+        for key in ["name", "method", "params"] {
+            let mut a = args.clone();
+            a.as_object_mut().unwrap().shift_remove(key);
+            assert_eq!(
+                parse(a).unwrap_err().reply(),
+                format!(
+                    r#"{{"v":1,"ok":false,"error":{{"code":"bad_request","message":"arg {key} is required","details":{{"reason":"missing_arg","arg":"{key}"}}}}}}"#
+                )
+            );
+        }
+        for (key, value) in [
+            ("method", ""),
+            ("method", "space bad"),
+            ("method", "界"),
+            ("name", ""),
+        ] {
+            let mut a = args.clone();
+            a[key] = serde_json::json!(value);
+            assert_eq!(
+                parse(a).unwrap_err().reply(),
+                format!(
+                    r#"{{"v":1,"ok":false,"error":{{"code":"bad_request","message":"arg {key} has the wrong type or value","details":{{"reason":"invalid_arg","arg":"{key}"}}}}}}"#
+                )
+            );
+        }
+        let mut a = args.clone();
+        a["extra"] = true.into();
+        assert_eq!(
+            parse(a).unwrap_err().reply(),
+            r#"{"v":1,"ok":false,"error":{"code":"unsupported_arg","message":"unknown arg: extra","details":{"args":["extra"]}}}"#
+        );
+        for (issue, reason) in [
+            (ControlIssue::NoControl, "no-control"),
+            (ControlIssue::Timeout, "timeout"),
+            (ControlIssue::Busy, "busy"),
+            (ControlIssue::TooLarge, "too-large"),
+            (ControlIssue::Protocol, "protocol"),
+            (ControlIssue::Spawn, "spawn"),
+        ] {
+            assert_eq!(
+                Rejection::FormatControl(issue).reply(),
+                format!(
+                    r#"{{"v":1,"ok":false,"error":{{"code":"format_control_error","message":"format control failed: {reason}","details":{{"reason":"{reason}"}}}}}}"#
+                )
+            );
+        }
+        let mut a = args.clone();
+        a["params"] = "x".repeat(65534).into();
+        assert!(parse(a.clone()).is_ok());
+        a["params"] = "x".repeat(65535).into();
+        assert_eq!(
+            parse(a),
+            Err(Rejection::FormatControl(ControlIssue::TooLarge))
+        );
+        for (reply, wire) in [
+            (
+                ControlReply::Result {
+                    result: serde_json::Value::Null,
+                },
+                r#"{"v":1,"ok":true,"result":{"result":null}}"#,
+            ),
+            (
+                ControlReply::Fail {
+                    fail: ControlFail {
+                        code: "refused".into(),
+                        reason: "off".into(),
+                    },
+                },
+                r#"{"v":1,"ok":true,"result":{"fail":{"code":"refused","reason":"off"}}}"#,
+            ),
+        ] {
+            assert_eq!(ok_reply(&serde_json::to_string(&reply).unwrap()), wire);
+        }
     }
 
     /// 读类 op 的拒绝：未知参数、缺必填、类型或取值不对、取不到。应答行逐字钉住。
@@ -2183,8 +2671,81 @@ mod tests {
         }
     }
 
-    /// `requests`、`request`、`body` 经真实的端点走一遍：结果的形状，以及体里的密钥已经
-    /// 在入库时换掉。
+    #[tokio::test]
+    async fn busy_subscription_is_not_attributed_to_another_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = endpoint_for_in(dir.path(), "busy-peer");
+        let listener = imp::bind(&endpoint).await.unwrap();
+        let mut info = sample_info("0");
+        info.pid = std::process::id();
+        let (state, _rx) = control(info);
+        let _occupied: Vec<_> = (0..crate::history::MAX_SUBSCRIBERS)
+            .map(|_| state.history.subscribe().unwrap())
+            .collect();
+        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let expected = aproxy_ipc::client::RunIdentity {
+            pid: std::process::id(),
+            instance_id: "retired".into(),
+        };
+        let result =
+            aproxy_ipc::client::subscribe_for_run_in(dir.path(), "busy-peer", Some(&expected))
+                .await;
+        assert!(matches!(result, Err(IpcError::RunChanged)));
+        server.abort();
+    }
+
+    /// 不可信的应答也证明端点还在。经过多次探测后仍然不能报告已停止。
+    #[tokio::test]
+    async fn shutdown_wait_does_not_credit_a_wrong_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "wrong-peer";
+        assert!(wait_until_gone_in(dir.path(), port, Duration::ZERO).await);
+        let listener = imp::bind(&endpoint_for_in(dir.path(), port)).await.unwrap();
+        let mut record = sample_info(port);
+        record.pid = std::process::id() + 1;
+        let (state, _rx) = control(record);
+        let server = tokio::spawn(imp::accept_loop(listener, state));
+        assert!(!wait_until_gone_in(dir.path(), port, Duration::from_millis(25)).await);
+        server.abort();
+    }
+
+    /// 同一个端点在整个等待中始终可用。只有收到重启停机确认、旧进程已退、对端属于
+    /// 不同进程的另一代时才可继续；普通停止不能把活跃的端点当成已经消失。
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn restart_wait_distinguishes_replacement_from_a_live_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "replaced";
+        let listener = imp::bind(&endpoint_for_in(dir.path(), port)).await.unwrap();
+        let mut current = sample_info(port);
+        current.pid = std::process::id();
+        let (state, _rx) = control(current.clone());
+        let server = tokio::spawn(imp::accept_loop(listener, state));
+        let mut old = current.clone();
+        old.instance_id = "previous".into();
+        assert!(!wait_until_gone_in(dir.path(), port, Duration::ZERO).await);
+        assert!(matches!(
+            wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await,
+            ShutdownWait::TimedOut
+        ));
+
+        // 两个不同的 pid 和运行标识还不够；同一个子进程只在实际退出后才满足条件。
+        let mut child = spawn_unrelated_child();
+        old.pid = child.id();
+        let before = wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(before, ShutdownWait::TimedOut));
+        let after = wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await;
+        assert!(matches!(after, ShutdownWait::Replaced(live) if live.instance == current));
+        old.instance_id = current.instance_id;
+        assert!(matches!(
+            wait_for_shutdown_in(dir.path(), port, Duration::ZERO, Some(&old)).await,
+            ShutdownWait::TimedOut
+        ));
+        server.abort();
+    }
+
     #[tokio::test]
     async fn subscription_rejects_a_claimed_pid_other_than_the_pipe_peer() {
         let dir = tempfile::tempdir().unwrap();
@@ -2197,6 +2758,8 @@ mod tests {
         assert!(matches!(result, Err(IpcError::Protocol(_))));
     }
 
+    /// `requests`、`request`、`body` 经真实的端点走一遍：结果的形状，以及体里的密钥已经
+    /// 在入库时换掉。
     #[tokio::test]
     async fn read_ops_round_trip_over_a_real_endpoint() {
         use crate::history::Part;
@@ -2208,8 +2771,8 @@ mod tests {
         let (state, _rx) = control(record);
         let first = recorded_request(&state.history, 41);
         let second = recorded_request(&state.history, 42);
-        let server = tokio::spawn(serve_endpoint(endpoint.clone(), state.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let listener = imp::bind(&endpoint).await.unwrap();
+        let server = tokio::spawn(imp::accept_loop(listener, state.clone()));
         let read = |op: ReadOp| {
             let run = dir.path();
             async move { ipc_read_in(run, "readops", &op).await }
@@ -2391,6 +2954,35 @@ mod tests {
     /// `subscribe`：先回快照与在途的记录，之后是事件——记录的开始与结束、状态变化、实例
     /// 退出。每条连接上 `seq` 从 1 起递增。
     #[tokio::test]
+    async fn opening_fits_exact_limit_and_marks_only_an_omitted_suffix() {
+        let (state, _keep) = control(sample_info("0"));
+        let begin = |seq| {
+            state.history.begin(
+                seq,
+                format!("run-{seq}").into(),
+                crate::history::Start {
+                    method: "GET",
+                    path_and_query: "/",
+                    headers: &http::HeaderMap::new(),
+                    delivery: "retry",
+                    phase: crate::history::Phase::ReadingBody,
+                },
+            )
+        };
+        let _first = begin(41);
+        let sub = state.history.subscribe().unwrap();
+        let one = opening_reply(&sub, "{}", usize::MAX).unwrap();
+        assert_eq!(opening_reply(&sub, "{}", one.len() + 1).unwrap(), one);
+        let _second = begin(42);
+        let limit = one.len() + 1 + r#","requests_truncated":true"#.len();
+        let cut = opening_reply(&sub, "{}", limit).unwrap();
+        assert_eq!(cut.len() + 1, limit);
+        let doc: serde_json::Value = serde_json::from_str(&cut).unwrap();
+        assert_eq!(doc["result"]["requests_truncated"], true);
+        assert_eq!(doc["result"]["requests"][0]["request_seq"], 41);
+    }
+
+    #[tokio::test]
     async fn subscribe_streams_snapshot_then_events() {
         use tokio::io::AsyncWriteExt;
         let (state, _rx) = control(sample_info("12345"));
@@ -2531,7 +3123,8 @@ mod tests {
             Some((0, Arc::downgrade(&state.history))),
             [1024; 2],
         );
-        Arc::get_mut(&mut state.stats).unwrap().formats = vec![Arc::downgrade(&pool)];
+        let slot = crate::transform::FormatSlot::new(pool.clone());
+        Arc::get_mut(&mut state.stats).unwrap().formats = vec![Arc::downgrade(&slot)];
         let held = pool.turn(false).await.unwrap();
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let handler = tokio::spawn(handle_conn(server, control));
@@ -2616,10 +3209,14 @@ mod tests {
         let (state, _rx) = control(sample_info("12345"));
         state.stats.requests_total.store(120, Ordering::Relaxed);
         state.stats.retries_total.store(7, Ordering::Relaxed);
+        // 逐项核对追加的能力，再逐字比对已有快照样本，不能隐藏旧字段的变化。
+        let mut snapshot = status_snapshot(&state);
+        assert_eq!(snapshot.ops.pop().as_deref(), Some("format_control"));
+        assert_eq!(snapshot.ops.pop().as_deref(), Some("restart_formats"));
         let reply = serde_json::to_string(&WireResponse {
             v: IPC_VERSION,
             ok: true,
-            result: Some(status_snapshot(&state)),
+            result: Some(snapshot),
             error: None,
         })
         .unwrap();
@@ -2627,14 +3224,14 @@ mod tests {
             reply.replace(&["0"; BUCKET_COUNT].join(","), "ZEROS"),
             concat!(
                 r#"{"v":1,"ok":true,"result":{"#,
-                r#""instance":{"pid":42,"start":"","instance_id":"19ac3f2e8b5d1a2b","version":"0.0.0-test","listen_addr":"127.0.0.1:12345","config_path":"C:/tmp/config.toml","base_url":"https://api.example.com","started_at":1700000000000,"log_path":null,"foreground":false},"#,
+                r#""instance":{"pid":42,"start":"","instance_id":"19ac3f2e8b5d1a2b","version":"0.0.0-test","listen_addr":"127.0.0.1:12345","config_path":"C:/tmp/config.toml","base_url":"https://api.example.com","started_at":1700000000000,"log_path":null,"foreground":false,"launch_reason":"unknown","launch_note":""},"#,
                 r#""state":"serving","#,
                 r#""behavior":{"delivery":"retry","disk_cache":true,"keepalive":{"trigger":"any","interval_secs":15},"retry_rules":1,"history":{"body_budget_mb":64}},"#,
                 r#""activity":{"last_request_at":1700000000000,"requests_total":120,"retries_total":7,"rescued_total":0,"upgraded_total":0,"in_flight":0,"retrying":0,"by_code":{},"#,
                 r#""buckets":{"width_secs":120,"requests":[ZEROS],"retries":[ZEROS],"failures":[ZEROS]},"last_error":null},"#,
                 r#""formats":[],"#,
                 r#""ops":["ping","shutdown","prepare_swap","requests","request","body","subscribe"],"#,
-                r#""features":["shutdown.if_idle_secs","shutdown.keep_restore","prepare_swap.ttl_secs"]}}"#
+                r#""features":["shutdown.if_idle_secs","shutdown.keep_restore","prepare_swap.ttl_secs","redacted_client_fields"]}}"#
             )
         );
         // 客户端读回同一份
@@ -2718,6 +3315,8 @@ mod tests {
     #[test]
     fn instance_record_shape_is_pinned() {
         let record = InstanceRecord {
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
             pid: 4321,
             start: "w:133712345678901234".into(),
             instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -2729,7 +3328,7 @@ mod tests {
             log_path: Some("/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log".into()),
             foreground: false,
         };
-        let in_snapshot = r#"{"pid":4321,"start":"w:133712345678901234","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12345","config_path":"/home/u/.aproxy/config.toml","base_url":"https://api.example.com","started_at":1760190000123,"log_path":"/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log","foreground":false}"#;
+        let in_snapshot = r#"{"pid":4321,"start":"w:133712345678901234","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12345","config_path":"/home/u/.aproxy/config.toml","base_url":"https://api.example.com","started_at":1760190000123,"log_path":"/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log","foreground":false,"launch_reason":"unknown","launch_note":""}"#;
         assert_eq!(serde_json::to_string(&record).unwrap(), in_snapshot);
 
         let dir = tempfile::tempdir().unwrap();
@@ -2752,6 +3351,7 @@ mod tests {
         )
         .expect("以后追加的字段读得过去");
         assert!(foreground.foreground);
+        assert!(foreground.launch_reason.is_empty() && foreground.launch_note.is_empty());
         assert_eq!((foreground.config_path, foreground.log_path), (None, None));
         // schema 更高的记录不解读；旧版本的形状读不懂
         assert_eq!(
@@ -2792,15 +3392,15 @@ mod tests {
             serde_json::json!({ "status": 502 }).as_object().unwrap(),
             "the upstream returned 502",
         );
-        let server = tokio::spawn(serve_endpoint(endpoint.clone(), state.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let listener = imp::bind(&endpoint).await.unwrap();
+        let server = tokio::spawn(imp::accept_loop(listener, state.clone()));
 
         // ping：状态快照带实时观测值与能力清单
         let status = request_raw(&endpoint, IpcOp::Ping).await.unwrap();
         assert_eq!(status.instance.pid, std::process::id());
         assert_eq!(status.state, InstanceState::Serving);
         assert_eq!(status.behavior, sample_behavior());
-        assert_eq!(status.features.len(), 3);
+        assert_eq!(status.features, IpcOp::FEATURES);
         assert_eq!(
             status.ops,
             [
@@ -2810,7 +3410,9 @@ mod tests {
                 "requests",
                 "request",
                 "body",
-                "subscribe"
+                "subscribe",
+                "restart_formats",
+                "format_control"
             ]
         );
         assert_eq!(status.activity.requests_total, 7);
@@ -3078,7 +3680,10 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let err = request_raw(&endpoint, IpcOp::Ping).await.unwrap_err();
-        assert!(err.to_string().contains("不一致"), "{err}");
+        assert!(
+            matches!(&err, IpcError::Protocol(aproxy_ipc::client::TransportIssue::At { cause, .. }) if matches!(cause.as_ref(), aproxy_ipc::client::TransportIssue::PidMismatch { claimed: 42, .. })),
+            "{err}"
+        );
         server.abort();
     }
 
@@ -3271,6 +3876,42 @@ mod tests {
         server.abort();
     }
 
+    /// Cargo.lock 选中的 mio 不得低于 1.2.4。控制通道两端都是 Tokio 的命名管道，底下是 mio 的
+    /// `NamedPipe`：mio 1.2.3 及更早的版本在 ReadFile/WriteFile 已经以 ERROR_IO_PENDING 提交之后，
+    /// 还用 GetOverlappedResult(bWait=FALSE) 偷看一次结果；若多线程运行时的 I/O 驱动线程恰好已经
+    /// 取走这次读的完成包（对端刚关管道，读以 ERROR_BROKEN_PIPE 结束），偷看就拿到这个错误，于是
+    /// 把「已提交」当成「没提交」，不给完成回调预留 `Arc<Inner>` 的引用，回调照样释放一次：
+    /// 管道对象被提前释放，随后的正常释放再释放一次，进程以 0xC0000374（STATUS_HEAP_CORRUPTION）
+    /// 无声退出（tokio-rs/mio#2011，1.2.4 的 tokio-rs/mio#2014 修复）。CLI 每次 IPC 都是「写一行、
+    /// 读一行就断开」，实例答完一行就关管道，客户端读完应答补交的下一次读常常正赶上这次断开，
+    /// 容易落进这个窗口。`--locked` 构建只认 Cargo.lock，降回旧版本不会有任何编译期提示，所以
+    /// 在这里守住下限。
+    #[test]
+    fn locked_mio_keeps_submitted_named_pipe_io_referenced() {
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+            .expect("工作区根目录的 Cargo.lock");
+        // 每个 `[[package]]` 块里 name 行之后紧跟 version 行；依赖树里可能同时有几份 mio
+        let versions: Vec<semver::Version> = lock
+            .split("[[package]]")
+            .filter(|block| block.lines().any(|line| line.trim() == r#"name = "mio""#))
+            .filter_map(|block| {
+                let line = block
+                    .lines()
+                    .find(|l| l.trim_start().starts_with("version = "))?;
+                semver::Version::parse(line.trim().strip_prefix("version = ")?.trim_matches('"'))
+                    .ok()
+            })
+            .collect();
+        assert!(!versions.is_empty(), "Cargo.lock 里没有 mio");
+        let floor = semver::Version::new(1, 2, 4);
+        for version in versions {
+            assert!(
+                version >= floor,
+                "Cargo.lock 选中了 mio {version}：低于 {floor} 的版本会在命名管道上重复释放"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn survey_does_not_credit_a_record_with_another_processs_answer() {
         // 记录说端口上是进程 X，端点上应答的却是另一个进程：不能把应答者当成
@@ -3381,7 +4022,7 @@ mod tests {
     }
 
     /// 保护期内谁都能读；超过保护期则按创建标记区分写者与占用同一 pid 的其他进程。
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn expired_startup_result_distinguishes_reused_and_live_writers() {
         let home = tempfile::tempdir().unwrap();
@@ -3416,6 +4057,27 @@ mod tests {
             age(&file, GC_MIN_AGE_SECS + 60);
             collect_garbage_in(&run, &logs);
             assert_eq!(file.exists(), keep);
+        }
+    }
+
+    /// Darwin 拒绝查询 pid 0，得到的是未知而非 ESRCH；即使超过保护期也不能据此删文件。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn garbage_collection_keeps_handoffs_with_unknown_writer_state() {
+        let home = tempfile::tempdir().unwrap();
+        let run = home.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        assert_eq!(crate::process::process_exited(0), None);
+        for name in [
+            "100-0.spec.json",
+            "settings.json.tmp-0-100",
+            "startup-100-0.result",
+        ] {
+            let file = run.join(name);
+            std::fs::write(&file, b"{}").unwrap();
+            age(&file, GC_MIN_AGE_SECS + 60);
+            collect_garbage_in(&run, &home.path().join("logs"));
+            assert!(file.is_file(), "{name}");
         }
     }
 

@@ -15,7 +15,7 @@ pub(super) fn log_proxied_request(
         method = %method,
         path = %history.redacted_url(path_and_query),
         target = %history.redacted_url(target_url),
-        "代理请求"
+        "Proxy request"
     );
 }
 
@@ -59,6 +59,8 @@ pub(super) fn spool_limit_bytes(config: &Config) -> usize {
 pub(super) async fn send_prepared(
     state: &AppState,
     req: &OutboundRequest,
+    rec: &crate::history::Recorder,
+    attempt: u32,
 ) -> Result<reqwest::Response, Box<ForwardResult>> {
     let (method, url, headers, req_body) =
         (&req.method, &req.target_url, &req.headers, req.sent_body());
@@ -93,9 +95,14 @@ pub(super) async fn send_prepared(
         }
     };
 
-    send_with_timeout(state, builder.send())
+    let response = send_with_timeout(state, builder.send())
         .await
-        .map_err(|failure| Box::new(ForwardResult::NetworkError(failure, None)))
+        .map_err(|failure| Box::new(ForwardResult::NetworkError(failure, None)))?;
+    if let Some(failure) = unexpected_switch(&response, rec, attempt) {
+        let head = Box::new((response.status(), response.headers().clone()));
+        return Err(Box::new(ForwardResult::NetworkError(failure, Some(head))));
+    }
+    Ok(response)
 }
 
 /// 用同一套规则过滤完整与半截尝试的响应头；不保留逐跳字段，保留重复的端到端字段。
@@ -125,6 +132,7 @@ pub(super) fn attempt_headers(headers: &HeaderMap) -> HeaderMap {
 ///
 /// `rec` 与 `attempt`：请求历史里这个请求的记录，以及这是第几次尝试。响应头一到就记下，
 /// 响应体边收边交一份——中途断开的那次尝试，已经收到的部分也留得下来。
+/// `received` 随读取更新，取消时不必等写盘或保留的体结束才能结算尝试。
 pub(super) async fn gather_response(
     state: &AppState,
     resp: reqwest::Response,
@@ -132,6 +140,7 @@ pub(super) async fn gather_response(
     on_head: Option<tokio::sync::oneshot::Sender<(StatusCode, HeaderMap)>>,
     rec: &crate::history::Recorder,
     attempt: u32,
+    received: &mut u64,
 ) -> ForwardResult {
     let spool_dir = state.spool_dir.as_deref();
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -163,6 +172,7 @@ pub(super) async fn gather_response(
     loop {
         match next_chunk(&mut resp_stream, state, spool.len()).await {
             Ok(Some(chunk)) => {
+                *received += chunk.len() as u64;
                 // 各提前返回路径上 spool 随之 drop，半截磁盘文件由 SpoolPath 删除
                 if spool.len() + chunk.len() as u64 > max_spool_bytes as u64 {
                     return ForwardResult::TooLarge;
@@ -219,6 +229,29 @@ pub(super) async fn send_with_timeout(
         Ok(result) => result.map_err(|e| send_failure(e, state)),
         Err(_) => Err(AttemptFailure::first_byte_timeout(limit)),
     }
+}
+
+/// 代理不向上游发出 Upgrade；101 不是可以提交的响应。仍记录收到的头，但不把它当成
+/// 完整实体交付，也不接管升级后的连接。
+pub(super) fn unexpected_switch(
+    response: &reqwest::Response,
+    rec: &crate::history::Recorder,
+    attempt: u32,
+) -> Option<AttemptFailure> {
+    let status = response.status();
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        return None;
+    }
+    rec.response_head(
+        attempt,
+        status.as_u16(),
+        response
+            .headers()
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_bytes())),
+        None,
+    );
+    Some(AttemptFailure::response(status))
 }
 
 /// 读响应体的下一块，最多等 `timeouts.read_idle_secs`（0 = 不限）：每读到一块就重新计时，

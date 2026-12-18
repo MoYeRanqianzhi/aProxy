@@ -2,12 +2,14 @@
 //! （.crate 源码本地编译）。共享 .crate 获取与解包底座。
 //!
 //! - **binstall 通道**：下载 `.crate` → 读 `[package.metadata.binstall]`
-//!   模板（pkg-url/pkg-fmt，缺省按本仓库资产命名兜底）→ 下载预编译二进制。
+//!   模板（pkg-url/pkg-fmt，缺省按本仓库资产命名兜底）→ 下载预编译二进制并尝试比对 `.sha256`。
 //!   诚实局限（计划定调）：模板大多仍指向 GitHub Releases——国内经常退化
 //!   为 github 链（失败无害，链条继续）；对 skill 不可用（调用方跳过）。
 //! - **cargo 通道**：`.crate` 解包 → `cargo build --release`（用户工具链，
 //!   跟随 ~/.cargo 的 source replacement 镜像）→ 产物提取。skill 文件随
 //!   crate 分发（include 白名单）→ 从解包目录提取。
+
+use super::issue::Issue;
 
 use super::{Artifact, DownloadCtx, Fetched};
 use std::path::Path;
@@ -19,23 +21,27 @@ fn crate_url(version: &str) -> String {
 
 /// 下载并解包 .crate 到 dest_dir（内含 `aproxy-{version}/` 目录）。
 /// 返回解包出的 crate 源码目录。
-async fn fetch_and_unpack_crate(ctx: &DownloadCtx, dest_dir: &Path) -> Result<PathBuf, String> {
-    crate::fsx::create_dir_all(dest_dir).map_err(|e| format!("crate 目录创建失败: {e}"))?;
+async fn fetch_and_unpack_crate(ctx: &DownloadCtx, dest_dir: &Path) -> Result<PathBuf, Issue> {
+    crate::fsx::create_dir_all(dest_dir).map_err(|e| Issue::CrateDir { e: e.to_string() })?;
     let tgz = dest_dir.join("crate.tgz");
     let result = async {
-        super::download_to(&ctx.client, &crate_url(&ctx.version), &tgz).await?;
-        // crates.io checksum：下载 URL 本身即信任锚（官方 CDN）；
-        // .crate 的 sha512 随 API 元数据分发——此处直接以 CDN 内容为准
-        //（与 cargo 工具链同一信任级别）
-        let f = std::fs::File::open(&tgz).map_err(|e| format!("crate 打开失败: {e}"))?;
+        super::download_to(
+            &ctx.client,
+            &crate_url(&ctx.version),
+            &tgz,
+            Artifact::Binary,
+        )
+        .await?;
+        // `.crate` 直接信任官方 CDN 返回的内容，此处没有另查 registry 的摘要。
+        let f = std::fs::File::open(&tgz).map_err(|e| Issue::CrateOpen { e: e.to_string() })?;
         let gz = flate2::read::GzDecoder::new(f);
         let mut archive = tar::Archive::new(gz);
         archive
             .unpack(dest_dir)
-            .map_err(|e| format!("crate 解包失败: {e}"))?;
+            .map_err(|e| Issue::CrateUnpack { e: e.to_string() })?;
         let src = dest_dir.join(format!("aproxy-{}", ctx.version));
         if !src.is_dir() {
-            return Err("crate 解包后未找到源码目录".to_string());
+            return Err(Issue::CrateMissing);
         }
         Ok(src)
     }
@@ -51,16 +57,20 @@ use std::path::PathBuf;
 /// 无模板时按本仓库命名兜底（`aproxy-<target><binary-ext>`，pkg-fmt=bin）。
 /// 模板只描述带界面的默认产物：装无界面版本时一律按本仓库命名取
 /// `aproxy-headless-<target><binary-ext>`。
-pub async fn fetch(ctx: &DownloadCtx, artifact: Artifact, dest: &Path) -> Result<Fetched, String> {
+pub async fn fetch(
+    ctx: &DownloadCtx,
+    artifact: Artifact,
+    dest: &Path,
+) -> Result<Fetched, super::super::InstallFailure> {
     if artifact != Artifact::Binary {
-        return Err("cargo-binstall 通道不支持 skill（该级跳过）".to_string());
+        return Err(Issue::BinstallSkip.into());
     }
     let work = dest.parent().unwrap().join("binstall-work");
     let _ = std::fs::remove_dir_all(&work);
     let src = fetch_and_unpack_crate(ctx, &work).await?;
     let manifest = std::fs::read_to_string(src.join("Cargo.toml.toml"))
         .or_else(|_| std::fs::read_to_string(src.join("Cargo.toml")))
-        .map_err(|e| format!("crate manifest 读取失败: {e}"))?;
+        .map_err(|e| Issue::CrateManifest { e: e.to_string() })?;
     // 模板提取（手写解析避免引 toml 依赖的二次成本——只找 [package.metadata.binstall] 的 pkg-url/pkg-fmt 两键）
     let (pkg_url, _pkg_fmt) = parse_binstall_template(&manifest);
     let binary_ext = if cfg!(windows) { ".exe" } else { "" };
@@ -79,12 +89,12 @@ pub async fn fetch(ctx: &DownloadCtx, artifact: Artifact, dest: &Path) -> Result
             Artifact::Binary.asset_name(ctx.target, ctx.variant, "")
         ),
     };
-    super::download_to(&ctx.client, &url, dest).await?;
-    let sum = crate::install::staging::sha256_hex(dest)?;
+    super::download_to(&ctx.client, &url, dest, Artifact::Binary).await?;
+    let sum = super::optional_sha256(ctx, &url, artifact, dest, "cargo-binstall").await;
     let _ = std::fs::remove_dir_all(&work);
     Ok(Fetched {
         path: dest.to_path_buf(),
-        sha256: sum,
+        sha256: sum?,
         source: "cargo-binstall",
     })
 }
@@ -125,12 +135,12 @@ pub async fn fetch_build(
     ctx: &DownloadCtx,
     artifact: Artifact,
     dest: &Path,
-) -> Result<Fetched, String> {
+) -> Result<Fetched, Issue> {
     match artifact {
         Artifact::Binary => {}
         Artifact::Skills => {
-            // skill 随 crate 分发：从 .crate 提取 .claude/skills/（include 白名单
-            // 打包进 .crate），只转换容器，再与其他来源一样按清单解包。
+            // skill 随 crate 分发：从 include 白名单中的 .agents/skills/ 提取，
+            // 只转换容器，再与其他来源一样按清单解包。
             return fetch_build_skills(ctx, dest).await;
         }
     }
@@ -144,32 +154,40 @@ pub async fn fetch_build(
     let target_buf = target_dir.clone();
     let headless = ctx.variant == crate::install::force::VARIANT_HEADLESS;
     let build = tokio::task::spawn_blocking(move || {
-        let status = std::process::Command::new("cargo")
+        let mut command = std::process::Command::new("cargo");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
+        let status = command
             .args(["build", "--release", "--locked"])
             .args(headless.then_some("--no-default-features"))
             .arg("--manifest-path")
             .arg(src_buf.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", &target_buf)
             .status()
-            .map_err(|e| format!("cargo 不可用（该级需 Rust 工具链）: {e}"))?;
+            .map_err(|e| Issue::CargoMissing { e: e.to_string() })?;
         if !status.success() {
-            return Err("cargo build 失败（编译输出见 stderr）".to_string());
+            return Err(Issue::CargoFailed);
         }
         Ok(())
     })
     .await
-    .map_err(|e| format!("编译任务失败: {e}"))?;
+    .map_err(|e| Issue::Build { e: e.to_string() })?;
     build?;
     if !out_bin.is_file() {
-        return Err(format!("编译产物不存在: {}", out_bin.display()));
+        return Err(Issue::MissingBuild {
+            path: out_bin.display().to_string(),
+        });
     }
-    std::fs::copy(&out_bin, dest).map_err(|e| format!("产物复制失败: {e}"))?;
+    std::fs::copy(&out_bin, dest).map_err(|e| Issue::Copy { e: e.to_string() })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
     }
-    let sum = crate::install::staging::sha256_hex(dest)?;
+    let sum = crate::install::staging::hash_for_install(dest)?;
     Ok(Fetched {
         path: dest.to_path_buf(),
         sha256: sum,
@@ -179,28 +197,64 @@ pub async fn fetch_build(
 
 /// crate 保留原有文档路径，发布包把同一份清单放在它们旁边。只取普通文件，
 /// 不把 tar 里的任意路径或链接展开到磁盘，也不为没有清单的旧版临时签发清单。
-async fn fetch_build_skills(ctx: &DownloadCtx, dest: &Path) -> Result<Fetched, String> {
+async fn fetch_build_skills(ctx: &DownloadCtx, dest: &Path) -> Result<Fetched, Issue> {
     let tgz = dest.with_extension("crate");
-    super::download_to(&ctx.client, &crate_url(&ctx.version), &tgz).await?;
-    let input = std::fs::File::open(tgz).map_err(|e| format!("crate 打开失败：{e}"))?;
-    let out = std::fs::File::create(dest).map_err(|e| format!("zip 创建失败：{e}"))?;
-    crate_skills_zip(input, out, &ctx.version).map_err(|e| format!("crate 文档读取失败：{e}"))?;
+    super::download_to(
+        &ctx.client,
+        &crate_url(&ctx.version),
+        &tgz,
+        Artifact::Skills,
+    )
+    .await?;
+    let input = std::fs::File::open(tgz).map_err(|e| Issue::CrateSkillOpen { e: e.to_string() })?;
+    let out = std::fs::File::create(dest).map_err(|e| Issue::Zip { e: e.to_string() })?;
+    translate_skills(input, out, &ctx.version)
+        .map_err(|e| Issue::Skill(Box::new(crate::install::skills::issue::Issue::from_io(&e))))?;
     Ok(Fetched {
         path: dest.to_path_buf(),
-        sha256: crate::install::staging::sha256_hex(dest)?,
+        sha256: crate::install::staging::hash_for_install(dest)?,
         source: "cargo",
     })
 }
 
-/// 只转换容器，不改清单和文档的字节。从 tar 取原始路径名，不用本机的路径分隔符重拼。
-fn crate_skills_zip(
-    input: impl std::io::Read,
+/// 发布前检查和在线安装使用完全相同的容器转换和解压预算。
+pub(crate) fn translate_skills(
+    input: impl std::io::Read + std::io::Seek,
     out: impl std::io::Write + std::io::Seek,
     version: &str,
 ) -> std::io::Result<()> {
+    crate_skills_zip(input, out, version, super::MAX_SKILL_TAR)
+}
+
+/// 只转换容器，不改清单和文档的字节。从 tar 取原始路径名，不用本机的路径分隔符重拼。
+fn crate_skills_zip(
+    mut input: impl std::io::Read + std::io::Seek,
+    out: impl std::io::Write + std::io::Seek,
+    version: &str,
+    tar_limit: u64,
+) -> std::io::Result<()> {
     use crate::install::skills::manifest::{MAX_FILE, MAX_FILES, MAX_MANIFEST, MAX_TOTAL};
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(input));
-    let prefix = format!("aproxy-{version}/.claude/skills/");
+    use std::io::Read;
+    let current = format!("aproxy-{version}/.agents/skills/");
+    let marker = format!("{current}manifest.json");
+    // 按清单选择一棵文档树，不能混入另一棵树的内容。已经发布的旧 crate 仍用 .claude/skills/。
+    let mut prefix = format!("aproxy-{version}/.claude/skills/");
+    {
+        let mut tar = tar::Archive::new(super::TarBudget(
+            flate2::read::GzDecoder::new(&mut input).take(tar_limit),
+        ));
+        for entry in tar.entries()? {
+            let entry = entry?;
+            if entry.header().entry_type().is_file() && entry.path_bytes() == marker.as_bytes() {
+                prefix = current;
+                break;
+            }
+        }
+    }
+    input.rewind()?;
+    let mut tar = tar::Archive::new(super::TarBudget(
+        flate2::read::GzDecoder::new(input).take(tar_limit),
+    ));
     let mut zip = zip::ZipWriter::new(out);
     let mut total = 0;
     let mut count = 0;
@@ -213,19 +267,23 @@ fn crate_skills_zip(
         let Some(key) = path.strip_prefix(prefix.as_bytes()) else {
             continue;
         };
-        let key =
-            std::str::from_utf8(key).map_err(|_| std::io::Error::other("crate 文档路径无效"))?;
+        let key = std::str::from_utf8(key)
+            .map_err(|_| std::io::Error::other(crate::install::skills::issue::Issue::TarName))?;
         let limit = if key == "manifest.json" {
             MAX_MANIFEST
         } else {
             MAX_FILE
         };
         count += 1;
-        if entry.size() > limit
-            || total + entry.size() > MAX_TOTAL + MAX_MANIFEST
+        // 路径还会进入 ZIP 的两个目录头；约束名字开销，防止转换产物先于校验超限。
+        if key.len() > 1024
+            || entry.size() > limit
+            || entry.size() > MAX_TOTAL + MAX_MANIFEST - total
             || count > MAX_FILES + 1
         {
-            return Err(std::io::Error::other("crate 文档数量或大小超限"));
+            return Err(std::io::Error::other(
+                crate::install::skills::issue::Issue::TarCount,
+            ));
         }
         total += entry.size();
         zip.start_file(
@@ -255,39 +313,61 @@ mod tests {
     #[test]
     fn crate_channel_preserves_the_shipped_manifest_and_bytes() {
         use std::io::{Cursor, Read};
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        for (name, body) in [
-            (".claude/skills/manifest.json", &b"original manifest"[..]),
-            (".claude/skills/s/SKILL.md", &b"text\r\n"[..]),
-            (".claude/skills-old/s/SKILL.md", b"skip"),
-            ("src/lib.rs", b"skip"),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(0o644);
-            h.set_size(body.len() as u64);
-            h.set_cksum();
-            tar.append_data(&mut h, format!("aproxy-1.0.0/{name}"), body)
-                .unwrap();
-        }
-        let data = tar.into_inner().unwrap().finish().unwrap();
-        let mut zip = Cursor::new(Vec::new());
-        crate_skills_zip(data.as_slice(), &mut zip, "1.0.0").unwrap();
-        let mut archive = zip::ZipArchive::new(zip).unwrap();
-        assert_eq!(archive.len(), 2);
-        for (key, want) in [
-            ("manifest.json", "original manifest"),
-            ("s/SKILL.md", "text\r\n"),
-        ] {
-            let mut s = String::new();
-            archive
-                .by_name(key)
-                .unwrap()
-                .read_to_string(&mut s)
-                .unwrap();
-            assert_eq!(s, want);
+        for (prefix, other) in [(".agents", ".claude"), (".claude", ".agents")] {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let mut files: Vec<(String, &[u8])> = vec![
+                (format!("{other}/skills/extra/SKILL.md"), b"skip"),
+                (
+                    format!("{prefix}/skills/manifest.json"),
+                    b"original manifest",
+                ),
+                (format!("{prefix}/skills/s/SKILL.md"), b"text\r\n"),
+                (format!("{prefix}/skills-old/s/SKILL.md"), b"skip"),
+                ("src/lib.rs".into(), b"skip"),
+            ];
+            if prefix == ".agents" {
+                files.insert(0, (".claude/skills/manifest.json".into(), b"skip"));
+            }
+            for (name, body) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_mode(0o644);
+                h.set_size(body.len() as u64);
+                h.set_cksum();
+                tar.append_data(&mut h, format!("aproxy-1.0.0/{name}"), body)
+                    .unwrap();
+            }
+            let data = tar.into_inner().unwrap().finish().unwrap();
+            let mut zip = Cursor::new(Vec::new());
+            // 即使已读到清单，无关源码和 tar 填充也受整包限额约束。
+            let err = crate_skills_zip(
+                Cursor::new(&data),
+                Cursor::new(Vec::new()),
+                "1.0.0",
+                3 * 1024,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("uncompressed documentation tar exceeds the size limit")
+            );
+            translate_skills(Cursor::new(&data), &mut zip, "1.0.0").unwrap();
+            let mut archive = zip::ZipArchive::new(zip).unwrap();
+            assert_eq!(archive.len(), 2);
+            for (key, want) in [
+                ("manifest.json", "original manifest"),
+                ("s/SKILL.md", "text\r\n"),
+            ] {
+                let mut s = String::new();
+                archive
+                    .by_name(key)
+                    .unwrap()
+                    .read_to_string(&mut s)
+                    .unwrap();
+                assert_eq!(s, want);
+            }
         }
     }
 

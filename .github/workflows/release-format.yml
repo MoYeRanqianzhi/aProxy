@@ -43,15 +43,15 @@ jobs:
     # 防止 format 发布带着 aproxy 的破损中间态）。--workspace 不可省：根目录
     # 是 aproxy 包，不带它时 clippy 与测试只覆盖 aproxy，aproxy-format 与
     # aproxy-envelope 自己的测试一项都不跑（理由见 Cargo.toml [workspace] 注释）。
-    # windows 与 ubuntu 都全绿才进入构建；macOS 已知红、支持未完成，不进门禁。
+    # windows、ubuntu 与 macOS 都全绿才进入构建：三个平台都在支持范围内，任何一个红都挡住发布。
     # 按无界面的 headless 变体验证（--exclude aproxy-desktop --no-default-features）：
     # format 与桌面界面无关，带界面的变体要先构建前端、Linux 上还要 WebKitGTK 开发包，
     # 它由 ci.yml 与主线 release.yml 的门禁负责；本线的构建只编 -p aproxy-format，碰不到它。
     name: test-format (${{ matrix.os }})
     strategy:
-      fail-fast: false # 两个平台各自跑完，一次看到全部失败面
+      fail-fast: false # 各平台各自跑完，一次看到全部失败面
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -194,8 +194,7 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo zigbuild --release --locked --target "${{ matrix.target }}.${GNU_GLIBC_FLOOR}" -p aproxy-format
       # glibc 断言与主线共用 .github/scripts/assert-glibc-floor.sh（原理见那里的注释）。
-      # aproxy-format 没有 --version：不带参数运行会打印用法并以 1 退出，能看到用法文字
-      # 就说明加载器已正常装载产物。
+      # 帮助会按系统语言本地化。检查成功退出与角色、工具名，不依赖 runner 的语言。
       - name: Assert glibc floor
         if: matrix.zigbuild
         shell: bash
@@ -204,9 +203,9 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/assert-glibc-floor.sh "$BIN" "$GNU_GLIBC_FLOOR"
-          out=$("$BIN" 2>&1 < /dev/null || true)
+          out=$("$BIN" --help < /dev/null)
           case "$out" in
-            *用法*) echo "试跑通过：$out" ;;
+            *'aproxy-format <convert|keys|route|policy|adaptive|rewrite|heartbeat|init|check|try|translate>'*) echo "试跑通过：$out" ;;
             *) echo "::error::$BIN 试跑失败：$out"; exit 1 ;;
           esac
       - name: Stage asset
@@ -238,13 +237,16 @@ jobs:
         run: |
           cd artifacts
           {
-            echo "## aproxy-format（官方示例 format 程序）"
+            echo '## aproxy-format：aProxy 0.2.x 的官方角色与离线工具'
             echo ""
-            echo "aProxy 外部转换器（\`request_transform\`/\`response_transform\`）的官方示例：协议转换（OpenAI ↔ Anthropic 等）、apikey 轮换/加权轮换、多模型多渠道聚合。用法见随 aProxy 分发的 aproxy-format skill。"
+            echo '使用协议 1，每个 `[[format]]` 条目选一个角色：`convert`（含流式转换）、`keys`、`route`、`policy`、`adaptive`、`rewrite`、`heartbeat`。用 `init` 生成配置，`check` 校验，`try` 本地试跑，`translate` 单次转换。'
+            echo ''
+            docs="https://github.com/MoYeRanqianzhi/aProxy/blob/$GITHUB_REF_NAME/.agents/skills/aproxy-format/references"
+            echo '**从 0.1.x 迁移**：原来的 `run` 与旧信封不再适用，不能只替换二进制。请按[迁移指南]'"($docs/0.1.x-to-0.2.x/moving.md)拆分配置。"
             echo ""
-            echo "- **下载**：按平台选 \`aproxy-format-<target>[-v3]\`，建议落 \`~/.aproxy/bin/aproxy-format\`"
-            echo "- **npm**：\`npm install -g @meowo/aproxy-format\`（含全平台预编译包，装后直接在 PATH）"
-            echo "- **版本独立于 aProxy 主程序**：示例程序，稳定后几乎不更新（更多功能直接让 agent 写 format）"
+            echo '- **独立安装**：`aproxy install` 不会安装或升级它。下载对应平台的文件，核对 SHA256，放到 `~/.aproxy/bin/aproxy-format`（Windows 加 `.exe`，Unix 需 `chmod +x`）。不确定 CPU 是否支持 v3 时选普通版。'
+            echo '- **其他渠道**：`cargo install aproxy-format --locked` 或 `npm install -g @meowo/aproxy-format`。Windows 的 npm `.cmd` 不能作为 `command`，请使用 `.exe`。'
+            echo '- **验证**：`aproxy-format keys --help`。详见[配置示例]'"($docs/latest/examples.md)。"
             echo ""
             echo "## SHA256"
             echo ""
@@ -261,7 +263,8 @@ jobs:
         with:
           files: artifacts/*
           body_path: release_body.md
-          generate_release_notes: true
+          # 主程序有独立的 tag 线；自动比较会把主程序的改动混入本次发布。
+          generate_release_notes: false
           # 预发布判定与 release.yml 的同名输入、npm/build-and-publish.sh 的
           # npm_dist_tag() 是同一条规则（含 -alpha/-beta/-rc 即预发布），改动须同步
           prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}

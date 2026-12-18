@@ -43,12 +43,12 @@ pub enum StopFailure {
     GenerationChanged,
     /// 停止请求已送达，但在时限内没有退出：进程可能还在
     StillRunning,
-    /// 停止请求发不出去，而进程还在（不应答控制通道）。`error` 是 IPC 的错误文字
-    Unresponsive { error: String },
+    /// 停止请求发不出去，而进程还在（不应答控制通道）。保留 IPC 的原因与参数，由最终读者选语言
+    Unresponsive { error: daemon::IpcError },
     /// 强制终止失败（身份核验不过、无权限）。恢复记录已放回，实例照旧受崩溃恢复保护；
     /// 放回失败时 `restore_error` 带着原因
     ForceFailed {
-        error: String,
+        error: crate::process::TerminationError,
         restore_error: Option<String>,
     },
 }
@@ -82,23 +82,82 @@ pub async fn stop_with_intent(
     mode: StopMode,
     intent: Intent,
 ) -> Result<Stopped, StopFailure> {
+    stop_in(
+        &aproxy_ipc::home::home(),
+        info,
+        mode,
+        intent,
+        Authority::Cli,
+    )
+    .await
+}
+
+/// 来自桌面的选择可能早已过期；控制请求核验的是即将发送请求的连接，而非页面传来的端口。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    /// 沿用命令行的目标选择、确认与强制语义。
+    Cli,
+    /// 对窗口上一次观察到的实例，执行前再次核验代际与控制连接。
+    Observed,
+}
+
+/// 只在指定 home 执行停止或重启的停机阶段，保留调用者对期望状态的原有语义。
+pub async fn stop_in(
+    home: &std::path::Path,
+    info: &InstanceRecord,
+    mode: StopMode,
+    intent: Intent,
+    authority: Authority,
+) -> Result<Stopped, StopFailure> {
+    stop_and_observe_in(home, info, mode, intent, authority)
+        .await
+        .map(|(stopped, _)| stopped)
+}
+
+/// 等旧实例停止时，只有已送达的重启请求才可能同时看到接管者。把它与停机结果一起
+/// 返回，避免丢掉已经确认的对端身份后，又凭端口认领别的实例或重复启动。
+pub(super) async fn stop_and_observe_in(
+    home: &std::path::Path,
+    info: &InstanceRecord,
+    mode: StopMode,
+    intent: Intent,
+    authority: Authority,
+) -> Result<(Stopped, Option<Box<daemon::InstanceStatus>>), StopFailure> {
     let port = daemon::port_of(&info.listen_addr).to_string();
-    let run_dir = daemon::run_dir();
+    let run_dir = home.join("run");
     match mode {
         StopMode::Graceful => {
             let sent = if intent == Intent::Restart {
                 match daemon::ipc_ping_in(&run_dir, &port).await {
-                    Ok(live) if live.instance.instance_id != info.instance_id => {
+                    Ok(live)
+                        if live.instance.instance_id != info.instance_id
+                            || (authority == Authority::Observed
+                                && (live.instance.pid != info.pid
+                                    || live.instance.start != info.start)) =>
+                    {
                         return Err(StopFailure::GenerationChanged);
                     }
-                    Ok(live) => shutdown_for_restart(&run_dir, &port, &live).await,
+                    Ok(live) => shutdown_for_restart(&run_dir, &port, &live, authority).await,
                     Err(e) => Err(e),
                 }
+            } else if authority == Authority::Observed {
+                aproxy_ipc::client::shutdown_for_run_in(&run_dir, &port, info, false).await
             } else {
                 daemon::ipc_request_in(&run_dir, &port, daemon::IpcOp::STOP)
                     .await
                     .map(|_| ())
             };
+            if authority == Authority::Observed {
+                match &sent {
+                    Err(daemon::IpcError::RunChanged) => {
+                        return Err(StopFailure::GenerationChanged);
+                    }
+                    Err(e) => {
+                        return Err(StopFailure::Unresponsive { error: e.clone() });
+                    }
+                    Ok(()) => {}
+                }
+            }
             settle_graceful(info, &run_dir, &port, intent, sent).await
         }
         // 强制终止之后进程不在、期望状态记录还在，正是「崩溃」的样子：看护者收到死亡事件
@@ -106,8 +165,20 @@ pub async fn stop_with_intent(
         // 删掉记录——看护者被死亡事件即时唤醒，终止之后再删必然与它赛跑。终止失败（身份
         // 核验不过、无权限）时原样放回，实例照旧受崩溃恢复保护。
         // restart 的强制终止不删：调用方接着用这份记录拉起新实例；看护者抢先拉起的话，
-        // 两边拉的是同一份规格，由调用方按「端口已被同一配置的实例占着」收敛。
+        // 由重启方核验接管者是否按原规格就绪。
         StopMode::Force => {
+            if authority == Authority::Observed {
+                match daemon::ipc_probe_in(&run_dir, &port).await {
+                    Err(daemon::IpcError::Unreachable(_) | daemon::IpcError::Transient(_)) => {}
+                    _ => return Err(StopFailure::GenerationChanged),
+                }
+                if !daemon::read_instance_file_in(&run_dir, &port).is_some_and(|r| {
+                    r.instance_id == info.instance_id && r.pid == info.pid && r.start == info.start
+                }) || record_identity(info.pid, &info.start) != RecordIdentity::Alive
+                {
+                    return Err(StopFailure::GenerationChanged);
+                }
+            }
             let saved = match intent {
                 Intent::Stop => {
                     let saved = crate::spec::read_restore_in(&run_dir, &port).ok().flatten();
@@ -119,15 +190,31 @@ pub async fn stop_with_intent(
             match daemon::force_terminate(info) {
                 Ok(()) => {
                     // 实例来不及自清的运行期文件（实例记录、socket、心跳）代它收掉
-                    daemon::remove_registry_files(&info.listen_addr);
-                    Ok(Stopped::Forced)
+                    if authority == Authority::Cli {
+                        daemon::remove_stopped_files_in(&run_dir, &port);
+                    } else if daemon::read_instance_file_in(&run_dir, &port).is_some_and(|r| {
+                        r.pid == info.pid
+                            && r.start == info.start
+                            && r.instance_id == info.instance_id
+                    }) {
+                        // Unix 端点可能已绑定给尚未发布记录的后继；让下次 bind 自行回收残留 socket。
+                        let _ =
+                            std::fs::remove_file(daemon::instance_file_path_in(&run_dir, &port));
+                        crate::watchdog::remove_heartbeat_file(&run_dir, &port);
+                    }
+                    Ok((Stopped::Forced, None))
                 }
                 Err(error) => {
-                    let restore_error = saved.and_then(|entry| {
-                        crate::spec::write_restore_in(&run_dir, &port, &entry.spec)
-                            .err()
-                            .map(|e| e.to_string())
-                    });
+                    let restore_error = saved
+                        .filter(|_| {
+                            authority == Authority::Cli
+                                || matches!(crate::spec::read_restore_in(&run_dir, &port), Ok(None))
+                        })
+                        .and_then(|entry| {
+                            crate::spec::write_restore_in(&run_dir, &port, &entry.spec)
+                                .err()
+                                .map(|e| e.to_string())
+                        });
                     Err(StopFailure::ForceFailed {
                         error,
                         restore_error,
@@ -146,13 +233,14 @@ async fn settle_graceful(
     port: &str,
     intent: Intent,
     sent: Result<(), daemon::IpcError>,
-) -> Result<Stopped, StopFailure> {
+) -> Result<(Stopped, Option<Box<daemon::InstanceStatus>>), StopFailure> {
     match sent {
         Ok(()) => {
-            if daemon::wait_until_gone(port, GRACEFUL_WAIT).await {
-                Ok(Stopped::Graceful)
-            } else {
-                Err(StopFailure::StillRunning)
+            let restarting = (intent == Intent::Restart).then_some(info);
+            match daemon::wait_for_shutdown_in(run_dir, port, GRACEFUL_WAIT, restarting).await {
+                daemon::ShutdownWait::Gone => Ok((Stopped::Graceful, None)),
+                daemon::ShutdownWait::Replaced(live) => Ok((Stopped::Graceful, Some(live))),
+                daemon::ShutdownWait::TimedOut => Err(StopFailure::StillRunning),
             }
         }
         Err(e) => match record_identity(info.pid, &info.start) {
@@ -161,11 +249,9 @@ async fn settle_graceful(
                 if intent == Intent::Stop {
                     crate::spec::remove_restore_in(run_dir, port);
                 }
-                Ok(Stopped::AlreadyGone)
+                Ok((Stopped::AlreadyGone, None))
             }
-            RecordIdentity::Alive => Err(StopFailure::Unresponsive {
-                error: e.to_string(),
-            }),
+            RecordIdentity::Alive => Err(StopFailure::Unresponsive { error: e }),
         },
     }
 }
@@ -215,7 +301,7 @@ pub async fn stop_if_idle(info: &InstanceRecord, idle_secs: u64) -> Result<IdleS
     };
     settle_graceful(info, &run_dir, &port, Intent::Stop, sent)
         .await
-        .map(IdleStop::Stopped)
+        .map(|(stopped, _)| IdleStop::Stopped(stopped))
 }
 
 /// 发 shutdown。要留着期望状态记录（[`Intent::Restart`]）时先看实例认不认 `keep_restore`：
@@ -225,23 +311,39 @@ async fn shutdown_for_restart(
     run_dir: &std::path::Path,
     port: &str,
     live: &daemon::InstanceStatus,
+    authority: Authority,
 ) -> Result<(), daemon::IpcError> {
+    let send = |keep_restore| async move {
+        if authority == Authority::Observed {
+            aproxy_ipc::client::shutdown_for_run_in(run_dir, port, &live.instance, keep_restore)
+                .await
+        } else {
+            let op = if keep_restore {
+                daemon::IpcOp::STOP_KEEPING_RESTORE
+            } else {
+                daemon::IpcOp::STOP
+            };
+            daemon::ipc_request_in(run_dir, port, op).await.map(|_| ())
+        }
+    };
     if live
         .features
         .iter()
         .any(|f| f == daemon::FEATURE_SHUTDOWN_KEEP_RESTORE)
     {
-        return daemon::ipc_request_in(run_dir, port, daemon::IpcOp::STOP_KEEPING_RESTORE)
-            .await
-            .map(|_| ());
+        return send(true).await;
     }
     let saved = crate::spec::read_restore_in(run_dir, port).ok().flatten();
-    daemon::ipc_request_in(run_dir, port, daemon::IpcOp::STOP).await?;
+    send(false).await?;
     if let Some(entry) = saved {
         // 旧实例在应答之前就删了记录；它退出之前写回会被它的退出清理再删一次，所以等
         // 端点消失再写。等不到也写：记录在总比不在安全
-        daemon::wait_until_gone(port, GRACEFUL_WAIT).await;
-        let _ = crate::spec::write_restore_in(run_dir, port, &entry.spec);
+        daemon::wait_until_gone_in(run_dir, port, GRACEFUL_WAIT).await;
+        if authority == Authority::Cli
+            || matches!(crate::spec::read_restore_in(run_dir, port), Ok(None))
+        {
+            let _ = crate::spec::write_restore_in(run_dir, port, &entry.spec);
+        }
     }
     Ok(())
 }
@@ -250,13 +352,52 @@ async fn shutdown_for_restart(
 /// 或看护者关着），删掉记录，restore 与看护者就不再拉它。返回是否删了记录。
 /// 端口上还有实例进程（包括不应答的）时不动：那要先把进程停下。
 pub async fn forget_stopped_port(port: &str) -> bool {
-    let run_dir = daemon::run_dir();
-    if aproxy_ipc::registry::port_has_instance_in(&run_dir, port).await {
-        return false;
+    forget_port_in(&daemon::run_dir(), port, None).await == Forget::Removed
+}
+
+/// 端口的期望记录不同于正在运行的进程；核验之后只删除前者。
+#[derive(PartialEq, Eq)]
+pub enum Forget {
+    /// 已删除选中的期望记录。
+    Removed,
+    /// 已经没有记录。
+    Absent,
+    /// 端口已有实例、期望被替换、或无法确认所有权。
+    Changed,
+    /// 仍是选中的记录，但操作系统拒绝删除。
+    Failed,
+}
+
+/// 带上观察时的整份记录可拒绝删除后继实例的期望；CLI 直接按端口操作则不给前置条件。
+pub async fn forget_port_in(
+    run_dir: &std::path::Path,
+    port: &str,
+    expected: Option<&crate::spec::RestoreEntry>,
+) -> Forget {
+    if aproxy_ipc::registry::port_has_instance_in(run_dir, port).await {
+        return Forget::Changed;
     }
-    let had = crate::spec::restore_path_in(&run_dir, port).is_file();
-    crate::spec::remove_restore_in(&run_dir, port);
-    had
+    if !run_dir.exists() {
+        return Forget::Absent;
+    }
+    let Ok(_lock) = crate::spec::restore_lock(run_dir) else {
+        return Forget::Failed;
+    };
+    if let Some(expected) = expected {
+        match crate::spec::read_restore_in(run_dir, port) {
+            Ok(Some(e)) if &e == expected => {}
+            Ok(None) => return Forget::Absent,
+            _ => return Forget::Changed,
+        }
+    }
+    let path = crate::spec::restore_path_in(run_dir, port);
+    let existed = path.is_file();
+    match std::fs::remove_file(path) {
+        Ok(()) => Forget::Removed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Forget::Absent,
+        Err(_) if expected.is_none() && existed => Forget::Removed,
+        Err(_) => Forget::Failed,
+    }
 }
 
 /// stop 一个按配置文件（别名或路径）指定、已经不在运行的目标：删掉规格指向这个配置文件、

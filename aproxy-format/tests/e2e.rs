@@ -4,6 +4,23 @@ use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
+// 协议角色崩溃时可能来不及写出一帧；把系统状态留在测试日志而不是子进程的协议流。
+fn log_exit(status: std::process::ExitStatus) {
+    match status.code() {
+        Some(code) if cfg!(windows) && code < 0 => {
+            eprintln!("abnormal termination: 0x{:08X}", code as u32)
+        }
+        Some(code) => eprintln!("exit status: 0x{:08X}", code as u32),
+        None => eprintln!("abnormal termination: {status}"),
+    }
+}
+/// 离线工具与协议角色都从相同的英语环境启动，不继承测试机的界面语言。
+fn format_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aproxy-format"));
+    cmd.env("APROXY_LANG", "en");
+    cmd
+}
+
 /// 持久进程，按流水号来回交换一行。
 struct Worker {
     /// 测试创建的子进程，结束时先关闭 stdin 再等待退出。
@@ -20,7 +37,7 @@ struct Worker {
 impl Worker {
     /// 启动编译出来的角色程序，给两个虚构的 key，不依赖父进程的密钥。
     fn new(args: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aproxy-format"));
+        let mut cmd = format_command();
         cmd.args(args);
         Self::connect(cmd, args[0], false, None)
     }
@@ -74,7 +91,7 @@ impl Drop for Worker {
     /// 关闭管道是正常退出，不用按进程名结束任何后台程序。
     fn drop(&mut self) {
         drop(self.input.take());
-        let _ = self.child.wait();
+        let _ = self.child.wait().inspect(|status| log_exit(*status));
     }
 }
 /// 只在测试二进制显式选中时运行；单调时间与日期固定，不给正式命令引入环境开关。
@@ -296,6 +313,7 @@ fn sticky_key_negotiation_and_exhausted_pool_retry() {
     let file = dir.path().join("keys.toml");
     std::fs::write(&file,"sticky=true\n[[pool]]\norigin='https://relay.test'\nheader='x-api-key'\nkeys=[{id='one',env='FORMAT_A'},{id='two',env='FORMAT_B'}]").unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env("APROXY_LANG", "en");
     command
         .args(["--exact", "frozen_key_worker", "--ignored", "--nocapture"])
         .env("FORMAT_SAMPLE_CONFIG", &file);
@@ -483,17 +501,19 @@ fn invalid_role_configuration_does_not_echo_secrets() {
         "[[pool]]\norigin='https://x.test'\nheader='authorization'\nkeys=[{id='x',env='FORMAT_A',weight=0}]",
     ] {
         std::fs::write(&f, toml).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let out = format_command()
             .args(["keys", "--config", f.to_str().unwrap()])
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(!out.status.success() && out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("fixture-private"));
     }
     assert!(
-        !Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        !format_command()
             .arg("run")
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap()
             .status
             .success()
@@ -552,7 +572,7 @@ fn role_hello_declares_exact_stages_and_body_grades() {
 /// translate 的输入没有 hello 或 seq，只转换一个 JSON 请求后在 EOF 退出。
 #[test]
 fn translate_is_a_one_off_request_converter() {
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+    let mut worker = format_command()
         .args([
             "translate",
             "--from",
@@ -570,7 +590,10 @@ fn translate_is_a_one_off_request_converter() {
         .unwrap()
         .write_all("\u{a0}{\"model\":\"m\",\"input\":\"hello\"}\u{2003}".as_bytes())
         .unwrap();
-    let out = worker.wait_with_output().unwrap();
+    let out = worker
+        .wait_with_output()
+        .inspect(|out| log_exit(out.status))
+        .unwrap();
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["messages"].is_array() && v.get("seq").is_none());
@@ -778,9 +801,10 @@ fn heartbeat_matches_only_explicit_client_paths() {
         p.replace("'anthropic_messages'", "'openai_responses'"),
     ] {
         std::fs::write(&path, invalid).unwrap();
-        let r = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let r = format_command()
             .args(args)
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(!r.status.success() && r.stdout.is_empty());
     }
@@ -830,14 +854,15 @@ fn credential_slots_require_history_protected_names() {
         ),
     ] {
         std::fs::write(&file, toml).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let out = format_command()
             .args([role, "--config", file.to_str().unwrap()])
             .env("FORMAT_A", "fixture-private")
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(
-            !out.status.success() && out.stdout.is_empty() && error.contains("脱敏"),
+            !out.status.success() && out.stdout.is_empty() && error.contains("redacted"),
             "{role}: {error}"
         );
         assert!(!error.contains("fixture-private"));
@@ -870,11 +895,40 @@ fn config_diagnostic_names_the_field_not_the_value() {
         ("route", "[aliases]\nurl=123", "aliases"),
     ] {
         std::fs::write(&f, text).unwrap();
-        let r = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
-            .args([role, "--config"])
-            .arg(&f)
-            .output()
-            .unwrap();
+        let run = |lang, tool| {
+            let mut command = format_command();
+            command
+                .env("APROXY_HOME", d.path())
+                .env("APROXY_LANG", lang);
+            if tool {
+                command.arg("check");
+            }
+            command
+                .args([role, "--config"])
+                .arg(&f)
+                .output()
+                .inspect(|out| log_exit(out.status))
+                .unwrap()
+        };
+        let r = run("en", false);
+        let zh_worker = run("zh-CN", false);
+        assert_eq!(
+            (r.status, &r.stdout, &r.stderr),
+            (zh_worker.status, &zh_worker.stdout, &zh_worker.stderr)
+        );
+        for (lang, prefix) in [
+            ("en", "Invalid role configuration field: "),
+            ("zh-CN", "角色配置字段无效："),
+        ] {
+            let checked = run(lang, true);
+            assert!(!checked.status.success() && checked.stdout.is_empty());
+            let diagnostic = String::from_utf8(checked.stderr).unwrap();
+            assert!(
+                diagnostic.contains(&format!("{prefix}{key}"))
+                    && !diagnostic.contains("private-fixture"),
+                "{diagnostic}"
+            );
+        }
         let err = String::from_utf8(r.stderr).unwrap();
         assert!(
             !r.status.success()
@@ -930,16 +984,17 @@ fn managed_header_slots_fail_before_hello() {
         ),
     ] {
         std::fs::write(&file, text).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let out = format_command()
             .args([role, "--config"])
             .arg(&file)
             .env("KEY", "private-fixture")
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(!out.status.success() && out.stdout.is_empty());
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(
-            err.contains("代理管理") && !err.contains("private-fixture"),
+            err.contains("proxy-managed") && !err.contains("private-fixture"),
             "{err}"
         );
     }
@@ -1097,10 +1152,11 @@ fn oversized_role_state_is_refused_during_configuration() {
         ),
     ] {
         std::fs::write(&file, txt).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let out = format_command()
             .args([role, "--config", file.to_str().unwrap()])
             .env("FORMAT_A", "test")
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("64 KiB"),
@@ -1117,14 +1173,14 @@ fn key_pool_rejects_unusable_environment_values_before_hello() {
     let file = dir.path().join("keys.toml");
     std::fs::write(&file,"[[pool]]\norigin='https://a.test'\nheader='authorization'\nkeys=[{id='a',env='FORMAT_A'},{id='b',env='FORMAT_B'}]").unwrap();
     for invalid in [None, Some(""), Some("private\r\nvalue"), Some("privateé")] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aproxy-format"));
+        let mut cmd = format_command();
         cmd.args(["keys", "--config", file.to_str().unwrap()])
             .env("FORMAT_A", "first-private")
             .env_remove("FORMAT_B");
         if let Some(v) = invalid {
             cmd.env("FORMAT_B", v);
         }
-        let out = cmd.output().unwrap();
+        let out = cmd.output().inspect(|out| log_exit(out.status)).unwrap();
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(
             !out.status.success()
@@ -1344,7 +1400,7 @@ fn codec_errors_have_one_typed_ending_even_on_abort() {
 /// 有签名的推理会出现在摘要和封装载荷中；协商上限包括真实响应头、序号和换行。
 #[test]
 fn buffered_replies_fit_the_negotiated_line() {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aproxy-format"));
+    let mut cmd = format_command();
     cmd.args([
         "convert",
         "--from",
@@ -2193,9 +2249,10 @@ fn rewrite_refuses_secret_assignments_but_can_remove_them() {
             format!("set_headers={{'{header}'='private-fixture'}}"),
         )
         .unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let result = format_command()
             .args(["rewrite", "--config", path.to_str().unwrap()])
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         let diagnostic = String::from_utf8(result.stderr).unwrap();
         assert!(
@@ -2215,26 +2272,27 @@ fn rewrite_refuses_secret_assignments_but_can_remove_them() {
 #[test]
 fn tools_try_runs_the_sample_chain_without_exposing_the_sample() {
     let d = tempfile::tempdir().unwrap();
-    let binary = env!("CARGO_BIN_EXE_aproxy-format");
-    let init = Command::new(binary)
+    let init = format_command()
         .args(["init", "adaptive-relay", "--output"])
         .arg(d.path())
         .output()
+        .inspect(|out| log_exit(out.status))
         .unwrap();
     assert!(init.status.success(), "{init:?}");
     let config = d.path().join("config.toml");
     let sample = d.path().join("request.json");
-    let check = Command::new(binary)
+    let check = format_command()
         .arg("check")
         .arg(&config)
         .output()
+        .inspect(|out| log_exit(out.status))
         .unwrap();
     assert!(check.status.success(), "{check:?}");
     let token = "private-fixture-392";
     let corpus: Value = serde_json::from_str(include_str!("fixtures/protocols.json")).unwrap();
     let request = json!({"path":format!("/v1/messages?auth={token}"),"headers":{"authorization":token},"body":{"model":"m","messages":[{"role":"user","content":token}],"max_tokens":8},"attempts":[{"status":503,"headers":{"retry-after":"0"}},{"status":200,"headers":{"content-type":"application/json"},"body":corpus["openai_chat"]["response"]}]});
     std::fs::write(&sample, request.to_string()).unwrap();
-    let result = Command::new(binary)
+    let result = format_command()
         .arg("try")
         .arg(&config)
         .arg("--request")
@@ -2242,6 +2300,7 @@ fn tools_try_runs_the_sample_chain_without_exposing_the_sample() {
         .env("RELAY_KEY_A", token)
         .env("RELAY_KEY_B", token)
         .output()
+        .inspect(|out| log_exit(out.status))
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let text = String::from_utf8(result.stdout).unwrap();
@@ -2289,28 +2348,30 @@ fn dry_run_external_execution_requires_opt_in_and_discloses_the_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let fixture = root.join(format!("sample-peer{}", std::env::consts::EXE_SUFFIX));
-    let binary = env!("CARGO_BIN_EXE_aproxy-format");
-    std::fs::copy(binary, &fixture).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_aproxy-format"), &fixture).unwrap();
     let marker = root.join("observed");
     let file = root.join("config.toml");
     let sample = root.join("s.json");
     std::fs::write(&sample, r#"{"path":"/","body":"private-fixture"}"#).unwrap();
     std::fs::write(&file,format!("base_url='https://relay.test'\n[[format]]\nname='peer'\ncommand={}\nargs=['init','key-rotation','--output',{}]\nstages=['request']\nrequired=false",json!(fixture),json!(marker))).unwrap();
     for allow in [false, true] {
-        let mut cmd = Command::new(binary);
+        let mut cmd = format_command();
         cmd.arg("try").arg(&file).arg("--request").arg(&sample);
         if allow {
             cmd.arg("--allow-external");
         }
-        let out = cmd.output().unwrap();
+        let out = cmd.output().inspect(|out| log_exit(out.status)).unwrap();
         assert_eq!(marker.join("config.toml").exists(), allow, "{out:?}");
         assert_eq!(out.status.success(), !allow, "{out:?}");
         let err = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(err.contains("外部程序会收到样例和环境变量"), allow);
+        assert_eq!(
+            err.contains("External programs receive the sample and environment variables"),
+            allow
+        );
         let text = String::from_utf8(out.stdout).unwrap();
         assert_eq!(text.contains("skipped"), !allow);
         if allow {
-            assert!(err.contains("握手不兼容"));
+            assert!(err.contains("Incompatible dry-run handshake"));
         }
         assert!(!text.contains("private-fixture") && !err.contains("private-fixture"));
     }
@@ -2319,9 +2380,10 @@ fn dry_run_external_execution_requires_opt_in_and_discloses_the_boundary() {
 /// 帮助模式不消费标准输入，不与协议 hello 混用，并指出独立转换与链中角色的区别。
 #[test]
 fn translate_help_distinguishes_single_requests_from_chain_roles() {
-    let run = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+    let run = format_command()
         .args(["translate", "--help"])
         .output()
+        .inspect(|out| log_exit(out.status))
         .unwrap();
     assert!(run.status.success() && run.stderr.is_empty());
     let help = String::from_utf8(run.stdout).unwrap();
@@ -2329,7 +2391,7 @@ fn translate_help_distinguishes_single_requests_from_chain_roles() {
         "--from",
         "--to",
         "openai_responses",
-        "标准输入",
+        "stdin",
         "convert",
         "check",
         "try",
@@ -2357,9 +2419,10 @@ fn offline_files_are_bounded_before_parsing() {
         vec!["check", p],
         vec!["try", p, "--request", sample.to_str().unwrap()],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        let out = format_command()
             .args(&args)
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(!out.status.success(), "{args:?}: {out:?}");
     }
@@ -2369,31 +2432,32 @@ fn offline_files_are_bounded_before_parsing() {
 #[test]
 fn check_lists_only_structural_guarantees_and_credential_names() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = env!("CARGO_BIN_EXE_aproxy-format");
     assert!(
-        Command::new(exe)
+        format_command()
             .args(["init", "key-rotation", "--output"])
             .arg(dir.path())
             .status()
+            .inspect(|status| log_exit(*status))
             .unwrap()
             .success()
     );
     for args in [vec!["config.toml"], vec!["keys", "--config", "keys.toml"]] {
-        let out = Command::new(exe)
+        let out = format_command()
             .current_dir(dir.path())
             .arg("check")
             .args(&args)
             .env("RELAY_KEY_A", "private\nvalue")
             .env_remove("RELAY_KEY_B")
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
-        for word in ["没有检查", "RELAY_KEY_A、RELAY_KEY_B"] {
+        for word in ["Not checked", "RELAY_KEY_A, RELAY_KEY_B"] {
             assert!(text.contains(word), "{text}");
         }
         if args.len() == 1 {
-            assert!(text.contains("1 个程序") && text.contains("aproxy doctor"));
+            assert!(text.contains("1 program)") && text.contains("aproxy doctor"));
         }
         assert!(!text.contains("private"));
     }
@@ -2412,7 +2476,7 @@ fn tools_resolve_role_configs_from_the_selected_home() {
     std::fs::write(&sample, r#"{"path":"/","body":{}}"#).unwrap();
     for name in ["check", "try"] {
         for explicit in [false, true] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_aproxy-format"));
+            let mut cmd = format_command();
             cmd.arg(name).arg(&proxy);
             if explicit {
                 cmd.arg("--home").arg(&home);
@@ -2420,11 +2484,11 @@ fn tools_resolve_role_configs_from_the_selected_home() {
             if name == "try" {
                 cmd.arg("--request").arg(&sample);
             }
-            let out = cmd.output().unwrap();
+            let out = cmd.output().inspect(|out| log_exit(out.status)).unwrap();
             assert_eq!(out.status.success(), explicit, "{out:?}");
             assert_eq!(
                 String::from_utf8_lossy(&out.stderr)
-                    .matches("代理配置所在目录")
+                    .matches("proxy configuration directory")
                     .count(),
                 usize::from(!explicit)
             );
@@ -2444,10 +2508,11 @@ fn check_requires_request_state_for_auto_return_conversion() {
             ("openai_chat", "anthropic_messages", true),
         ] {
             std::fs::write(&file,format!("[[format]]\nname='c'\ncommand='aproxy-format'\nargs=['convert','--from','{from}','--to','{to}']\nprocess='persistent'\nrequired=true\nstages=['{stage}']")).unwrap();
-            let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+            let out = format_command()
                 .arg("check")
                 .arg(&file)
                 .output()
+                .inspect(|out| log_exit(out.status))
                 .unwrap();
             assert_eq!(out.status.success(), valid, "{out:?}");
         }
@@ -2471,26 +2536,28 @@ fn init_explains_files_and_generates_editable_toml() {
             .current_dir(dir.path())
             .args(["/d", "/c", "mklink", "/j", "alias", "target"])
             .output()
+            .inspect(|out| log_exit(out.status))
             .unwrap();
         assert!(link.status.success(), "{link:?}");
     }
     let root = alias.join("with spaces");
-    let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+    let out = format_command()
         .args(["init", "adaptive-relay", "--output"])
         .arg(&root)
         .output()
+        .inspect(|out| log_exit(out.status))
         .unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     for term in [
-        "已生成",
+        "Generated in",
         "adaptive.toml",
         "keys.toml",
         "config.toml",
-        "下一步",
-        "RELAY_KEY_A、RELAY_KEY_B",
+        "Next steps",
+        "RELAY_KEY_A and RELAY_KEY_B",
         "aproxy-format check",
-        "启动或重启",
+        "start or restart",
     ] {
         assert!(text.contains(term), "{text}");
     }
@@ -2523,6 +2590,51 @@ fn init_explains_files_and_generates_editable_toml() {
         );
         assert!(std::fs::read_to_string(generated).unwrap().contains("# "));
     }
+    // 复用完全相同的输出目录，避免绝对路径的差别掩盖模板里的值变化。
+    for scenario in [
+        "openrouter",
+        "adaptive-relay",
+        "key-rotation",
+        "claude-relay",
+    ] {
+        let dest = dir.path().join(scenario);
+        let mut previous = std::collections::BTreeMap::new();
+        for (lang, heading) in [("en", "Next steps:"), ("zh-CN", "下一步：")] {
+            let run = format_command()
+                .env("APROXY_HOME", dir.path())
+                .env("APROXY_LANG", lang)
+                .args(["init", scenario, "--output"])
+                .arg(&dest)
+                .output()
+                .inspect(|out| log_exit(out.status))
+                .unwrap();
+            assert!(run.status.success() && run.stderr.is_empty());
+            assert!(String::from_utf8(run.stdout).unwrap().contains(heading));
+            let mut values = std::collections::BTreeMap::new();
+            for file in std::fs::read_dir(&dest).unwrap() {
+                let file = file.unwrap();
+                let body = std::fs::read_to_string(file.path()).unwrap();
+                let comments: Vec<_> = body
+                    .lines()
+                    .map(str::trim_start)
+                    .filter(|s| s.starts_with('#'))
+                    .collect();
+                assert!(
+                    !comments.is_empty() && comments.iter().all(|s| s.is_ascii() == (lang == "en"))
+                );
+                values.insert(
+                    file.file_name(),
+                    toml::from_str::<toml::Value>(&body).unwrap(),
+                );
+            }
+            if lang == "en" {
+                previous = values;
+                std::fs::rename(&dest, dir.path().join(format!("{scenario}-english"))).unwrap();
+            } else {
+                assert_eq!(previous, values);
+            }
+        }
+    }
 }
 
 /// 两种帮助拼写都必须先于角色配置与标准输入，退出码、输出通道和选项说明都属于 CLI 契约。
@@ -2541,23 +2653,29 @@ fn all_commands_explain_options_and_an_example_before_io() {
         "try",
         "translate",
     ] {
-        for flag in ["--help", "-h"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_aproxy-format"))
+        for (lang, flag, usage, example, network) in [
+            ("en", "--help", "Usage:", "Example:", "network"),
+            ("en", "-h", "Usage:", "Example:", "network"),
+            ("zh-CN", "--help", "用法：", "示例：", "网络"),
+        ] {
+            let out = format_command()
+                .env("APROXY_LANG", lang)
                 .args([cmd, "--config", "does-not-exist", flag])
                 .output()
+                .inspect(|out| log_exit(out.status))
                 .unwrap();
             assert!(
                 out.status.success() && out.stderr.is_empty(),
                 "{cmd}: {out:?}"
             );
             let text = String::from_utf8(out.stdout).unwrap();
-            for term in ["用法", "示例", cmd, "--help"] {
+            for term in [usage, example, cmd, "--help"] {
                 assert!(text.contains(term), "{cmd}: {text}");
             }
             for term in match cmd {
                 "init" => vec!["--output"],
                 "check" => vec!["--config", "--home"],
-                "try" => vec!["--request", "--home", "--allow-external", "网络"],
+                "try" => vec!["--request", "--home", "--allow-external", network],
                 "translate" | "convert" => vec!["--from", "--to"],
                 _ => vec!["--config"],
             } {
@@ -2574,16 +2692,15 @@ fn opted_in_executable_uses_instance_lookup_not_the_driver_path() {
     let home = tmp.path().join("instance");
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let exe = env!("CARGO_BIN_EXE_aproxy-format");
     let name = format!("format-role{}", std::env::consts::EXE_SUFFIX);
-    std::fs::copy(exe, bin.join(&name)).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_aproxy-format"), bin.join(&name)).unwrap();
     let cfg = tmp.path().join("p.toml");
     let sample = tmp.path().join("s");
     std::fs::write(&sample, r#"{"path":"/","body":{}}"#).unwrap();
     for program in [name.clone(), format!("bin/{name}")] {
         std::fs::write(&cfg,format!("base_url='https://example.test'\n[[format]]\ncommand='{program}'\nargs=['heartbeat']\nstages=['heartbeat']\nrequired=true")).unwrap();
         for selected in [false, true] {
-            let mut cmd = Command::new(exe);
+            let mut cmd = format_command();
             cmd.arg("try")
                 .arg(&cfg)
                 .arg("--request")
@@ -2592,12 +2709,15 @@ fn opted_in_executable_uses_instance_lookup_not_the_driver_path() {
             if selected {
                 cmd.arg("--home").arg(&home);
             }
-            let out = cmd.output().unwrap();
+            let out = cmd.output().inspect(|out| log_exit(out.status)).unwrap();
             assert_eq!(out.status.success(), selected, "{out:?}");
             if selected {
                 assert!(String::from_utf8_lossy(&out.stdout).contains("negotiated"));
             } else {
-                assert!(String::from_utf8_lossy(&out.stderr).contains("相对命令需要 --home"));
+                assert!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("relative external command requires --home")
+                );
             }
         }
     }

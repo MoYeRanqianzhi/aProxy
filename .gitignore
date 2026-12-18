@@ -43,7 +43,7 @@ desktop.ini
 /.playwright-mcp/
 
 # Claude Code's per-user settings (permission allowlists and the like) are
-# machine-specific; the skills under .claude/skills/ are shared and stay tracked.
+# machine-specific; the skills under .agents/skills/ are shared and stay tracked.
 /.claude/settings.local.json
 
 # Keep user- and machine-specific agent records out of shared history.

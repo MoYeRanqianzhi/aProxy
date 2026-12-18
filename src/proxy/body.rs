@@ -70,6 +70,52 @@ pub(super) const REJECTED_BODY_DRAIN_TOTAL: Duration = Duration::from_secs(10);
 
 pub(super) const REJECTED_BODY_DRAIN_IDLE: Duration = Duration::from_secs(2);
 
+const CLIENT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 每次等待客户端发送下一块时重新计时，不把上游背压或落盘耗时算作上传空闲。
+pub(super) async fn next_client_chunk(
+    stream: &mut axum::body::BodyDataStream,
+) -> Option<Result<Bytes, axum::Error>> {
+    match tokio::time::timeout(CLIENT_BODY_IDLE_TIMEOUT, stream.next()).await {
+        Ok(chunk) => chunk,
+        Err(_) => {
+            let error = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            tracing::warn!(code = %"client_body_aborted", idle_secs = CLIENT_BODY_IDLE_TIMEOUT.as_secs(), %error);
+            Some(Err(axum::Error::new(error)))
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn client_body_timeout_restarts_after_each_chunk() {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let mut body =
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)).into_data_stream();
+    for data in [Bytes::from_static(b"a"), Bytes::from_static(b"b")] {
+        let mut wait = std::pin::pin!(next_client_chunk(&mut body));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(CLIENT_BODY_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tx.send(Ok(data.clone())).await.unwrap();
+        assert_eq!(wait.await.unwrap().unwrap(), data);
+    }
+    let mut wait = std::pin::pin!(next_client_chunk(&mut body));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    tokio::time::advance(CLIENT_BODY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    let Poll::Ready(Some(Err(error))) = futures_util::poll!(&mut wait) else {
+        panic!("expected a client upload timeout");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::TimedOut,
+    );
+}
+
 /// 把被拒请求体的剩余部分读掉丢弃，直到读完、出错或到了上限
 /// （见 [`REJECTED_BODY_DRAIN_TOTAL`]）。只读不存，内存占用与剩余大小无关。
 pub(super) async fn drain_rejected_body<S, E>(stream: &mut S)
@@ -122,25 +168,26 @@ pub(super) async fn read_request_body(
     mut history: Option<crate::history::BodyWriter>,
     mut digest: Option<&mut sha2::Sha256>,
 ) -> Result<(RequestBody, Option<String>), ReadBodyError> {
-    // 客户端声明了长度时按它预留（封顶到内存驻留阈值）：缓冲不必一次次翻倍搬家，读完时
-    // 容量正好等于长度——这份内存接着要与请求历史共用，多出来的容量会白白算在历史头上。
-    // 预留不超过 1 MiB，声明一个很大的长度却什么都不发的客户端占不到更多
+    // 长度声明只决定最终预留多少，不在等正文之前就分配。尤其在 Windows 上，未写入的
+    // 容量也占私有提交量；等 100 Continue 的连接不应仅凭一行头就各占去 1 MiB。
     let declared = axum::body::HttpBody::size_hint(&body).upper();
     let reserve = declared.map_or(0, |len| len.min(RESIDENT_LIMIT as u64) as usize);
     let mut body = body.into_data_stream();
     let reserve = reserve.min(limit);
-    // 进历史的请求体向历史要缓冲：大请求体溢写之前的这一段，历史那边是循环使用的
-    let mut mem: Vec<u8> = match history.as_ref() {
-        Some(history) => history.buffer(reserve),
-        None => Vec::with_capacity(reserve),
-    };
+    // Windows 即使没写满也要为整块付提交量，32 位进程的虚拟地址空间同样紧张。先收齐
+    // 目标容量的 1/16，换到大缓冲时最多搬不足 64 KiB。64 位 Linux 上未触碰的页不占
+    // 同等驻留量，反倒是攒下再拷贝的前缀会额外驻留，收到 4 KiB 就不再另攒一份。
+    let threshold = reserve.div_ceil(16);
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    let threshold = threshold.min(4096);
+    let mut mem = Vec::new();
     // 落盘状态：写句柄 + 删除责任守卫 + 已写字节数。各出错分支直接 return，
     // 守卫随之 drop 删除文件
     let mut disk: Option<(tokio::fs::File, SpoolPath, u64)> = None;
     // 溢写磁盘的请求体：溢写时从内存里的开头一段读到的 `model`
     let mut head_model: Option<String> = None;
     loop {
-        let chunk = match body.next().await {
+        let chunk = match next_client_chunk(&mut body).await {
             Some(Ok(c)) => c,
             Some(Err(e)) => return Err(ReadBodyError::ClientAborted(std::io::Error::other(e))),
             None => break,
@@ -168,18 +215,30 @@ pub(super) async fn read_request_body(
                 }
             }
             None => {
+                // 首块就够大的请求仍只分配一次；短前缀和未知长度（reserve = 0）随实收量增长。
+                if mem.capacity() < reserve && mem.len() + chunk.len() >= threshold {
+                    if reserve == RESIDENT_LIMIT
+                        && let Some(writer) = history.as_ref()
+                    {
+                        let mut full = writer.buffer(reserve);
+                        full.extend_from_slice(&mem);
+                        mem = full;
+                    } else {
+                        mem.reserve_exact(reserve - mem.len());
+                    }
+                }
                 if mem.len() + chunk.len() > RESIDENT_LIMIT {
                     // 溢写决策：有目录才落盘；无目录（disk_cache 关闭/目录不可用）
                     // 继续内存缓冲（limit 语义不受影响）
                     if let Some(dir) = spool_dir {
-                        let path = SpoolPath(dir.join(format!(
+                        let path = dir.join(format!(
                             "req-{}-{}.spooltmp",
                             std::process::id(),
                             unique_seq()
-                        )));
+                        ));
                         // 目录不可用（create 失败）：内存退化。写入失败时 file 与
                         // 守卫一起在本块末尾 drop——半截文件随之删除
-                        if let Ok(mut file) = tokio::fs::File::create(&path.0).await
+                        if let Ok((mut file, path)) = SpoolPath::create(path).await
                             && file.write_all(&mem).await.is_ok()
                             && file.write_all(&chunk).await.is_ok()
                         {
@@ -375,13 +434,13 @@ impl ClientUpload {
         let (body, model) = read_request_body(self.body, limit, state.spool_dir.as_deref(), history, digest.as_mut()).await.map_err(|e| match e {
             ReadBodyError::TooLarge => body_too_large(limit),
             ReadBodyError::ClientAborted(e) => {
-                tracing::error!(code = %"client_body_aborted", error = %e, "读取请求体失败：客户端在上传途中断开");
+                tracing::error!(code = %"client_body_aborted", error = %e, "Could not read request body: client disconnected during upload");
                 Terminal::client_body_aborted()
             }
             ReadBodyError::Storage(e) => {
                 let t = Terminal::local_storage_failed(StorageOp::WriteRequest, &e.to_string());
                 t.record_in(&state.stats);
-                tracing::error!(code = %t.code(), error = %e, "请求体写入磁盘缓存失败");
+                tracing::error!(code = %t.code(), error = %e, "Could not write request body to disk buffer");
                 t
             }
         })?;
@@ -411,7 +470,7 @@ pub(super) fn body_too_large(body_limit: usize) -> Terminal {
     tracing::warn!(
         code = %"request_too_large",
         limit_bytes = body_limit,
-        "请求体超出上限"
+        "Request body exceeded the size limit"
     );
     Terminal::request_too_large(body_limit)
 }

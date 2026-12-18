@@ -2,7 +2,8 @@
 //! 密钥的占位与写回、退出码。就地编辑保留注释这类写回本身的性质在 proxy_integration 里。
 
 mod common;
-use common::{TestHome, free_port};
+use common::ReportExit as _;
+use common::TestHome;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ fn config(home: &TestHome, file: &Path, args: &[&str]) -> Output {
         .args(args)
         .stdin(Stdio::null())
         .output()
+        .report_exit()
         .unwrap()
 }
 
@@ -54,6 +56,124 @@ fn write_config(home: &TestHome, name: &str, extra: &str) -> PathBuf {
     )
     .unwrap();
     path
+}
+
+/// Home 内新建和覆盖都从临时文件创建时使用设置文件的保护权限；外部新建照常继承。
+#[cfg(windows)]
+#[test]
+fn home_config_writes_use_the_same_private_dacl_as_settings() {
+    let home = TestHome::new();
+    let outside = TestHome::new();
+    let existing = write_config(&home, "existing.toml", "");
+    let inherited = aproxy::fsx::dacl_sddl(&existing).unwrap();
+    assert!(!inherited.starts_with("D:P"), "{inherited}");
+    let new = home.path().join("nested").join("new.toml");
+    let external = outside.path().join("nested").join("new.toml");
+    for path in [&existing, &new, &external] {
+        let out = config(&home, path, &["set", "api_key", SECRET]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(std::fs::read_to_string(path).unwrap().contains(SECRET));
+    }
+    let expected = home.path().join("private-reference");
+    aproxy::fsx::write_atomic_private(&expected, b"").unwrap();
+    let private = aproxy::fsx::dacl_sddl(&expected).unwrap();
+    assert!(private.starts_with("D:P"), "{private}");
+    assert_eq!(aproxy::fsx::dacl_sddl(&existing).unwrap(), private);
+    assert_eq!(aproxy::fsx::dacl_sddl(&new).unwrap(), private);
+    let inherited = aproxy::fsx::dacl_sddl(&external).unwrap();
+    assert!(!inherited.starts_with("D:P"), "{inherited}");
+}
+
+/// home 外已有的配置可以比其所在目录更私密，写回时不能把它改回继承权限。
+#[cfg(windows)]
+#[test]
+fn changing_an_external_config_keeps_its_protected_dacl() {
+    let home = TestHome::new();
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("outside.toml");
+    std::fs::write(
+        &file,
+        format!("base_url = \"https://api.example.com\"\napi_key = \"{SECRET}\"\n"),
+    )
+    .unwrap();
+    let acl = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .env("APROXY_TEST_ACL_PATH", &file)
+        .arg(concat!(
+            "$ErrorActionPreference='Stop'; ",
+            "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ",
+            "$acl=[IO.File]::GetAccessControl($env:APROXY_TEST_ACL_PATH); ",
+            "$acl.SetSecurityDescriptorSddlForm(('D:P(A;;FA;;;{0})' -f $sid), ",
+            "[System.Security.AccessControl.AccessControlSections]::Access); ",
+            "[IO.File]::SetAccessControl($env:APROXY_TEST_ACL_PATH,$acl)"
+        ))
+        .output()
+        .unwrap();
+    assert!(acl.status.success(), "{}", text(&acl.stderr));
+    let expected = aproxy::fsx::dacl_sddl(&file).unwrap();
+    assert!(expected.starts_with("D:P"), "{expected}");
+    let out = config(&home, &file, &["set", "disk_cache", "false"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let changed = std::fs::read_to_string(&file).unwrap();
+    assert!(changed.contains("disk_cache = false") && changed.contains(SECRET));
+    assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
+}
+
+/// 从受保护的目录继承而来的 ACE 仍是继承项；写回不能把它们变成显式许可。
+#[cfg(windows)]
+#[test]
+fn changing_an_external_config_keeps_its_inherited_dacl() {
+    let home = TestHome::new();
+    for (auto_inherited, prefix) in [(false, "D:(A;ID;"), (true, "D:AI(A;ID;")] {
+        let outside = TestHome::unborn();
+        aproxy::fsx::secure_home_in(outside.path()).unwrap();
+        let file = write_config(
+            &outside,
+            "outside.toml",
+            &format!("api_key = \"{SECRET}\"\n"),
+        );
+        if auto_inherited {
+            // 即使继承项相同，系统显式重算继承时也会置 AI；两种状态都要原样保留。
+            let acl = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .env("APROXY_LANG", "en")
+                .env("APROXY_TEST_ACL_PATH", &file)
+                .arg(concat!(
+                    "$ErrorActionPreference='Stop'; ",
+                    "$acl=[IO.File]::GetAccessControl($env:APROXY_TEST_ACL_PATH); ",
+                    "$acl.SetAccessRuleProtection($true,$false); ",
+                    "$acl.SetAccessRuleProtection($false,$false); ",
+                    "[IO.File]::SetAccessControl($env:APROXY_TEST_ACL_PATH,$acl)"
+                ))
+                .output()
+                .unwrap();
+            assert!(acl.status.success(), "{}", text(&acl.stderr));
+        }
+        let expected = aproxy::fsx::dacl_sddl(&file).unwrap();
+        assert!(expected.starts_with(prefix), "{expected}");
+        assert!(
+            expected
+                .split('(')
+                .skip(1)
+                .all(|ace| ace.starts_with("A;ID;")),
+            "{expected}"
+        );
+
+        let out = config(&home, &file, &["set", "disk_cache", "false"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("disk_cache = false")
+        );
+        assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
+
+        let out = config(&home, &file, &["unset", "disk_cache"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let changed = std::fs::read_to_string(&file).unwrap();
+        assert!(!changed.contains("disk_cache") && changed.contains(SECRET));
+        assert_eq!(aproxy::fsx::dacl_sddl(&file).unwrap(), expected);
+    }
 }
 
 /// 值的写法：字符串类型的键收原文，以引号开头时按字面量解析；其余的键只收 TOML 值。
@@ -120,6 +240,7 @@ fn get_prints_the_effective_value_and_its_source() {
         .cmd()
         .args(["alias", "add", "work", file.to_str().unwrap()])
         .output()
+        .report_exit()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     let get = |args: &[&str]| {
@@ -128,6 +249,7 @@ fn get_prints_the_effective_value_and_its_source() {
             .args(args)
             .args(["--config", "work"])
             .output()
+            .report_exit()
             .unwrap()
     };
 
@@ -141,7 +263,7 @@ fn get_prints_the_effective_value_and_its_source() {
     let out = get(&["listen_addr"]);
     assert_eq!(text(&out.stdout).trim_end(), "\"127.0.0.1:12345\"");
     assert!(
-        text(&out.stderr).contains("内置默认"),
+        text(&out.stderr).contains("built-in default"),
         "{}",
         text(&out.stderr)
     );
@@ -199,7 +321,7 @@ fn secrets_are_read_as_placeholders_and_written_back_unchanged() {
         .unwrap()
         .write_all(format!("{SECRET}\n").as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output().report_exit().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     let placeholder = json!({"secret": true, "hint": "sk-C…cdef"});
     let written = document(&out, &["set"]);
@@ -364,23 +486,16 @@ fn show_json_documents() {
 #[test]
 fn writes_report_the_instances_to_restart() {
     let home = TestHome::new();
-    let (port, other_port) = (free_port(), free_port());
-    let file = write_config(
-        &home,
-        "running.toml",
-        &format!("listen_addr = \"127.0.0.1:{port}\"\n"),
-    );
-    let other = write_config(
-        &home,
-        "other.toml",
-        &format!("listen_addr = \"127.0.0.1:{other_port}\"\n"),
-    );
-    for (cfg, port) in [(&file, port), (&other, other_port)] {
+    let listen = "listen_addr = '127.0.0.1:0'\n";
+    let file = write_config(&home, "running.toml", listen);
+    let other = write_config(&home, "other.toml", listen);
+    let [port, other_port] = [&file, &other].map(|cfg| {
         let out = home
             .cmd()
-            .args(["start", cfg.to_str().unwrap()])
+            .args(["start", "--json", cfg.to_str().unwrap()])
             .stdin(Stdio::null())
             .output()
+            .report_exit()
             .unwrap();
         assert!(
             out.status.success(),
@@ -388,8 +503,8 @@ fn writes_report_the_instances_to_restart() {
             text(&out.stdout),
             text(&out.stderr)
         );
-        home.stop_on_drop(port);
-    }
+        home.track_started_port(&common::output_document(&out))
+    });
 
     let set = doc(
         &home,
@@ -423,7 +538,7 @@ fn writes_report_the_instances_to_restart() {
     let out = config(&home, &file, &["set", "max_request_mb", "32"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(
-        text(&out.stdout).contains("已保存到"),
+        text(&out.stdout).contains("Saved to"),
         "{}",
         text(&out.stdout)
     );
@@ -446,6 +561,7 @@ fn the_default_config_is_chosen_through_settings() {
         .current_dir(home.path())
         .args(["settings", "set", "default_config", "main.toml"])
         .output()
+        .report_exit()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     let settings: Value =
@@ -461,12 +577,14 @@ fn the_default_config_is_chosen_through_settings() {
         .cmd()
         .args(["config", "get", "max_request_mb"])
         .output()
+        .report_exit()
         .unwrap();
     assert_eq!(text(&out.stdout).trim_end(), "16", "{}", text(&out.stderr));
     let out = home
         .cmd()
         .args(["settings", "unset", "default_config"])
         .output()
+        .report_exit()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     // 回到 <home>/config.toml：它还不存在，get 以 4 退出
@@ -474,6 +592,7 @@ fn the_default_config_is_chosen_through_settings() {
         .cmd()
         .args(["config", "get", "max_request_mb"])
         .output()
+        .report_exit()
         .unwrap();
     assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
 }

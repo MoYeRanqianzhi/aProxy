@@ -17,6 +17,7 @@
 //! 隔离：每个测试一个 `common::TestHome`，端口向系统要，结束时按端口 stop。
 
 mod common;
+use common::ReportExit as _;
 use common::{TestHome, free_port};
 
 use serde_json::{Value, json};
@@ -40,6 +41,8 @@ const PINNED_IN_MODULES: &[(&str, &str)] = &[
         "read_request_lines_are_pinned_and_round_trip_through_the_server_parser",
     ),
     ("src/daemon.rs", "read_rejections_are_pinned"),
+    ("src/daemon.rs", "format_restart_frames_are_pinned"),
+    ("src/daemon.rs", "format_control_frames_are_pinned"),
     // 请求记录
     ("src/history.rs", "record_shape_is_pinned"),
     // 成功应答与状态快照
@@ -107,7 +110,9 @@ fn snapshot_sample() -> Value {
             "base_url": "https://api.example.com",
             "started_at": 1_760_190_000_123_u64,
             "log_path": "/home/u/.aproxy/logs/19ac3f2e8b5d-1a2b.log",
-            "foreground": false
+            "foreground": false,
+            "launch_reason": "start",
+            "launch_note": ""
         },
         "state": "serving",
         "behavior": {
@@ -257,12 +262,17 @@ impl Instance<'_> {
 
 /// 在 `home` 里以 `args` 启动一个后台实例，等它就绪（`aproxy start` 返回即就绪）。
 fn start<'a>(home: &'a TestHome, port: u16, args: &[&str]) -> Instance<'a> {
-    home.stop_on_drop(port);
-    let out = home
-        .cmd()
-        .args(args)
+    let mut cmd = home.cmd();
+    cmd.args(args);
+    if port == 0 {
+        cmd.arg("--json");
+    } else {
+        home.stop_on_drop(port);
+    }
+    let out = cmd
         .env("NO_COLOR", "1")
         .output()
+        .report_exit()
         .expect("运行 aproxy 失败");
     assert!(
         out.status.success(),
@@ -270,6 +280,11 @@ fn start<'a>(home: &'a TestHome, port: u16, args: &[&str]) -> Instance<'a> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let port = if port == 0 {
+        home.track_started_port(&common::output_document(&out))
+    } else {
+        port
+    };
     Instance {
         home,
         port,
@@ -431,17 +446,15 @@ fn request_history_is_read_over_the_control_channel() {
     const UPSTREAM_BODY: &str = r#"{"id":"msg_1","content":"hello"}"#;
 
     let home = TestHome::new();
-    let port = free_port();
     let upstream = fixed_upstream(UPSTREAM_BODY);
     let cfg = home.path().join("history.toml");
     std::fs::write(
         &cfg,
-        format!(
-            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:{port}\"\napi_key = \"{KEY}\"\n"
-        ),
+        format!("base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:0\"\napi_key = \"{KEY}\"\n"),
     )
     .unwrap();
-    let instance = start(&home, port, &["start", "--config", cfg.to_str().unwrap()]);
+    let instance = start(&home, 0, &["start", "--config", cfg.to_str().unwrap()]);
+    let port = instance.port;
     let snapshot = instance.snapshot("{\"v\":1,\"op\":\"ping\"}\n");
     assert_eq!(snapshot["behavior"]["history"]["body_budget_mb"], 64);
 
@@ -765,17 +778,15 @@ fn request_history_is_read_over_the_control_channel() {
 #[test]
 fn control_channel_speaks_v1_as_sampled() {
     let home = TestHome::new();
-    let port = free_port();
     let cfg = home.path().join("contract.toml");
     // 上游地址带 userinfo：快照与记录里只许出现打过码的
     std::fs::write(
         &cfg,
-        format!(
-            "base_url = \"https://alice:WIREPASS123@contract-test.example.com/v1\"\nlisten_addr = \"127.0.0.1:{port}\"\n"
-        ),
+        "base_url = \"https://alice:WIREPASS123@contract-test.example.com/v1\"\nlisten_addr = \"127.0.0.1:0\"\n",
     )
     .unwrap();
-    let instance = start(&home, port, &["start", "--config", cfg.to_str().unwrap()]);
+    let instance = start(&home, 0, &["start", "--config", cfg.to_str().unwrap()]);
+    let port = instance.port;
 
     // ---- ping ----
     let snapshot = instance.snapshot("{\"v\":1,\"op\":\"ping\"}\n");
@@ -786,6 +797,8 @@ fn control_channel_speaks_v1_as_sampled() {
         format!("127.0.0.1:{port}")
     );
     assert_eq!(snapshot["instance"]["foreground"], false);
+    assert_eq!(snapshot["instance"]["launch_reason"], "start");
+    assert_eq!(snapshot["instance"]["launch_note"], "");
     assert_eq!(snapshot["activity"]["requests_total"], 0);
     assert_eq!(snapshot["activity"]["buckets"]["width_secs"], 120);
     for series in ["requests", "retries", "failures"] {
@@ -973,12 +986,8 @@ fn instance_without_a_config_file_reports_null_config_path() {
         r#"{"watchdog": {"enabled": false},
             "defaults": {"base_url": "https://defaults-only.example.com"}}"#,
     );
-    let port = free_port();
-    let instance = start(
-        &home,
-        port,
-        &["start", "--listen-addr", &format!("127.0.0.1:{port}")],
-    );
+    let instance = start(&home, 0, &["start", "--listen-addr", "127.0.0.1:0"]);
+    let port = instance.port;
 
     let snapshot = instance.snapshot("{\"v\":1,\"op\":\"ping\"}\n");
     assert!(snapshot["instance"]["config_path"].is_null(), "{snapshot}");
@@ -1147,4 +1156,278 @@ fn the_samples_pinned_in_the_modules_are_still_there() {
             "{file} 里应有钉住契约样本的单测 {test}"
         );
     }
+}
+
+/// 通过运行中的端点验证命名选择、握手结果与失败时的实例身份；不经 CLI 解码器。
+#[test]
+fn format_restart_operation_contract() {
+    let home = TestHome::new();
+    let cfg = home.path().join("format.toml");
+    let role = home.path().join("role");
+    std::fs::write(&role, "1").unwrap();
+    std::fs::write(&cfg,format!("base_url='{}'\nlisten_addr='127.0.0.1:0'\n[[format]]\nname='role'\ncommand={}\nargs=['role-version',{}]\nstages=['request']\nprocess='persistent'\nrequired=true",fixed_upstream("still serving"),json!(common::format_echo_path()),json!(role))).unwrap();
+    let instance = start(&home, 0, &["start", cfg.to_str().unwrap()]);
+    let ping = "{\"v\":1,\"op\":\"ping\"}\n";
+    let before = instance.snapshot(ping);
+    assert!(
+        before["ops"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("restart_formats"))
+    );
+    let named = "{\"v\":1,\"op\":\"restart_formats\",\"args\":{\"names\":[\"role\"]}}\n";
+    instance.rejected(
+        "{\"v\":1,\"op\":\"restart_formats\",\"args\":{\"names\":[\"role\",\"missing\"]}}\n",
+        &json!({"code":"unknown_format","details":{"name":"missing"}}),
+    );
+    assert!(instance.snapshot(ping)["formats"][0]["restarted_at"].is_null());
+    std::fs::write(&role, "2").unwrap();
+    std::fs::write(&cfg, "invalid config!").unwrap();
+    assert_eq!(
+        instance.snapshot(named),
+        json!({"configReloaded":false,"entries":[{"name":"role","program":"format-echo","version":"2","outcome":"restarted"}]})
+    );
+    let serving = instance.snapshot(ping)["formats"].clone();
+    std::fs::remove_file(role).unwrap();
+    assert_eq!(
+        instance.snapshot(named),
+        json!({"configReloaded":false,"entries":[{"name":"role","outcome":"handshake-failed","reason":"invalid_output"}]})
+    );
+    let after = instance.snapshot(ping);
+    assert_eq!(after["instance"], before["instance"]);
+    assert_eq!(after["state"], "serving");
+    assert_eq!(after["formats"], serving);
+    assert!(post_through(instance.port, "/test", "request").ends_with("still serving"));
+}
+
+/// 模拟只公布 ping 的旧实例。第二条连接已经绑定对端，但不能收到任何更改状态的帧。
+#[tokio::test]
+async fn older_instance_never_receives_format_restart() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = TestHome::new();
+    let port = free_port();
+    let dir = home.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoint = aproxy::daemon::endpoint_for_in(&dir, &port.to_string());
+    #[cfg(windows)]
+    let mut listener = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&endpoint)
+        .unwrap();
+    #[cfg(unix)]
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    let mut snapshot = snapshot_sample();
+    snapshot["instance"]["pid"] = json!(std::process::id());
+    snapshot["instance"]["listen_addr"] = json!(format!("127.0.0.1:{port}"));
+    let reply = json!({"v":1,"ok":true,"result":snapshot}).to_string() + "\n";
+    let server = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            #[cfg(windows)]
+            let pipe = {
+                listener.connect().await.unwrap();
+                std::mem::replace(
+                    &mut listener,
+                    tokio::net::windows::named_pipe::ServerOptions::new()
+                        .create(&endpoint)
+                        .unwrap(),
+                )
+            };
+            #[cfg(unix)]
+            let pipe = listener.accept().await.unwrap().0;
+            let reply = reply.clone();
+            tasks.spawn(async move {
+                let (r, mut w) = tokio::io::split(pipe);
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                if !line.is_empty() {
+                    assert_eq!(line, "{\"v\":1,\"op\":\"ping\"}\n");
+                    w.write_all(reply.as_bytes()).await.unwrap();
+                }
+                line.is_empty()
+            });
+        }
+        let mut empty = 0;
+        while let Some(r) = tasks.join_next().await {
+            empty += usize::from(r.unwrap());
+        }
+        assert_eq!(empty, 1);
+    });
+    let out = tokio::task::spawn_blocking(move || {
+        home.cmd()
+            .args(["restart", &port.to_string(), "--format", "all", "--json"])
+            .output()
+            .report_exit()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let doc = common::output_document(&out);
+    assert_eq!(
+        doc["results"][0]["error"]["details"]["reason"],
+        "unknown_op"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not support restarting formats"));
+    server.await.unwrap();
+}
+
+/// 两个条目共享可执行文件但只控制所选条目；大参数可占满自身的额度，回信须逐个字符串替换已知密钥。
+#[test]
+fn format_control_operation_contract() {
+    let home = TestHome::new();
+    let cfg = home.path().join("control.toml");
+    let key = "test-key-control-abcdefg";
+    std::fs::write(&cfg,format!("base_url='http://127.0.0.1'\napi_key='{key}'\nlisten_addr='127.0.0.1:0'\n[[format]]\nname='a'\ncommand={0}\nstages=['request']\n[[format]]\nname='b'\ncommand={0}\nargs=['control-role']\nenv={{ECHO_SECRET='{key}'}}\nstages=['request']",json!(common::format_echo_path()))).unwrap();
+    let instance = start(&home, 0, &["start", cfg.to_str().unwrap()]);
+    let call = |name: &str, method: &str, params: Value| {
+        json!({"v":1,"op":"format_control","args":{"name":name,"method":method,"params":params}})
+            .to_string()
+            + "\n"
+    };
+    let snapshot = instance.snapshot("{\"v\":1,\"op\":\"ping\"}\n");
+    assert!(
+        snapshot["ops"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("format_control"))
+    );
+    assert_eq!(snapshot["formats"][0]["control"], false);
+    assert_eq!(snapshot["formats"][1]["control"], true);
+    assert_eq!(snapshot["formats"][1]["program"], "format-echo");
+    instance.rejected(
+        &call("a", "ping", Value::Null),
+        &json!({"code":"format_control_error","details":{"reason":"no-control"}}),
+    );
+    instance.rejected(
+        &call("missing", "ping", Value::Null),
+        &json!({"code":"unknown_format","details":{"name":"missing"}}),
+    );
+    assert_eq!(
+        instance.snapshot(&call("b", "received", json!(key))),
+        json!({"result":true})
+    );
+    let r = instance.snapshot(&call("b", "echo", json!({key:[key,null]})));
+    assert!(!r.to_string().contains(key));
+    let masked = aproxy_ipc::redact::Secrets::new([key]).replace(key);
+    assert_eq!(r, json!({"result":{masked.clone():[masked,null]}}));
+    assert_eq!(
+        instance.snapshot(&call("b", "fail", Value::Null)),
+        json!({"fail":{"code":"refused","reason":"author declined"}})
+    );
+    let big = json!("x".repeat(65534));
+    assert_eq!(
+        instance.snapshot(&call("b", "echo", big.clone())),
+        json!({"result":big})
+    );
+    instance.rejected(
+        &call("b", "echo", json!("x".repeat(65535))),
+        &json!({"code":"format_control_error","details":{"reason":"too-large"}}),
+    );
+}
+
+/// 展示名和配置名都可选择，但两者发生碰撞时整个操作失败，不能把控制帧发给另一行。
+#[test]
+fn format_selectors_resolve_exactly_one_entry() {
+    let home = TestHome::new();
+    let cfg = home.path().join("select.toml");
+    let mut config =
+        "base_url='http://127.0.0.1'\nlisten_addr='127.0.0.1:0'\napi_key='profile-east'\n"
+            .to_owned();
+    for name in ["profile-east", "<secret>", "only-profile-east"] {
+        config.push_str(&format!(
+            "[[format]]\nname='{name}'\ncommand={}\nargs=['control-role']\nstages=['request']\n",
+            json!(common::format_echo_path())
+        ));
+    }
+    std::fs::write(&cfg, config).unwrap();
+    let instance = start(&home, 0, &["start", cfg.to_str().unwrap()]);
+    let ping = "{\"v\":1,\"op\":\"ping\"}\n";
+    let before = instance.snapshot(ping)["formats"].clone();
+    assert_eq!(before[0]["name"], "<secret>");
+    assert_eq!(before[1]["name"], "<secret>");
+    let call = |name: &str| {
+        json!({"v":1,"op":"format_control","args":{"name":name,"method":"pid","params":null}})
+            .to_string()
+            + "\n"
+    };
+    let restart = |names: Value| {
+        json!({"v":1,"op":"restart_formats","args":{"names":names}}).to_string() + "\n"
+    };
+    let rejection = json!({"code":"unknown_format","details":{"name":"<secret>"}});
+    instance.rejected(&call("<secret>"), &rejection);
+    instance.rejected(&restart(json!(["only-<secret>", "<secret>"])), &rejection);
+    assert_eq!(instance.snapshot(ping)["formats"], before);
+    assert!(instance.snapshot(&call("profile-east"))["result"].is_u64());
+    assert_eq!(
+        instance.snapshot(&call("only-<secret>")),
+        instance.snapshot(&call("only-profile-east"))
+    );
+    let report = instance.snapshot(&restart(json!(["only-<secret>", "only-profile-east"])));
+    assert_eq!(
+        report["entries"],
+        json!([{"name":"only-<secret>","outcome":"restarted","program":"format-echo","version":"1.0"}])
+    );
+}
+
+/// 请求阻塞于 A 时切换 B；B 的下一条请求消息和完整上传摘要都交给成功握手的新一代。
+#[test]
+fn request_crosses_format_cutover_with_complete_digest() {
+    let h = TestHome::new();
+    let cfg = h.path().join("chain.toml");
+    let gate = h.path().join("release");
+    let digest = h.path().join("digest.enabled");
+    let a = h.path().join("a.events");
+    let b = h.path().join("b.events");
+    let frames = h.path().join("b.frames");
+    std::fs::write(&cfg,format!("base_url='{}'\nlisten_addr='127.0.0.1:0'\n[[format]]\nname='a'\ncommand={exe}\nargs=['gate-request',{}]\nstages=['request']\nprocess='persistent'\nenv={{ECHO_OBSERVE={}}}\n[[format]]\nname='b'\ncommand={exe}\nargs=['digest-on-restart',{}]\nstages=['request','notify']\nrequired=true\nprocess='persistent'\nenv={{ECHO_OBSERVE={},ECHO_RECORD={}}}", fixed_upstream("done"),json!(gate),json!(a),json!(digest),json!(b),json!(frames),exe=json!(common::format_echo_path()))).unwrap();
+    let instance = start(&h, 0, &["start", cfg.to_str().unwrap()]);
+    let port = instance.port;
+    let request = std::thread::spawn(move || post_through(port, "/test", "blocked"));
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect::<Vec<_>>()
+    };
+    assert!(wait_for(Duration::from_secs(20), || read(&a)
+        .iter()
+        .any(|e| e["event"] == "request")));
+    std::fs::write(digest, b"").unwrap();
+    let outcome =
+        instance.snapshot("{\"v\":1,\"op\":\"restart_formats\",\"args\":{\"names\":[\"b\"]}}\n");
+    assert_eq!(outcome["entries"][0]["version"], "digest");
+    std::fs::write(gate, b"").unwrap();
+    let response = request.join().unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.ends_with("done"),
+        "{response}"
+    );
+    assert!(wait_for(Duration::from_secs(20), || read(&frames)
+        .iter()
+        .any(|f| f["stage"] == "notify")));
+    let activity = instance.snapshot("{\"v\":1,\"op\":\"ping\"}\n")["activity"].clone();
+    assert_eq!(activity["requests_total"], 1);
+    assert_eq!(activity["retries_total"], 0);
+    let events = read(&b);
+    let pids: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"] == "hello")
+        .map(|e| &e["pid"])
+        .collect();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1]);
+    assert_eq!(
+        events.iter().find(|e| e["event"] == "request").unwrap()["pid"],
+        *pids[1]
+    );
+    let notify = read(&frames)
+        .into_iter()
+        .find(|f| f["stage"] == "notify")
+        .unwrap();
+    assert_eq!(
+        notify["digest"],
+        "6973dddd3ef9cb6a2932702f31777faad9c9bf3124d147a84f31aadb6d139546"
+    );
 }

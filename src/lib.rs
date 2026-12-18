@@ -2,11 +2,14 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub use aproxy_ipc::decode;
+pub mod desktop;
 pub mod doctor;
 pub mod find;
 pub mod fsx;
 pub mod history;
 pub mod install;
+/// 显式迁移旧的配置文件，不影响普通读者的严格解析。
+pub mod migrate;
 pub mod ops;
 pub mod process;
 pub mod proxy;

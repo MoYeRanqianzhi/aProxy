@@ -22,7 +22,7 @@ pub struct Rewrite {
 }
 impl Rewrite {
     /// 在 hello 之前拒绝无效的指针转义和不能由代理送出的 HTTP 值。
-    pub fn load(path: Option<config::Source<'_>>) -> Result<Self, &'static str> {
+    pub fn load(path: Option<config::Source<'_>>) -> Result<Self, config::LoadIssue> {
         let mut cfg: Self = match path {
             Some(p) => config::load(p)?,
             None => Self::default(),
@@ -30,7 +30,7 @@ impl Rewrite {
         let name = |s: &str| {
             http::HeaderName::from_bytes(s.as_bytes())
                 .map(|h| h.to_string())
-                .map_err(|_| "改写头名称无效")
+                .map_err(|_| "invalid rewrite header name")
         };
         for h in &mut cfg.remove_headers {
             *h = name(h)?;
@@ -39,31 +39,31 @@ impl Rewrite {
             let key = name(&key)?;
             // 此角色不拥有目标 origin；认证值必须由选定渠道或密钥池写入，重试时才不会串用。
             if aproxy_ipc::redact::is_secret_header(&key) {
-                return Err("set_headers 不接受凭据头，请使用 keys 或 route");
+                return Err("set_headers does not accept credentials; use keys or route".into());
             }
             if aproxy_ipc::redact::is_managed_request_header(&key) {
-                return Err("set_headers 不接受代理管理的头");
+                return Err("set_headers does not accept proxy-managed headers".into());
             }
             if !http::HeaderValue::from_str(&value).is_ok_and(|v| v.to_str().is_ok()) {
-                return Err("改写头的值无效");
+                return Err("invalid rewrite header value".into());
             }
             if cfg.set_headers.insert(key, value).is_some() {
-                return Err("改写头名称重复");
+                return Err("duplicate rewrite header name".into());
             }
         }
         for p in cfg.remove.iter().chain(cfg.set.keys()) {
             let mut chars = p.chars();
             if !p.is_empty() && chars.next() != Some('/') {
-                return Err("JSON Pointer 无效");
+                return Err("invalid JSON Pointer".into());
             }
             while let Some(c) = chars.next() {
                 if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
-                    return Err("JSON Pointer 无效");
+                    return Err("invalid JSON Pointer".into());
                 }
             }
         }
         if cfg.remove.iter().any(String::is_empty) {
-            return Err("不能删除 JSON 根值");
+            return Err("cannot remove the JSON root".into());
         }
         Ok(cfg)
     }
@@ -109,7 +109,7 @@ impl Rewrite {
         }
         if self.needs_body() {
             let mut body = parse_body(m.request.body.as_bytes().unwrap_or_default())
-                .map_err(|_| Fault::new("请求体不是 JSON", "request body is not valid JSON"))?;
+                .map_err(|_| Fault::RequestJson)?;
             let before = report.actions.len();
             for (path, value) in self
                 .remove
@@ -211,7 +211,7 @@ fn restore_keys(value: &mut Value) {
 }
 /// 在已存在的父容器内操作。移除不存在的目标是幂等的；设置不存在的父对象不猜测容器类型。
 fn edit(body: &mut Value, path: &str, value: Option<&Value>) -> Result<bool, Fault> {
-    let invalid = || Fault::new("JSON Pointer 的目标无效", "invalid JSON Pointer target");
+    let invalid = || Fault::Pointer;
     let Some((parent, last)) = path.rsplit_once('/') else {
         let v = value.ok_or_else(invalid)?;
         if body == v {
@@ -277,25 +277,27 @@ mod tests {
     fn edits_object_keys_arrays_null_and_root() {
         let mut b = json!({"x/y":{"~1":[null,2]},"0":false});
         let p = "/x~1y/~01";
-        assert!(edit(&mut b, &format!("{p}/0"), None).unwrap_or_else(|e| panic!("{}", e.wire)));
-        assert!(!edit(&mut b, &format!("{p}/1"), None).unwrap_or_else(|e| panic!("{}", e.wire)));
+        assert!(edit(&mut b, &format!("{p}/0"), None).unwrap_or_else(|e| panic!("{}", e.wire())));
+        assert!(!edit(&mut b, &format!("{p}/1"), None).unwrap_or_else(|e| panic!("{}", e.wire())));
         assert!(
             edit(&mut b, &format!("{p}/-"), Some(&json!(3)))
-                .unwrap_or_else(|e| panic!("{}", e.wire))
+                .unwrap_or_else(|e| panic!("{}", e.wire()))
         );
         assert!(
             edit(&mut b, &format!("{p}/1"), Some(&json!(null)))
-                .unwrap_or_else(|e| panic!("{}", e.wire))
+                .unwrap_or_else(|e| panic!("{}", e.wire()))
         );
         assert!(
             !edit(&mut b, &format!("{p}/1"), Some(&json!(null)))
-                .unwrap_or_else(|e| panic!("{}", e.wire))
+                .unwrap_or_else(|e| panic!("{}", e.wire()))
         );
         assert!(edit(&mut b, &format!("{p}/01"), Some(&json!(5))).is_err());
         assert!(edit(&mut b, "/missing/child", Some(&json!(false))).is_err());
-        assert!(edit(&mut b, "/0", Some(&json!({"n":4}))).unwrap_or_else(|e| panic!("{}", e.wire)));
+        assert!(
+            edit(&mut b, "/0", Some(&json!({"n":4}))).unwrap_or_else(|e| panic!("{}", e.wire()))
+        );
         assert_eq!(b, json!({"x/y":{"~1":[2,null]},"0":{"n":4}}));
-        assert!(edit(&mut b, "", Some(&json!([]))).unwrap_or_else(|e| panic!("{}", e.wire)));
+        assert!(edit(&mut b, "", Some(&json!([]))).unwrap_or_else(|e| panic!("{}", e.wire())));
         assert_eq!(b, json!([]));
     }
     /// 非法配置在首次协商前失败，错误不引用原值。

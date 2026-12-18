@@ -12,6 +12,27 @@ pub struct RunKey {
     pub instance_id: String,
 }
 
+/// Why request data cannot be exposed for an otherwise visible run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HistoryUnavailable {
+    /// Restart with a version that guarantees source-side redaction.
+    SourceRedactionMissing,
+}
+
+/// Supported read paths derived from the verified snapshot's advertised operations.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReadCapabilities {
+    /// The instance supports both a subscription and the pages needed to join it.
+    pub history_feed: bool,
+    /// A detail document can be requested independently of the history feed.
+    pub detail: bool,
+    /// On-demand body chunks are supported.
+    pub body: bool,
+}
+
 /// A discovered port, including stopped ports awaiting restoration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -26,12 +47,20 @@ pub struct InstanceSummary {
     pub version: Option<String>,
     /// Run start time in Unix milliseconds, independent of the time it was discovered.
     pub started_at: Option<u64>,
+    /// Why this run started; keep future spellings, distinguish an old record from no record.
+    pub launch_reason: Option<String>,
+    /// Source-redacted note for this start; absent when no note was recorded.
+    pub launch_note: Option<String>,
     /// What the latest enumeration established.
     pub liveness: super::Presence,
     /// Whether this port is waiting for restoration.
     pub restore_pending: bool,
     /// Machine-readable reason restoration has not happened.
     pub restore_reason: Option<String>,
+    /// Read operations supported by this run (before applying redaction policy).
+    pub reads: ReadCapabilities,
+    /// Machine-readable history restriction established by the verified snapshot.
+    pub history_unavailable: Option<HistoryUnavailable>,
     /// Where state updates currently come from.
     pub feed: super::Feed,
     /// Verified operational state; absent when not live.
@@ -43,9 +72,25 @@ pub struct InstanceSummary {
 #[non_exhaustive]
 pub struct StateSnapshot {
     /// Lifecycle phase; unrecognized phases are not evidence of death.
+    #[serde(deserialize_with = "deserialize_lifecycle")]
     pub state: String,
     /// Counters since this run started.
     pub activity: RunActivity,
+}
+
+pub(super) fn lifecycle(state: crate::wire::InstanceState) -> String {
+    use crate::wire::InstanceState::*;
+    match state {
+        Starting => "starting",
+        Serving => "serving",
+        SwapPrepared => "swap_prepared",
+        Stopping => "stopping",
+        Unknown => "unknown",
+    }
+    .into()
+}
+fn deserialize_lifecycle<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    crate::wire::InstanceState::deserialize(input).map(lifecycle)
 }
 
 /// Run-local activity; these counters never span restarts.
@@ -114,6 +159,9 @@ pub struct Buckets {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RequestSummary {
+    /// Run-local record mutation counter, independent of subscription delivery order.
+    #[serde(default)]
+    pub revision: u64,
     /// Server-generated identifier for detail and body reads.
     pub request_id: String,
     /// Sequence within this run; sorts newest first.

@@ -124,12 +124,31 @@ fn transform_error_display_carries_reason() {
             .contains("stages")
     );
 }
-/// spawn 始终只有一个 0 号槽。
+/// 第一个一次性进程已读到请求但不能回信，第二个仍可完成；线上编号相同，实际 PID 不同。
 #[tokio::test]
-async fn spawn_mode_pool_max_is_one() {
-    let p = pool(Process::Spawn, "echo", |_| {});
-    assert_eq!(p.entry.pool_max, 4);
-    assert_eq!(p.turns.available_permits(), 1);
+async fn spawn_messages_overlap_up_to_pool_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("release");
+    let obs = dir.path().join("seen");
+    let p = pool(Process::Spawn, "gate-request", |e| {
+        e.pool_max = 2;
+        e.timeout_secs = 0;
+        e.args.push(gate.display().to_string());
+        e.env
+            .insert("ECHO_OBSERVE".into(), obs.display().to_string());
+    });
+    let mut first = std::pin::pin!(call(&p, "blocked", false));
+    tokio::select! {_=&mut first=>panic!("completed before release"),_=wait_observed(&obs,"request",1)=>{}}
+    assert_eq!(
+        p.turns.available_permits(),
+        1,
+        "second message cannot enter"
+    );
+    let second = worker(call(&p, "other", false).await.unwrap(), "other");
+    std::fs::write(gate, b"ok").unwrap();
+    let first = worker(first.await.unwrap(), "blocked");
+    assert!(first.starts_with("0/") && second.starts_with("0/"));
+    assert_ne!(first, second);
 }
 /// persistent 复用的是原进程，而不是碰巧编号相同的另一个进程。
 #[tokio::test]
@@ -358,7 +377,7 @@ async fn reply_limit_is_enforced_before_newline_or_eof() {
     let mut endless = BufReader::with_capacity(7, tokio::io::repeat(b'x'));
     assert!(matches!(
         read_reply(&mut endless, 31).await,
-        Err(Fault::Invalid)
+        Err(Fault::TooLarge)
     ));
     for (input, ok) in [(b"abc\n".as_slice(), true), (b"abcd\n", false)] {
         let mut r = BufReader::with_capacity(2, input);
@@ -369,6 +388,53 @@ async fn reply_limit_is_enforced_before_newline_or_eof() {
         read_reply(&mut partial, 100).await,
         Err(Fault::Died)
     ));
+}
+
+/// 本地输入失败不算进程失败：准备失败的 worker 可归还，已经交到写入路径的
+/// 会话则丢弃，以免部分帧污染下次请求；两种情况都不能打开熔断器。
+#[tokio::test]
+async fn response_spool_failures_do_not_trip_the_worker_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pool(Process::Persistent, "echo", |e| {
+        e.breaker_failures = 1;
+        e.stages = vec![crate::config::file::Stage::Response];
+    });
+    let message = || {
+        wire::ResponseMessage::new(
+            wire::Context::new("response".into()),
+            wire::RequestMeta::new("GET".into(), "http://localhost/test".into()),
+            wire::Response::new(200),
+        )
+    };
+    let absent = || crate::proxy::SpooledBody::Disk {
+        path: dir.path().join("missing"),
+        len: 10,
+    };
+    let turn = p.turn(false).await.unwrap();
+    assert!(matches!(
+        turn.send_response(message(), &absent(), Some(dir.path()), 5)
+            .await,
+        Err(Fault::LocalIo)
+    ));
+    assert_eq!(p.idle.lock().unwrap().len(), 1);
+    assert_eq!(p.snapshot().1["breaker"]["failures"], 0);
+    let turn = p.turn(false).await.unwrap();
+    assert!(matches!(
+        turn.send_with_frame(
+            Frame {
+                kind: FrameKind::Response,
+                body: absent()
+            },
+            5,
+            None
+        )
+        .await,
+        Err(Fault::LocalIo)
+    ));
+    assert_eq!(p.idle.lock().unwrap().len(), 0);
+    assert_eq!(p.snapshot().1["breaker"]["failures"], 0);
+    assert_eq!(p.snapshot().1["breaker"]["state"], "closed");
+    p.shutdown().await;
 }
 
 /// 模拟 stderr 被其他进程继承：原进程被强制丢弃后，永不就绪的读取任务仍会随 worker 取消。
@@ -608,7 +674,7 @@ async fn shutdown_reaps_a_checked_out_worker_before_returning() {
         p.ids.lock().unwrap().is_empty(),
         "shutdown returned before the child exited"
     );
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     assert_eq!(crate::process::process_exited(pid), Some(true));
     assert!(matches!(p.turn(false).await, Err(Fault::Died)));
     drop(held);
@@ -677,7 +743,7 @@ async fn revoked_ticket_prevents_the_first_runtime_hello_byte() {
     let a = p.admit().unwrap();
     p.complete(&a, Some(&Fault::Protocol));
     assert!(matches!(
-        p.handshake(&mut w, 0, Some(&a)).await,
+        p.handshake(&mut w, 0, Some(&a), false).await,
         Err(Fault::Open { .. })
     ));
     w.finish().await;
@@ -1011,4 +1077,311 @@ async fn cancelled_written_open_drains_then_aborts_on_the_same_worker() {
     assert_eq!(abort["stream_id"], "r/1");
     assert_eq!(abort["reason"]["code"], "client_gone");
     assert_eq!(p.snapshot().1["breaker"]["failures"], 0);
+}
+
+/// 老代请求和流在重启期间保持原 PID；同时新池能在旧的唯一名额未归还时完成往返。
+#[tokio::test]
+async fn restarting_preserves_busy_request_and_stream() {
+    let d = tempfile::tempdir().unwrap();
+    let gate = d.path().join("release");
+    let events = d.path().join("events");
+    let old = pool(Process::Persistent, "gate-request", |e| {
+        e.pool_max = 1;
+        e.timeout_secs = 0;
+        e.args.push(gate.display().to_string());
+        e.env
+            .insert("ECHO_OBSERVE".into(), events.display().to_string());
+    });
+    let slot = FormatSlot::new(old.clone());
+    let (mut stream, (open, _)) = old
+        .open_stream(stream_frame("live", true), false, None)
+        .await
+        .unwrap();
+    let mut request = std::pin::pin!(call(&old, "blocked", false));
+    tokio::select! {_=&mut request=>panic!("early return"),_=wait_observed(&events,"request",1)=>{}}
+    assert!(matches!(
+        slot.reserve_restart().unwrap().await.unwrap(),
+        aproxy_ipc::wire::RestartOutcome::Restarted { .. }
+    ));
+    let current = slot.current();
+    let new = worker(call(&current, "after", false).await.unwrap(), "after");
+    std::fs::write(gate, b"release").unwrap();
+    let busy = worker(request.await.unwrap(), "blocked");
+    let end = stream.event(stream_frame("live", false)).await.unwrap().0;
+    assert_eq!(end.state, open.state);
+    stream.finish();
+    assert_ne!(
+        new.split_once('/').unwrap().1,
+        busy.split_once('/').unwrap().1
+    );
+    let observed = wait_observed(&events, "stream", 2).await;
+    assert_eq!(observed[0]["pid"], observed[1]["pid"]);
+    assert_ne!(
+        observed[0]["pid"].to_string(),
+        new.split_once('/').unwrap().1
+    );
+    wait_observed(&events, "eof", 2).await;
+    current.open_at_startup(Fault::Spawn);
+    assert_eq!(slot.snapshot().1["breaker"]["state"], "open");
+    slot.reserve_restart().unwrap().await.unwrap();
+    assert_eq!(
+        slot.snapshot().1["breaker"],
+        serde_json::json!({"state":"closed","failures":0})
+    );
+    slot.current().shutdown().await;
+}
+
+/// 错帧、进程退出和超限只淘汰控制进程；合法 fail 则沿用同一序列与 PID。
+#[tokio::test]
+async fn control_faults_do_not_touch_request_workers() {
+    use aproxy_ipc::wire::{ControlIssue as E, ControlReply};
+    use serde_json::{Value, json};
+    let p = pool(Process::Persistent, "control-role", |e| {
+        e.required = true;
+        e.pool_max = 1;
+        e.breaker_failures = 1;
+    });
+    p.probe().await.unwrap();
+    let data = worker(call(&p, "a", false).await.unwrap(), "a");
+    let pid = || p.control_call("pid", Value::Null);
+    let mut id = pid().await.unwrap();
+    let fail = p.control_call("fail", Value::Null).await.unwrap();
+    assert!(matches!(fail,ControlReply::Fail{fail} if fail.code=="refused"));
+    assert_eq!(pid().await.unwrap(), id);
+    for (method, issue) in [
+        ("crash", E::Protocol),
+        ("oversize", E::TooLarge),
+        ("wrong-seq", E::Protocol),
+        ("invalid", E::Protocol),
+    ] {
+        assert_eq!(p.control_call(method, Value::Null).await, Err(issue));
+        assert_eq!(worker(call(&p, "b", false).await.unwrap(), "b"), data);
+        let next = pid().await.unwrap();
+        assert_ne!(next, id);
+        id = next;
+    }
+    assert_eq!(
+        p.snapshot().1["breaker"],
+        json!({"state":"closed","failures":0})
+    );
+    let slot = FormatSlot::new(p.clone());
+    slot.reserve_restart().unwrap().await.unwrap();
+    assert_ne!(
+        slot.current()
+            .control_call("pid", Value::Null)
+            .await
+            .unwrap(),
+        id
+    );
+    slot.current().shutdown().await;
+}
+/// 用程序观察到的帧确定超时起点；推进单调时钟分别验证调用截止与空闲 EOF。
+#[tokio::test]
+async fn control_deadline_and_idle_retirement() {
+    use aproxy_ipc::wire::ControlIssue;
+    use serde_json::Value;
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("events");
+    let p = pool(Process::Persistent, "control-role", |e| {
+        e.worker_idle_secs = 0;
+        e.env
+            .insert("ECHO_OBSERVE".into(), log.display().to_string());
+    });
+    p.probe().await.unwrap();
+    let id = p.control_call("pid", Value::Null).await.unwrap();
+    let mut hang = std::pin::pin!(p.control_call("hang", Value::Null));
+    tokio::select! {_=&mut hang=>panic!("early reply"),_=wait_observed(&log,"control",2)=>{}}
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(hang.await, Err(ControlIssue::Timeout));
+    tokio::time::resume();
+    let next = p.control_call("pid", Value::Null).await.unwrap();
+    assert_ne!(next, id);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    wait_observed(&log, "eof", 1).await;
+    assert_ne!(p.control_call("pid", Value::Null).await.unwrap(), next);
+    p.shutdown().await;
+}
+/// 活跃调用持住控制管道时再提交十七次；第十七个等待者被拒，数据管道不必等它们。
+#[tokio::test]
+async fn control_waiting_capacity_is_independent() {
+    use aproxy_ipc::wire::ControlIssue;
+    use serde_json::{Value, json};
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("events");
+    let gate = d.path().join("gate");
+    let p = pool(Process::Persistent, "control-role", |e| {
+        e.pool_max = 1;
+        e.env
+            .insert("ECHO_OBSERVE".into(), log.display().to_string());
+    });
+    p.probe().await.unwrap();
+    // 外部进程用真实管道；阻塞任务存活时 Tokio 不会因为运行队列暂时为空而自动快进。
+    tokio::time::pause();
+    let (release_clock, clock) = std::sync::mpsc::channel::<()>();
+    let watchdog = tokio::task::spawn_blocking(move || clock.recv_timeout(Duration::from_secs(30)));
+    let mut held = std::pin::pin!(p.control_call("hold", json!(gate)));
+    tokio::select! {_=&mut held=>panic!("early reply"),_=wait_observed(&log,"control",1)=>{}}
+    let mut queue = Vec::new();
+    for _ in 0..16 {
+        let mut f = Box::pin(p.control_call("pid", Value::Null));
+        assert!(futures_util::poll!(&mut f).is_pending());
+        queue.push(f);
+    }
+    assert_eq!(
+        p.control_call("pid", Value::Null).await,
+        Err(ControlIssue::Busy)
+    );
+    assert_eq!(
+        worker(call(&p, "data", false).await.unwrap(), "data")
+            .split('/')
+            .count(),
+        2
+    );
+    std::fs::write(gate, b"release").unwrap();
+    held.await.unwrap();
+    for r in futures_util::future::join_all(queue).await {
+        r.unwrap();
+    }
+    release_clock.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    tokio::time::resume();
+    p.shutdown().await;
+}
+
+/// 迟到的合法序号不是下一调用的回信；真正的下一条必须由干净进程处理。
+#[tokio::test]
+async fn idle_control_stray_with_expected_sequence_is_discarded() {
+    use serde_json::{Value, json};
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("events");
+    let gate = d.path().join("release");
+    let p = pool(Process::Persistent, "control-role", |e| {
+        e.env
+            .insert("ECHO_OBSERVE".into(), log.display().to_string());
+    });
+    p.probe().await.unwrap();
+    let first = p.control_call("pid", Value::Null).await.unwrap();
+    p.control_call("unsolicited", json!(gate)).await.unwrap();
+    std::fs::write(&gate, b"").unwrap();
+    wait_observed(&log, "stray-written", 1).await;
+    let next = p.control_call("pid", Value::Null).await.unwrap();
+    assert_ne!(first, next);
+    assert!(serde_json::to_value(next).unwrap()["result"].is_u64());
+    p.shutdown().await;
+}
+/// 排队者在交接时已过期：既不写控制帧，也不丢弃刚归还的健康进程。
+#[tokio::test]
+async fn expired_control_handoff_keeps_idle_session() {
+    use aproxy_ipc::wire::ControlIssue;
+    use serde_json::Value;
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("events");
+    let gate = d.path().join("release");
+    let p = pool(Process::Persistent, "control-role", |e| {
+        e.env
+            .insert("ECHO_OBSERVE".into(), log.display().to_string());
+    });
+    p.probe().await.unwrap();
+    let pid = p.control_call("pid", Value::Null).await.unwrap();
+    let mut held = std::pin::pin!(p.control_call("hold", serde_json::json!(gate)));
+    tokio::select! {_=&mut held=>panic!("early reply"),_=wait_observed(&log,"control",2)=>{}}
+    let mut late = std::pin::pin!(p.control_call("crash", Value::Null));
+    assert!(futures_util::poll!(&mut late).is_pending());
+    std::fs::write(gate, b"").unwrap();
+    held.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(late.await, Err(ControlIssue::Timeout));
+    tokio::time::resume();
+    assert_eq!(p.control_call("pid", Value::Null).await.unwrap(), pid);
+    p.shutdown().await;
+}
+/// 控制 hello 超过自身的 64 KiB 限制，与超大控制回信一样报 too-large。
+#[tokio::test]
+async fn oversized_control_hello_reports_size() {
+    let p = pool(Process::Persistent, "control-role", |e| {
+        e.env
+            .insert("ECHO_OVERSIZE_CONTROL_HELLO".into(), "1".into());
+    });
+    p.probe().await.unwrap();
+    assert_eq!(
+        p.control_call("pid", serde_json::Value::Null).await,
+        Err(aproxy_ipc::wire::ControlIssue::TooLarge)
+    );
+    p.shutdown().await;
+}
+
+/// 一次性候选进程能先给出完全合法的 hello，再在 EOF 时写出杂字节；它不能发布任何能力。
+#[tokio::test]
+async fn rejected_probe_keeps_control_and_breaker_facts() {
+    use serde_json::Value;
+    let d = tempfile::tempdir().unwrap();
+    let broken = d.path().join("stray");
+    let old = pool(Process::Spawn, "control-role", |e| {
+        e.args.push(broken.display().to_string())
+    });
+    old.probe().await.unwrap();
+    let slot = FormatSlot::new(old.clone());
+    let pid = old.control_call("pid", Value::Null).await.unwrap();
+    old.open_at_startup(Fault::Spawn);
+    let before = slot.snapshot();
+    std::fs::write(broken, b"").unwrap();
+    assert!(
+        matches!(slot.reserve_restart().unwrap().await.unwrap(), aproxy_ipc::wire::RestartOutcome::HandshakeFailed {reason,..} if reason=="protocol")
+    );
+    assert!(Arc::ptr_eq(&old, &slot.current()));
+    assert_eq!(slot.snapshot(), before);
+    assert_eq!(
+        slot.current()
+            .control_call("pid", Value::Null)
+            .await
+            .unwrap(),
+        pid
+    );
+    old.shutdown().await;
+}
+/// 一代仍借着进程，下一次候选握手又遇到停机。观察代本身释放与 wait 后登记表清空，而非仅观察 EOF。
+#[tokio::test]
+async fn draining_during_restart_releases_generation_and_child_owners() {
+    let d = tempfile::tempdir().unwrap();
+    let gate = d.path().join("hello");
+    let log = d.path().join("events");
+    std::fs::write(&gate, b"").unwrap();
+    let old = pool(Process::Persistent, "gate-hello", |e| {
+        e.args.push(gate.display().to_string());
+        e.env
+            .insert("ECHO_OBSERVE".into(), log.display().to_string());
+    });
+    let slot = FormatSlot::new(old.clone());
+    let weak = Arc::downgrade(&old);
+    let ids = old.ids.clone();
+    let held = old.turn(false).await.unwrap();
+    assert!(matches!(
+        slot.reserve_restart().unwrap().await.unwrap(),
+        aproxy_ipc::wire::RestartOutcome::Restarted { .. }
+    ));
+    let before = slot.snapshot();
+    std::fs::remove_file(&gate).unwrap();
+    let mut probe = std::pin::pin!(slot.reserve_restart().unwrap());
+    tokio::select! {_=&mut probe=>panic!("ungated hello"),_=wait_observed(&log,"hello",3)=>{}}
+    slot.begin_drain();
+    assert_eq!(
+        worker(held.send(request_frame("held"), 0).await.unwrap().0, "held")
+            .split('/')
+            .count(),
+        2
+    );
+    drop(old);
+    assert!(weak.upgrade().is_none());
+    std::fs::write(gate, b"").unwrap();
+    assert!(matches!(
+        probe.await,
+        Err(aproxy_ipc::wire::Rejection::InvalidState("stopping"))
+    ));
+    assert_eq!(slot.snapshot(), before);
+    slot.current().shutdown().await;
+    assert!(ids.lock().unwrap().is_empty());
 }

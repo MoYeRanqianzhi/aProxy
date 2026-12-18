@@ -10,16 +10,20 @@
 //!   由 `src/daemon.rs` 的单测读回 DACL 核对。
 
 mod common;
+use common::ReportExit as _;
 use common::TestHome;
-#[cfg(unix)]
-use common::free_port;
 
 use std::path::Path;
 use std::process::Command;
 
 /// 在 `home` 里运行一条 aproxy 命令，要求它成功，返回 stdout。
 fn aproxy_ok(home: &TestHome, args: &[&str]) -> String {
-    let out = home.cmd().args(args).output().expect("运行 aproxy 失败");
+    let out = home
+        .cmd()
+        .args(args)
+        .output()
+        .report_exit()
+        .expect("运行 aproxy 失败");
     assert!(
         out.status.success(),
         "{args:?} 失败：{}{}",
@@ -45,6 +49,7 @@ fn loosen(home: &Path) {
             .arg(home)
             .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
             .output()
+            .report_exit()
             .expect("运行 icacls 失败");
         assert!(
             out.status.success(),
@@ -140,6 +145,7 @@ fn connect_as(sudo_args: &[&str], socket: &Path) -> String {
         .arg(CLIENT)
         .arg(socket)
         .output()
+        .report_exit()
         .expect("运行 python3 客户端失败");
     assert!(
         out.status.success(),
@@ -162,20 +168,17 @@ fn control_socket_refuses_other_users_and_admits_root() {
     let other = std::env::var("APROXY_TEST_OTHER_USER")
         .expect("APROXY_TEST_OTHER_USER 应是一个已存在的、不是本用户的用户名");
     let home = TestHome::new();
-    let port = free_port();
     let cfg = home.path().join("access.toml");
     std::fs::write(
         &cfg,
-        format!(
-            "base_url = \"https://access-test.example.com\"\nlisten_addr = \"127.0.0.1:{port}\"\n"
-        ),
+        "base_url = \"https://access-test.example.com\"\nlisten_addr = \"127.0.0.1:0\"\n",
     )
     .unwrap();
-    home.stop_on_drop(port);
     let out = home
         .cmd()
-        .args(["start", "--config", cfg.to_str().unwrap()])
+        .args(["start", "--json", "--config", cfg.to_str().unwrap()])
         .output()
+        .report_exit()
         .expect("运行 aproxy 失败");
     assert!(
         out.status.success(),
@@ -184,6 +187,7 @@ fn control_socket_refuses_other_users_and_admits_root() {
     );
 
     let run = home.path().join("run");
+    let port = home.track_started_port(&common::output_document(&out));
     let socket = run.join(format!("{port}.sock"));
     {
         use std::os::unix::fs::PermissionsExt;

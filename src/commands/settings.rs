@@ -4,6 +4,8 @@
 //! 密钥的明文：密钥显示成占位对象 `{"secret":true}`，URL 里的口令打码；把占位对象原样写回
 //! 等于不改。
 
+use super::super::boot;
+use aproxy_ipc::i18n::current;
 use std::path::Path;
 
 use aproxy::cli::SettingsCmd;
@@ -14,7 +16,9 @@ use aproxy_ipc::code::EXIT_CONFIG;
 use aproxy_ipc::diag::Diagnostic;
 use serde_json::{Value, json};
 
-use super::{Failure, print_doc, say};
+use super::{Failure, config_text, print_doc, say};
+#[path = "../i18n/settings.rs"]
+mod text;
 
 /// 查看或修改当前 home 的设置；只有写入全局默认值时才需要异步查询运行中的实例。
 pub(crate) async fn handle_settings_cmd(cmd: SettingsCmd) {
@@ -61,16 +65,17 @@ fn effective_or_exit(path: &Path, json: bool) -> Value {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            eprintln!("读取 settings.json 失败: {e}\n文件: {}", path.display());
-            crate::util::exit(1)
-        }
+        Err(e) => Failure::rendered(
+            "command_failed",
+            |lang| text::read(lang, &e, path.display()),
+            json!({}),
+        )
+        .exit(json),
     };
     match edit::effective_value(text.as_deref()) {
         Some(value) => value,
         None => {
-            let message =
-                "settings.json 不是合法的 JSON 对象，只能手工修复（或删除它，回到内置默认）:";
+            let message = |lang| text::invalid_object(lang).to_owned();
             let errors: Vec<_> = settings::read(path)
                 .diagnostics
                 .into_iter()
@@ -78,9 +83,10 @@ fn effective_or_exit(path: &Path, json: bool) -> Value {
                 .collect();
             if json {
                 print_errors(&errors);
-                Failure::new("config_invalid", message, json!({"diagnostics": errors})).exit(json);
+                Failure::rendered("config_invalid", message, json!({"diagnostics": errors}))
+                    .exit(json);
             }
-            eprintln!("{message}");
+            eprintln!("{}", message(current()));
             print_errors(&errors);
             crate::util::exit(EXIT_CONFIG as i32)
         }
@@ -93,22 +99,21 @@ fn exit_if_invalid(path: &Path, loaded: &settings::Loaded) {
         return;
     }
     eprintln!();
-    eprintln!("settings.json 有错误:");
+    eprintln!("{}", boot::settings_errors(current()));
     print_errors(&loaded.diagnostics);
-    print_repair_hints(path);
+    print_repair_hints(path, loaded);
     crate::util::exit(EXIT_CONFIG as i32)
 }
 
 /// 只列出阻止使用这份设置的诊断，警告不当作错误报告。
 fn print_errors(diagnostics: &[Diagnostic]) {
     for d in diagnostics.iter().filter(|d| d.is_error()) {
-        eprintln!("  {}", aproxy::ops::start::render_diagnostic(d));
+        eprintln!("  {}", aproxy::ops::start::render_diagnostic(d, current()));
     }
 }
 
 /// 怎样修：每个出问题的键给一条删除它的命令，外加整个删掉文件这条退路。
-pub(crate) fn print_repair_hints(path: &std::path::Path) {
-    let loaded = settings::read(path);
+pub(crate) fn print_repair_hints(path: &std::path::Path, loaded: &settings::Loaded) -> bool {
     let mut keys: Vec<&str> = loaded
         .diagnostics
         .iter()
@@ -120,15 +125,20 @@ pub(crate) fn print_repair_hints(path: &std::path::Path) {
     keys.dedup();
     eprintln!();
     if !keys.is_empty() {
-        eprintln!("逐项修复（删掉出问题的键，或用 aproxy settings set <键> <值> 改对）:");
+        eprintln!("{}", boot::repair_keys(current()));
         for key in keys {
             eprintln!("  aproxy settings unset '{key}'");
         }
     }
-    eprintln!(
-        "也可以删除整个文件回到内置默认（别名与全局默认会一并丢失）: {}",
-        path.display()
-    );
+    eprintln!("{}", boot::remove_settings(current(), path.display()));
+    if aproxy::migrate::Kind::Settings.legacy_file(path) {
+        eprintln!(
+            "{}",
+            aproxy_ipc::i18n::diagnostic::Reason::LegacyConfig.render(current())
+        );
+        return true;
+    }
+    false
 }
 
 /// 写一个键。`--json` 文档里的 `value` 取写完之后这个键的生效值：删掉一个键之后露出来的
@@ -161,12 +171,15 @@ async fn apply(path: &Path, change: edit::Change, json: bool) {
         return;
     }
     if applied.changed {
-        say(json, format_args!("已保存到 {}", applied.file.display()));
+        say(json, config_text::saved(current(), applied.file.display()));
     } else {
-        say(json, format_args!("没有变化: {}", applied.file.display()));
+        say(
+            json,
+            config_text::unchanged(current(), applied.file.display()),
+        );
     }
     if !ports.is_empty() {
-        eprintln!("运行中的实例要重启才用上这次改动:");
+        eprintln!("{}", config_text::restart(current()));
         for port in ports {
             eprintln!("  aproxy restart {port}");
         }
@@ -199,7 +212,7 @@ async fn running_ports() -> Vec<u16> {
 
 /// 编辑失败的两种输出共用错误码与说明；I/O 错误以 1 退出，由命令出口补齐错误文档。
 fn fail(error: &EditError, path: &Path, json: bool) -> ! {
-    let message = settings::describe_edit_error(error, path);
+    let message = |lang| settings::describe_edit_error(error, path, lang);
     let (code, details) = match error {
         EditError::BadKey(_) => ("usage", json!({"reason": "bad_key_path"})),
         EditError::Syntax(d) | EditError::Invalid(d) => {
@@ -209,18 +222,15 @@ fn fail(error: &EditError, path: &Path, json: bool) -> ! {
             "write_conflict",
             json!({"file": path.display().to_string()}),
         ),
-        EditError::Io(_) => {
-            eprintln!("{message}");
-            crate::util::exit(1)
-        }
+        EditError::Io(_) => ("command_failed", json!({})),
     };
-    Failure::new(code, message, details).exit(json)
+    Failure::rendered(code, message, details).exit(json)
 }
 
 fn print_json(value: &Value) {
     println!(
         "{}",
-        serde_json::to_string_pretty(value).expect("JSON 值总能序列化")
+        serde_json::to_string_pretty(value).expect("JSON values must serialize")
     );
 }
 
@@ -231,10 +241,7 @@ fn print_json(value: &Value) {
 /// - 其余的键只收 JSON 值。
 fn parse_value(key: &str, raw: &str, json: bool) -> Value {
     let raw = if raw == "-" {
-        crate::util::read_secret_line().unwrap_or_else(|e| {
-            eprintln!("{e}");
-            crate::util::exit(1)
-        })
+        crate::util::read_secret_line().unwrap_or_else(|e| e.exit(json))
     } else {
         raw.to_string()
     };
@@ -252,10 +259,12 @@ fn parse_value(key: &str, raw: &str, json: bool) -> Value {
         };
     }
     parsed.unwrap_or_else(|e| {
-        let message = format!(
-            "{key} 的值要写成 JSON（例如 true、30、\"text\"、[\"a\"]、{{\"k\":1}}），解析失败: {e}"
-        );
-        Failure::new("usage", message, json!({"reason": "bad_value"})).exit(json)
+        Failure::rendered(
+            "usage",
+            |lang| text::not_json(lang, key, &e),
+            json!({"reason": "bad_value"}),
+        )
+        .exit(json)
     })
 }
 

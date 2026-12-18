@@ -9,6 +9,8 @@
 //! 状态机推进，不是版本差异；verifying 的 version==target 对同版本成立）。
 
 mod common;
+use common::CopiedExecutable;
+use common::ReportExit as _;
 use common::{TestHome, free_port};
 
 use std::process::{Command, Stdio};
@@ -17,6 +19,28 @@ use std::time::{Duration, Instant};
 struct TestEnv {
     home: TestHome,
     port: u16,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // 在 TestHome 清场前留证。完整现场可能含私有拉起规格，只打印阶段和错误。
+            use aproxy::install::state::{ExitEvidence, load_in};
+            if let Some(s) = load_in(self.home.path()) {
+                eprintln!(
+                    "installer pid={} phase={:?} failed_at={:?} code={:?} reason={:?} exit={:?}",
+                    s.installer_pid,
+                    s.phase,
+                    s.failed_at,
+                    s.error_code,
+                    s.last_error,
+                    ExitEvidence::read(self.home.path(), &s).map(|e| e.reason)
+                );
+            } else {
+                eprintln!("installer state absent or unreadable");
+            }
+        }
+    }
 }
 
 impl TestEnv {
@@ -90,7 +114,7 @@ fn bin_works(home: &TestHome) -> bool {
     let bin = aproxy::install::swap::bin_path_in(home.path());
     home.cmd_with(&bin)
         .arg("--version")
-        .output()
+        .output_ready()
         .is_ok_and(|out| {
             out.status.success()
                 && aproxy::install::staging::version_of(&bin, &String::from_utf8_lossy(&out.stdout))
@@ -117,7 +141,11 @@ fn residues(home: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// 路径是 bin 里一个让位的旧二进制（`aproxy.old-…`）
 #[cfg(unix)]
 fn is_retired_old(home: &std::path::Path, path: &std::path::Path) -> bool {
-    path.parent() == Some(aproxy::install::swap::bin_dir_in(home).as_path())
+    // 镜像路径可能已经解析了 /tmp 或 /var 的符号链接，目录按真实路径比较。
+    path.parent().unwrap().canonicalize().unwrap()
+        == aproxy::install::swap::bin_dir_in(home)
+            .canonicalize()
+            .unwrap()
         && path
             .file_name()
             .and_then(|n| n.to_str())
@@ -138,6 +166,7 @@ fn install_from_without_instances_fast_path() {
     let out = env
         .install_cmd(&["--from", &from.display().to_string(), "--no-skills"])
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -169,6 +198,63 @@ fn install_from_without_instances_fast_path() {
     //（bin_works 已覆盖 --version 试跑）
 }
 
+#[test]
+fn install_warns_about_live_records_without_control_endpoints() {
+    for json in [false, true] {
+        let env = TestEnv::new();
+        env.seed_bin();
+        // 登记仍存活的身份，不建控制端点；无须冻结真实实例或依赖 IPC 超时。
+        let pid = std::process::id();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let record = aproxy::daemon::InstanceRecord {
+            pid,
+            start: aproxy_ipc::ledger::start_marker(pid).unwrap(),
+            instance_id: "01d1506a2de7f901".into(),
+            version: "0.2.0-beta.1".into(),
+            listen_addr: addr.to_string(),
+            config_path: None,
+            base_url: "http://127.0.0.1/".into(),
+            started_at: 1,
+            log_path: None,
+            foreground: false,
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
+        };
+        let run = env.home().join("run");
+        aproxy::daemon::write_instance_file_in(&run, &record).unwrap();
+        let from = env.source_file("unresponsive");
+        let mut cmd = env.install_cmd(&["--from", from.to_str().unwrap(), "--no-skills"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().report_exit().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        if json {
+            for line in stdout.lines() {
+                serde_json::from_str::<serde_json::Value>(line).unwrap();
+            }
+            assert!(stdout.contains(r#""outcome":"installed""#), "{stdout}");
+        } else {
+            assert!(
+                stdout.contains("The target version has taken over"),
+                "{stdout}"
+            );
+        }
+        let line = format!(
+            "Installed. Instance on port {port} (pid {pid}) did not answer and was not replaced; it still runs the old version. Run `aproxy restart {port}` once it answers."
+        );
+        assert_eq!(stderr.lines().filter(|s| *s == line).count(), 1, "{stderr}");
+        assert_eq!(
+            aproxy::daemon::read_instance_file_in(&run, &port.to_string()),
+            Some(record)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. 有实例滚动重启：实例跑在规范 bin → install --from → 交给 staging 里的
 //    目标二进制 → 广播 ACK → swap →（Windows 再交给 bin 里的二进制）→ 滚动
@@ -196,7 +282,7 @@ fn install_from_with_instance_rolling_restart() {
         .serve_cmd_with(&bin, &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     let old_pid = child.id();
     std::mem::forget(child);
@@ -222,14 +308,16 @@ fn install_from_with_instance_rolling_restart() {
     let mut output = String::new();
     let _ = installer.stdout.take().unwrap().read_to_string(&mut output);
     let _ = installer.stderr.take().unwrap().read_to_string(&mut output);
-    let status = installer.wait().unwrap();
+    let status = installer.wait().report_exit().unwrap();
     assert!(
         done,
         "安装未在预期时间内完成（状态文件残留）; 输出: {output}"
     );
     // 交棒后 CLI 等到接手者终验通过才退出：退出码 0 + 完成提示即真实结局
     assert!(
-        status.success() && output.contains("新版本进程已接手安装") && output.contains("安装完成"),
+        status.success()
+            && output.contains("The target version has taken over")
+            && output.contains("Installation complete"),
         "CLI 应交棒、在接手者完成后以 0 退出并报告完成; 输出: {output}"
     );
 
@@ -262,7 +350,8 @@ fn install_from_with_instance_rolling_restart() {
         .home
         .cmd()
         .args(["stop", &env.port.to_string()])
-        .output();
+        .output()
+        .report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +383,7 @@ async fn jurisdiction_check_rejects_foreign_binary() {
         .serve_cmd_with(&foreign_bin, &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     std::mem::forget(child);
     let run_dir = env.home().join("run");
@@ -312,7 +401,10 @@ async fn jurisdiction_check_rejects_foreign_binary() {
     let err = aproxy::install::flow::check_jurisdiction(&run_dir, &env.home(), false)
         .await
         .unwrap_err();
-    assert!(err.contains("--adopt"), "应指路 --adopt: {err}");
+    assert!(
+        err.render(aproxy_ipc::i18n::Lang::En).contains("--adopt"),
+        "应指路 --adopt: {err}"
+    );
     // adopt 豁免
     assert!(
         aproxy::install::flow::check_jurisdiction(&run_dir, &env.home(), true)
@@ -320,7 +412,11 @@ async fn jurisdiction_check_rejects_foreign_binary() {
             .is_ok()
     );
     // 在线路径同样拒绝，且在任何下载之前（显式版本号跳过 latest 查询）
-    let out = env.install_cmd(&["9.9.9", "--no-skills"]).output().unwrap();
+    let out = env
+        .install_cmd(&["9.9.9", "--no-skills"])
+        .output()
+        .report_exit()
+        .unwrap();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -328,13 +424,17 @@ async fn jurisdiction_check_rejects_foreign_binary() {
     );
     assert!(!out.status.success(), "在线安装应被拒绝: {text}");
     assert!(text.contains("--adopt"), "在线安装应报管辖错误: {text}");
-    assert!(!text.contains("开始下载"), "管辖检查应先于下载: {text}");
+    assert!(
+        !text.contains("Downloading aProxy"),
+        "管辖检查应先于下载: {text}"
+    );
 
     let _ = env
         .home
         .cmd()
         .args(["stop", &env.port.to_string()])
-        .output();
+        .output()
+        .report_exit();
 }
 
 /// Windows：路径的 8.3 短名写法（GetShortPathNameW）。卷上没有生成短名时，返回的与
@@ -395,7 +495,7 @@ async fn jurisdiction_accepts_an_instance_started_through_a_short_path() {
         .serve_cmd_with(&short_bin, &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     let run_dir = env.home().join("run");
     let mut ready = false;
@@ -413,9 +513,10 @@ async fn jurisdiction_accepts_an_instance_started_through_a_short_path() {
         .home
         .cmd()
         .args(["stop", &env.port.to_string()])
-        .output();
+        .output()
+        .report_exit();
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.wait().report_exit();
 
     assert!(ready, "实例未就绪");
     assert!(
@@ -456,7 +557,7 @@ fn adopt_migrates_foreign_instance() {
         .serve_cmd_with(&foreign_bin, &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     std::mem::forget(child);
     let run_dir = env.home().join("run");
@@ -478,8 +579,9 @@ fn adopt_migrates_foreign_instance() {
     // CLI 交棒后会等接手者到达终点（状态为 done 或已清场）才以 0 退出——
     // 退出码即结局；此后只可能剩下状态文件清场与被等待者占用的旧镜像
     let out = env
-        .install_cmd(&["--adopt", "--no-skills"])
+        .install_cmd(&["--adopt", "--no-skills", "--no-path", "--no-shortcut"])
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -515,7 +617,8 @@ fn adopt_migrates_foreign_instance() {
         .home
         .cmd()
         .args(["stop", &env.port.to_string()])
-        .output();
+        .output()
+        .report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -536,9 +639,13 @@ fn abort_rolls_back_cleanly_before_swap() {
     std::fs::write(&staged, b"staged-content").unwrap();
     state.phase = aproxy::install::state::InstallPhase::Downloaded;
     state.staged_path = Some(staged.display().to_string());
-    aproxy::install::state::write_in(&home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(&home, state).unwrap();
 
-    let out = env.install_cmd(&["--abort"]).output().unwrap();
+    let out = env
+        .install_cmd(&["--abort"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(out.status.success(), "abort 应成功");
     assert!(
         !aproxy::install::state::state_path_in(&home).exists(),
@@ -559,9 +666,13 @@ fn abort_rejected_after_swap_phase() {
         aproxy::install::state::InstallSource::From,
     );
     state.phase = aproxy::install::state::InstallPhase::Swapped;
-    aproxy::install::state::write_in(&home, &mut state).unwrap();
+    aproxy::install::state::create_new_in(&home, state).unwrap();
 
-    let out = env.install_cmd(&["--abort"]).output().unwrap();
+    let out = env
+        .install_cmd(&["--abort"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1), "swapping 后 abort 应拒绝");
     assert!(
         aproxy::install::state::state_path_in(&home).exists(),
@@ -595,7 +706,7 @@ fn install_instance_failure_exits_nonzero_and_keeps_restore() {
         .serve_cmd_with(&bin, &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     let run_dir = env.home().join("run");
     let restore_file = aproxy::spec::restore_path_in(&run_dir, &env.port.to_string());
@@ -629,6 +740,7 @@ fn install_instance_failure_exits_nonzero_and_keeps_restore() {
     let out = env
         .install_cmd(&["--from", &from.display().to_string(), "--no-skills"])
         .output()
+        .report_exit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -638,19 +750,23 @@ fn install_instance_failure_exits_nonzero_and_keeps_restore() {
         "实例级失败必须非零退出（Windows 接力路径修复前为 0）; stdout: {stdout} stderr: {stderr}"
     );
     assert!(
-        stderr.contains("安装前的预检没有通过") && !stderr.contains("滚动已中止"),
+        stderr.contains("Precheck failed for the instance on port")
+            && !stderr.contains("Rolling restarts stopped"),
         "应给出预检诊断: {stderr}"
     );
     // 失败发生在接手的目标版本进程里，经 CLI 轮询 install.state 转告
     assert!(
-        stdout.contains("新版本进程已接手安装"),
+        stdout.contains("The target version has taken over"),
         "应交给目标版本驱动: {stdout}"
     );
     assert!(
         started.elapsed() < Duration::from_secs(120),
         "失败应在有限时间内报告"
     );
-    assert!(child.try_wait().unwrap().is_none(), "原进程应继续服务");
+    assert!(
+        child.try_wait().report_exit().unwrap().is_none(),
+        "原进程应继续服务"
+    );
 
     // .restore 以原参数保住（修复前被删）
     let restore_after = std::fs::read_to_string(aproxy::spec::restore_path_in(
@@ -698,7 +814,7 @@ fn unix_install_rolls_back_instance_to_preserved_old_binary() {
         .serve_cmd_with(&bin, &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     let old_pid = child.id();
     let run_dir = env.home().join("run");
@@ -721,16 +837,22 @@ fn unix_install_rolls_back_instance_to_preserved_old_binary() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let out = env
-        .install_cmd(&["--from", &fake.display().to_string(), "--no-skills"])
+        .install_cmd(&[
+            "--from",
+            &fake.display().to_string(),
+            "--allow-downgrade",
+            "--no-skills",
+        ])
         .output()
+        .report_exit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "应非零退出: {stderr}");
     assert!(
-        stderr.contains("旧二进制"),
+        stderr.contains("old binary"),
         "应说明已用旧二进制拉回: {stderr}"
     );
-    let _ = child.wait();
+    let _ = child.wait().report_exit();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -779,7 +901,7 @@ fn start_bin_instance(env: &TestEnv, name: &str) -> std::process::Child {
         .serve_cmd_with(aproxy::install::swap::bin_path_in(&env.home()), &cfg_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_ready()
         .unwrap();
     let run_dir = env.home().join("run");
     for _ in 0..100 {
@@ -789,7 +911,7 @@ fn start_bin_instance(env: &TestEnv, name: &str) -> std::process::Child {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.wait().report_exit();
     panic!("实例未就绪");
 }
 
@@ -830,10 +952,14 @@ fn handover_to_a_target_that_never_takes_over_fails_without_touching_anything() 
     let out = env
         .install_cmd(&["--from", &fake.display().to_string(), "--no-skills"])
         .output()
+        .report_exit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "应非零退出: {stderr}");
-    assert!(stderr.contains("没有接手"), "应说明目标没有接手: {stderr}");
+    assert!(
+        stderr.contains("did not take over"),
+        "应说明目标没有接手: {stderr}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "接手者退出应被立即发现，而不是等满超时"
@@ -863,7 +989,7 @@ fn handover_to_a_target_that_never_takes_over_fails_without_touching_anything() 
         &env.port.to_string(),
         Duration::from_secs(20),
     ));
-    let _ = child.wait();
+    let _ = child.wait().report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -901,6 +1027,7 @@ fn staged_target_drives_the_install_and_its_failure_reaches_the_installer() {
     let out = env
         .install_cmd(&["--from", &wrapper.display().to_string(), "--no-skills"])
         .output()
+        .report_exit()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -909,12 +1036,17 @@ fn staged_target_drives_the_install_and_its_failure_reaches_the_installer() {
         Some(1),
         "stdout: {stdout} stderr: {stderr}"
     );
-    assert!(stdout.contains("新版本进程已接手安装"), "{stdout}");
+    assert!(
+        stdout.contains("The target version has taken over"),
+        "{stdout}"
+    );
     // 「实例 <端口> 滚动重启失败」只出现在接手者记下的 last_error 里（中止指引
     // 是安装者自己的文案），据此确认原因是从接手者转告过来的
     assert!(
-        stderr.contains(&format!("实例 {} 滚动重启失败", env.port))
-            && stderr.contains("滚动已中止"),
+        stderr.contains(&format!(
+            "Rolling restart failed for the instance on port {}",
+            env.port
+        )) && stderr.contains("Rolling restarts stopped"),
         "应转告接手者的失败原因与中止指引: {stderr}"
     );
     let log = std::fs::read_to_string(&calls).unwrap();
@@ -946,7 +1078,7 @@ fn staged_target_drives_the_install_and_its_failure_reaches_the_installer() {
         &env.port.to_string(),
         Duration::from_secs(20),
     ));
-    let _ = child.wait();
+    let _ = child.wait().report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -965,12 +1097,14 @@ fn concurrent_install_rejected_by_lock() {
 
     let from = env.source_file("lock");
     let out = env
-        .install_cmd(&["--from", &from.display().to_string()])
+        .install_cmd(&["--json", "--from", &from.display().to_string()])
         .output()
+        .report_exit()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "并发安装应被锁拒绝");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("已有安装进行中"), "{stderr}");
+    let stdout = std::str::from_utf8(&out.stdout).unwrap();
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["error"]["code"], "install_in_progress");
 }
 
 // ---------------------------------------------------------------------------
@@ -985,7 +1119,7 @@ fn version_flag_does_not_resume_a_leftover_install() {
     std::fs::create_dir_all(state.parent().unwrap()).unwrap();
     std::fs::write(&state, r#"{"phase":"aborted","target_version":"0.2.0"}"#).unwrap();
     let run = |arg: &str| {
-        let out = env.home.cmd().arg(arg).output().unwrap();
+        let out = env.home.cmd().arg(arg).output().report_exit().unwrap();
         assert!(
             out.status.success(),
             "{arg}: {}",
@@ -1052,11 +1186,11 @@ fn install_refuses_versions_below_0_2_0() {
         vec!["--from", below.as_str(), "--allow-downgrade", "--no-skills"],
         vec!["0.1.0", "--allow-downgrade", "--no-skills"],
     ] {
-        let out = env.install_cmd(&args).output().unwrap();
+        let out = env.install_cmd(&args).output().report_exit().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
         assert!(
-            stderr.contains("低于 0.2.0") && stderr.contains("0.1.x"),
+            stderr.contains("below the minimum 0.2.0") && stderr.contains("0.1.x"),
             "{args:?}: {stderr}"
         );
     }
@@ -1087,11 +1221,12 @@ fn install_from_checks_the_variant() {
     let out = env
         .install_cmd(&["--from", from.as_str(), "--variant", other, "--no-skills"])
         .output()
+        .report_exit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains(&format!("是 {own} 版本，与 --variant {other} 不符")),
+        stderr.contains(&format!("is a {own} build; --variant requires {other}")),
         "{stderr}"
     );
     assert_eq!(std::fs::read(&bin).unwrap(), before, "bin 不应被动");
@@ -1116,7 +1251,7 @@ fn a_desktop_build_no_channel_delivers_is_not_replaced() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let out = env.install_cmd(args).output().unwrap();
+        let out = env.install_cmd(args).output().report_exit().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -1124,13 +1259,16 @@ fn a_desktop_build_no_channel_delivers_is_not_replaced() {
         );
         (out.status.code(), text)
     };
-    let hint = "要装的是带桌面界面的版本";
+    let hint = "The default variant includes the desktop interface";
     let own = aproxy::install::force::VersionLine::own().variant.unwrap();
 
     // 没写 --variant：要装的就是本构建的变体，带界面的构建才提示
     let (code, text) = run(&["9.9.9", "--no-skills"]);
     assert_eq!(code, Some(1), "{text}");
-    assert!(!text.contains("改用"), "下载链失败不改试别的产物: {text}");
+    assert!(
+        !text.contains("Trying "),
+        "下载链失败不改试别的产物: {text}"
+    );
     assert_eq!(
         text.contains(hint),
         own == aproxy::install::force::VARIANT_DESKTOP,
@@ -1145,4 +1283,99 @@ fn a_desktop_build_no_channel_delivers_is_not_replaced() {
         !aproxy::install::swap::bin_path_in(&env.home()).exists(),
         "什么都没装"
     );
+}
+/// 真正的收编完成（含交棒）才发布环境结果。Windows 的注册表与菜单另经注入测试，
+/// 子进程只验证跳过、已有 PATH 等不会打开真实系统存储的分支。
+#[test]
+fn adopt_reports_profile_integration_after_installing() {
+    let home = TestHome::new();
+    let profile = home.path().join("user profile");
+    std::fs::create_dir(&profile).unwrap();
+    let mut cmd = home.cmd();
+    cmd.env(aproxy_ipc::home::USER_DIR_ENV, &profile)
+        .env("XDG_DATA_HOME", profile.join("data"))
+        .args(["install", "--adopt", "--no-skills", "--json"]);
+    #[cfg(windows)]
+    cmd.args(["--no-shortcut", "--no-path"]);
+    let out = cmd.output_ready().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["outcome"], "installed");
+    let steps = &result["integration"];
+    #[cfg(windows)]
+    {
+        assert_eq!(steps["path"]["status"], "skipped");
+        assert_eq!(steps["shortcut"]["status"], "skipped");
+        assert!(std::fs::read_dir(&profile).unwrap().next().is_none());
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(steps["path"]["status"], "changed");
+        assert!(profile.join(".profile").is_file());
+        assert_eq!(
+            steps["shortcut"]["status"],
+            if cfg!(feature = "desktop") {
+                "changed"
+            } else {
+                "skipped"
+            }
+        );
+    }
+    assert!(steps["path"]["reason"].is_string());
+    assert!(steps["shortcut"]["touched"].is_array());
+    let exe = aproxy::install::swap::bin_path_in(home.path());
+    // 引导脚本从已在 bin 的同一镜像调用；禁用两个动作时不应重装，且没有下载。
+    let out = home
+        .cmd_with(&exe)
+        .env(aproxy_ipc::home::USER_DIR_ENV, &profile)
+        .env("XDG_DATA_HOME", profile.join("data"))
+        .args([
+            "install",
+            "--adopt",
+            "--integrate-only",
+            "--no-path",
+            "--no-shortcut",
+        ])
+        .output_ready()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Skipped PATH setup"));
+    assert_eq!(text.contains("application menu"), cfg!(feature = "desktop"));
+
+    #[cfg(unix)]
+    {
+        // 人工造成 PATH 步骤的局部失败：二进制仍然可用，退出码与安装结局都不能改变。
+        let not_dir = profile.join("not-a-directory");
+        std::fs::write(&not_dir, []).unwrap();
+        let out = home
+            .cmd_with(&exe)
+            .env("HOME", not_dir)
+            .args([
+                "install",
+                "--adopt",
+                "--integrate-only",
+                "--no-shortcut",
+                "--json",
+            ])
+            .output_ready()
+            .unwrap();
+        assert!(out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["integration"]["path"]["status"], "failed");
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("to your user PATH manually")
+        );
+    }
 }

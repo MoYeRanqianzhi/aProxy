@@ -5,16 +5,16 @@ metadata:
   type: reference
   scope: GitHub 仓库 MoYeRanqianzhi/aProxy 的仓库级设置（不在代码里，git 历史看不到）
   status: active
-  last_verified: 2026-10-04
+  last_verified: 2026-12-18
 ---
 
-# GitHub 仓库发布安全设置（2026-10-04）
+# GitHub 仓库发布安全设置
 
-用户 2026-10-04 授权「全都由你来决定和操作」后由主代理配置，`gh api` 回读核实：
+下列设置于 2026-10-04 核实；release 环境的标签规则于 2026-12-18 更新并复核。
 
 - **私密漏洞报告：已开启**（`private-vulnerability-reporting` → enabled:true）。
   SECURITY.md 的报告入口依赖它。
-- **release 环境的部署限制：只允许两类 tag**，即 `v*` 与 `format-v*`（type=tag 的
+- **release 环境的部署限制：只允许三类 tag**，即 `v*`、`format-v*` 与 `tui-v*`（type=tag 的
   deployment branch policy），没有 required reviewers。效果：只有发版 tag 触发的
   run 才能进入 `environment: release` 的 job（publish-npm、publish-crates 等持有
   OIDC 发布权限的 job），分支上的 workflow 进不来。
@@ -29,7 +29,8 @@ metadata:
   环境的 secret 并删除仓库级那份。
 
 **Evidence**：2026-10-04 `gh api repos/MoYeRanqianzhi/aProxy/{private-vulnerability-reporting,
-environments/release,branches/main/protection}` 回读结果与上文一致。
+environments/release,branches/main/protection}` 回读原设置；2026-12-18 复查
+`environments/release` 和 `environments/release/deployment-branch-policies`，三条规则均为 tag。
 
 **Recheck when**：新增或改名发版 workflow / tag 格式；改为 PR 合并流程；所有者轮换
 crates.io token；GitHub 调整环境部署策略的语义。

@@ -141,7 +141,7 @@ jobs:
           pattern: tui-bin-*
           path: artifacts
           merge-multiple: true
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -181,7 +181,7 @@ jobs:
               printf '| `%s` | `%s` |\n' "$(basename "$f" .sha256)" "$(cut -d' ' -f1 "$f")"
             done
           } > release.md
-      - uses: softprops/action-gh-release@v3.0.3
+      - uses: softprops/action-gh-release@v3.0.6
         with:
           files: artifacts/aproxy-tui-*
           fail_on_unmatched_files: true
@@ -207,7 +207,7 @@ jobs:
           pattern: tui-bin-*
           path: artifacts
           merge-multiple: true
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org

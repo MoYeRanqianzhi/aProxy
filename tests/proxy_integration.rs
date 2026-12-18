@@ -160,10 +160,182 @@ fn proxy_config_with_bounded_paths(upstream: &str, patterns: &[&str]) -> Config 
         .map(|s| aproxy::config::RetryRule {
             path: Some(s.to_string()),
             status: None,
+            body: None,
             max_attempts: 3,
         })
         .collect();
     cfg
+}
+
+/// 按顺序给出一组上游响应，样本用完后返回成功，避免误把没有命中的规则跑成无限等待。
+/// 走真实 TOML 解析与代理回放路径，返回客户端所见的原始头和字节。
+async fn retry_body_case(
+    rules: &str,
+    target: &str,
+    responses: Vec<axum::response::Response>,
+) -> (usize, StatusCode, HeaderMap, Bytes) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let replies = Arc::new(Mutex::new(responses.into_iter()));
+    let upstream = Router::new().route(
+        "/v1/chat",
+        any(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = replies
+                .lock()
+                .unwrap()
+                .next()
+                .unwrap_or_else(|| "recovered".into_response());
+            async move { reply }
+        }),
+    );
+    let (url, server) = bind_random_router(upstream).await;
+    let mut cfg = proxy_config_for(&url);
+    let (file, diags) = aproxy::config::file::parse(rules, std::path::Path::new("config.toml"));
+    assert!(diags.is_empty(), "{diags:?}");
+    cfg.retry_rules = file.retry.rules.unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    cfg.spool_dir_override = Some(spool.path().to_owned());
+    let state = AppState::new(cfg);
+    assert!(state.spool_dir.is_some());
+    let (proxy, instance) = bind_random_router(aproxy::proxy::router(state)).await;
+    let response = local_client()
+        .get(format!("{proxy}{target}"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.bytes().await.unwrap();
+    instance.abort();
+    server.abort();
+    (count.load(Ordering::SeqCst), status, headers, body)
+}
+
+#[tokio::test]
+async fn retry_body_matches_each_failure_in_order_with_path_query_and_status() {
+    let rules = r#"
+        [[retry.rules]]
+        path = '/v1/chat\?q=1'
+        status = [503]
+        body = 'busy|overloaded'
+        max_attempts = 0
+        [[retry.rules]]
+        status = [400, 503]
+        max_attempts = 1
+    "#;
+    for (target, status, expected) in [
+        ("/v1/chat?q=1", StatusCode::SERVICE_UNAVAILABLE, 2),
+        ("/v1/chat?q=2", StatusCode::SERVICE_UNAVAILABLE, 1),
+        ("/v1/chat?q=1", StatusCode::BAD_REQUEST, 1),
+    ] {
+        let (count, actual, headers, body) = retry_body_case(
+            rules,
+            target,
+            vec![
+                (status, "temporarily overloaded").into_response(),
+                (status, "permanent failure").into_response(),
+            ],
+        )
+        .await;
+        assert_eq!(count, expected, "{target} {status}");
+        assert_eq!(actual, status);
+        assert_eq!(headers["x-aproxy-error"], "retry_exhausted");
+        assert_eq!(
+            body,
+            if expected == 1 {
+                "temporarily overloaded"
+            } else {
+                "permanent failure"
+            }
+        );
+    }
+}
+
+/// 第二次才命中：上限按整个请求的尝试序号计算，不为每条规则重新计数。
+#[tokio::test]
+async fn retry_body_caps_error_json_and_sse_but_not_success() {
+    let rules = "[[retry.rules]]\nstatus=[200]\nbody='blocked'\nmax_attempts=2";
+    for (mime, failure) in [
+        ("application/json", r#"{"error":{"message":"blocked"}}"#),
+        (
+            "text/event-stream",
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"blocked\"}}\n\n",
+        ),
+    ] {
+        let (count, status, headers, body) = retry_body_case(
+            rules,
+            "/v1/chat",
+            vec![
+                (StatusCode::BAD_GATEWAY, "busy").into_response(),
+                ([("content-type", mime)], failure).into_response(),
+            ],
+        )
+        .await;
+        assert_eq!(count, 2);
+        assert_eq!(status, 200);
+        assert_eq!(headers["x-aproxy-error"], "retry_exhausted");
+        assert_eq!(body, failure);
+    }
+    let (count, _, headers, body) =
+        retry_body_case(rules, "/v1/chat", vec!["blocked".into_response()]).await;
+    assert_eq!(count, 1);
+    assert!(!headers.contains_key("x-aproxy-error"));
+    assert_eq!(body, "blocked");
+}
+
+#[tokio::test]
+async fn retry_body_matches_the_middle_of_a_disk_spool_and_replays_the_original() {
+    // 标记既不在落盘扫描的头部快照，也不在 decide 的头尾预览里。
+    let pad = "x".repeat(1024 * 1024);
+    let original = Bytes::from(format!("{pad}中间的失败标记{pad}"));
+    let (count, status, headers, body) = retry_body_case(
+        "[[retry.rules]]\nbody='中间的失败标记'\nmax_attempts=1",
+        "/v1/chat",
+        vec![(StatusCode::BAD_REQUEST, original.clone()).into_response()],
+    )
+    .await;
+    assert_eq!(count, 1);
+    assert_eq!(status, 400);
+    assert_eq!(headers["x-aproxy-error"], "retry_exhausted");
+    assert_eq!(body, original);
+}
+
+#[tokio::test]
+async fn retry_body_decodes_strictly_and_never_skips_an_uncertain_exemption() {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"permanently blocked").unwrap();
+    let compressed = Bytes::from(enc.finish().unwrap());
+    let reply = |coding, bytes: Bytes| {
+        (StatusCode::FORBIDDEN, [("content-encoding", coding)], bytes).into_response()
+    };
+    let (count, status, headers, body) = retry_body_case(
+        "[[retry.rules]]\nbody='blocked$'\nmax_attempts=1",
+        "/v1/chat",
+        vec![reply("gzip", compressed.clone())],
+    )
+    .await;
+    assert_eq!(count, 1);
+    assert_eq!(status, 403);
+    assert_eq!(headers["content-encoding"], "gzip");
+    assert_eq!(body, compressed);
+
+    let rules = "[[retry.rules]]\nbody='busy'\nmax_attempts=0\n[[retry.rules]]\nmax_attempts=1";
+    for response in [
+        reply("gzip", compressed.slice(..compressed.len() - 1)),
+        reply("unknown", Bytes::from_static(b"blocked")),
+        reply("identity", Bytes::from_static(b"blocked\xff")),
+        reply("identity", Bytes::from(vec![b'x'; 8 * 1024 * 1024 + 1])),
+    ] {
+        let (count, status, headers, body) =
+            retry_body_case(rules, "/v1/chat", vec![response]).await;
+        assert_eq!(count, 2);
+        assert_eq!(status, 200);
+        assert!(!headers.contains_key("x-aproxy-error"));
+        assert_eq!(body, "recovered");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +572,7 @@ async fn bounded_retry_path_keepalive_channel_ends_with_error_event() {
 
     let (upstream_url, _h1) = bind_random_router(upstream).await;
     let mut cfg = proxy_config_with_bounded_paths(&upstream_url, &["/v1/messages/count_tokens"]);
+    cfg.retry_rules[0].body = Some("not found".into());
     cfg.keepalive_interval_secs = 1;
     let proxy_state = AppState::new(cfg);
     let (proxy_url, _h2) = bind_random_router(aproxy::proxy::router(proxy_state)).await;
@@ -440,6 +613,7 @@ async fn bounded_retry_path_keepalive_channel_ends_with_error_event() {
     assert_eq!(aproxy["code"], "retry_exhausted");
     assert_eq!(aproxy["attempts"], 3);
     assert_eq!(aproxy["upstream_status"], 404, "应携带上游状态码: {text}");
+    assert_eq!(aproxy["details"]["by"], "rule:1");
     assert_eq!(aproxy["details"]["last_code"], "upstream_status");
     assert!(
         aproxy["request_id"]
@@ -842,6 +1016,72 @@ async fn stream_error_data_triggers_retry() {
     let body = resp.text().await.unwrap();
     assert_eq!(body, good_sse);
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+/// HTTP 成功不等于生成成功。第一次只在事件里报错；第二次正常结束，
+/// 不得再重试，更不能把两次尝试的内容拼给客户端。
+#[tokio::test]
+async fn retry_failed_sse_events_in_memory_and_on_disk() {
+    const GOOD: &str = "data: {\"type\":\"response.completed\",\"response\":{\"error\":null}}\n\n";
+    let mut missed = Vec::new();
+    for (name, event) in [
+        ("bom", "\u{feff}data: {\"error\":\"busy\"}\n\n"),
+        ("cr", ": ping\r\rdata: {\"type\":\"error\"}\r\r"),
+        (
+            "multi",
+            "data: {\r\ndata: \"error\":\"busy\"\r\ndata: }\r\n\r\n",
+        ),
+        (
+            "failed",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}\n\n",
+        ),
+    ] {
+        for disk in [false, true] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            // 用注释把失败响应撑过落盘阈值，BOM 必须始终位于整个流开头。
+            let mut first = event.to_owned();
+            if disk {
+                first.push_str(&": padding\n".repeat(110_000));
+            }
+            let first = Bytes::from(first);
+            let upstream = Router::new().route(
+                "/stream",
+                any(move || {
+                    let body = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first.clone()
+                    } else {
+                        Bytes::from_static(GOOD.as_bytes())
+                    };
+                    async move { ([("content-type", "text/event-stream")], body) }
+                }),
+            );
+            let (url, server) = bind_random_router(upstream).await;
+            let spool = tempfile::tempdir().unwrap();
+            let mut cfg = proxy_config_for(&url);
+            cfg.spool_dir_override = Some(spool.path().to_owned());
+            let (proxy, instance) =
+                bind_random_router(aproxy::proxy::router(AppState::new(cfg))).await;
+            let reply = local_client()
+                .get(format!("{proxy}/stream"))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), 200);
+            let bytes = reply.bytes().await.unwrap();
+            let calls = attempts.load(Ordering::SeqCst);
+            if calls != 2 || bytes != GOOD {
+                missed.push((name, disk, calls, bytes.len()));
+            }
+            instance.abort();
+            server.abort();
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "事件、是否落盘、上游次数、收到字节：{missed:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3117,6 +3357,44 @@ async fn keepalive_ndjson_stream_true_passes_through_unaltered() {
             .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok()),
         "每一行都必须是合法 JSON: {body:?}"
     );
+}
+
+/// 心跳节拍已过，但已收到 200 JSON 头，决定是否还要重试之前不能抢先改成 SSE。
+#[tokio::test]
+async fn retry_body_preserves_paused_json_headers_when_the_rule_stops() {
+    const FAILURE: &str = r#"{"error":{"message":"not supported"}}"#;
+    let upstream = Router::new().route(
+        "/v1/messages",
+        any(|| async {
+            delayed_body_response(
+                StatusCode::OK,
+                "application/json",
+                Duration::from_millis(1500),
+                FAILURE,
+            )
+        }),
+    );
+    let (url, _server) = bind_random_router(upstream).await;
+    let mut cfg = proxy_config_for(&url);
+    cfg.keepalive_interval_secs = 1;
+    cfg.retry_rules.push(aproxy::config::RetryRule {
+        path: None,
+        status: Some(vec![200]),
+        body: Some("not supported".into()),
+        max_attempts: 1,
+    });
+    let (proxy, _instance) = bind_random_router(aproxy::proxy::router(AppState::new(cfg))).await;
+    let resp = local_client()
+        .post(format!("{proxy}/v1/messages"))
+        .json(&cc_stream_body())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.headers()["x-aproxy-error"], "retry_exhausted");
+    assert_eq!(resp.text().await.unwrap(), FAILURE);
 }
 
 // 暂停只限那一次尝试：stream:true 请求遇到「200 + error JSON」（Claude Code 的

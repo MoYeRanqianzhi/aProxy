@@ -416,7 +416,7 @@ development package (see above).
 | Linux (x86_64 / aarch64, glibc and musl) | Full support; the headless gnu build requires glibc ≥ 2.28, the desktop gnu build glibc ≥ 2.34 and WebKitGTK ≥ 2.40 (glibc floors asserted at build time in the release pipeline); older glibc and musl systems use the statically linked musl build (headless only) |
 | macOS (Apple Silicon / Intel) | Full support; every commit runs the whole test suite on Apple Silicon macOS, where the watchdog, installs and upgrades, and the desktop window have also been tried by hand. The Intel build is cross-compiled and has not been run on an Intel Mac |
 
-Known issues in 0.2.0 that are not fixed yet, and how to work around them until they are: [docs/known-issues.md](docs/known-issues.md) (in Chinese).
+[Fixes and performance results in 0.2.1-alpha.1](CHANGELOG.md) · [Known limitations and workarounds in 0.2.x](docs/known-issues.md) (both in Chinese)
 
 ## Quick start
 
@@ -588,7 +588,9 @@ finishes as usual.
 | `aproxy alias add\|remove\|list` | Manage config aliases (stored in settings.json) |
 | `aproxy doctor` | Check settings.json and every config by the rules `start` applies, plus home and config permissions and unreadable records; exits 3 when it finds an error |
 | `aproxy find [keyword]` | Discover all configs in configured directories; `--aliased/--unaliased --port PORT` filters |
-| `aproxy config show\|get\|set\|unset` | View or modify the config: `show` prints the values written in the file, `--effective` adds the global and built-in defaults with each value's source, `--chain overrides\|formats` shows which layer sets each value and what it shadows, or the order the format programs run in at each stage (reads the file only, lists facts); `set`/`unset` change one key per command |
+| `aproxy config check [--config ALIAS\|PATH] [--json]` | Check syntax and startup settings after applying defaults. Exit 3 on configuration errors, 4 for a missing explicit file. Does not bind a port, run programs or contact the upstream |
+| `aproxy config show\|get\|set\|unset` | `show` prints values from the file; `--effective` includes global and built-in defaults with their sources. `set`/`unset` change one key at a time |
+| `aproxy config show --chain [NAME]` | Omit NAME to list the views: `source` file selection, `overrides` value precedence, `programs` executable lookup and shadowing, `formats` stage order, `spec` saved relaunch options, `network` route, `headers` header names and precedence, `retry` delivery, rules and backoff. Read-only; no programs are started. Saved options are not live status |
 | `aproxy settings show\|get\|set\|unset` | View or modify the global settings (`~/.aproxy/settings.json`): aliases, `defaults` global defaults, watchdog, logs, install updates; works even when settings.json has errors, to repair it |
 | `aproxy migrate [PATH...]` | Rewrite 0.1.x settings.json and config files into the 0.2.x form; `--dry-run` only previews, the original stays as `<file>.0.1.bak`, and whatever needs a decision is left untouched and listed |
 | `aproxy skill list\|show\|install` | Read or install the skill documents that ship with each release (see Skills for agents) |
@@ -710,6 +712,8 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # max_backoff_secs = 320                # retry backoff cap (0 = retry instantly)
 # [[retry.rules]]                      # attempt N with an upstream response stops once N >= max_attempts (0 = no limit, an exemption)
 # path = '/v1/messages/count_tokens(\?.*)?'   # regex over path?query, anchored at both ends
+# status = [400, 404]                  # optional: match only these upstream status codes
+# body = 'not found|not supported'     # optional: search the complete failure body with an unanchored regex
 # max_attempts = 3
 
 [history]
@@ -723,6 +727,13 @@ listen_addr = "127.0.0.1:12345"          # local listener (port 0 = OS-assigned;
 # stages = ["request", "retry"]          # request / retry / decide / response / stream / heartbeat / notify
 # env = { RELAY_KEY_A = "sk-a", RELAY_KEY_B = "sk-b" }   # extra environment variables (values are never shown by config show)
 ```
+
+The first rule whose conditions all match wins. Rules apply only to responses already classified as
+failures: `body` never turns a successful answer into an error. When a rule needs the body, both the
+original and decoded bytes must fit in 8 MiB. If either exceeds the limit or aProxy cannot read the
+complete UTF-8 text, it leaves the attempt uncapped rather than risk skipping an exemption and
+applying a broader rule. `body` is new in development builds. aProxy 0.2.0,
+0.2.1-alpha.1 and the offline `check` and `try` tools in `aproxy-format` 0.2.0 reject it.
 
 Runtime data lives in `~/.aproxy/`: `run/` (instance records `<port>.instance.json`, desired-state
 records `<port>.restore.json`, the watchdog record `watchdog.json`, and a short-lived launch-spec
@@ -848,6 +859,12 @@ on the fly by programs that declare `stream`; a program that declares
 `response` needs the whole response, so that layer loses true streaming. With
 only request-side conversion configured and neither `stream` nor `response`,
 the client still receives the upstream's protocol.
+
+**Install separately.** [aproxy-format 0.2.0](https://github.com/MoYeRanqianzhi/aProxy/releases/tag/format-v0.2.0)
+speaks protocol 1. `aproxy install` neither installs nor upgrades it. Verify the SHA256 and save the matching binary as
+`~/.aproxy/bin/aproxy-format` (add `.exe` on Windows; `chmod +x` on Unix). Alternatively, use `cargo install aproxy-format --locked`
+or `npm install -g @meowo/aproxy-format`. On Windows the npm `.cmd` launcher cannot be a `command`; use the `.exe`.
+Check with `aproxy-format keys --help`. The 0.1.x `run` command and envelope are incompatible; [migrate the configuration](.agents/skills/aproxy-format/references/0.1.x-to-0.2.x/moving.md) first.
 
 **The official `aproxy-format`** packages the common functions as roles, one
 subcommand per role, each in its own `[[format]]` entry, freely mixed with

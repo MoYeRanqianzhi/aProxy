@@ -954,7 +954,7 @@ fn fallback(
     units: &[Unit],
     path: &str,
     n: u32,
-    status: Option<u16>,
+    response: Option<&w::Response>,
     failed: bool,
     mode: &str,
 ) -> w::Fallback {
@@ -970,22 +970,41 @@ fn fallback(
         let matched = effective("max_attempts")
             .map(|cap| (cap, "override".to_owned()))
             .or_else(|| {
-                let status = status?;
-                config
-                    .retry
-                    .rules
-                    .as_ref()?
-                    .iter()
-                    .enumerate()
-                    .find(|(_, r)| {
-                        r.status
-                            .as_ref()
-                            .is_none_or(|codes| codes.contains(&status))
-                            && r.path.as_ref().is_none_or(|p| {
-                                f::compile_retry_pattern(p).is_ok_and(|r| r.is_match(path))
+                let response = response?;
+                let text = std::cell::OnceCell::new();
+                for (i, rule) in config.retry.rules.as_ref()?.iter().enumerate() {
+                    if rule
+                        .status
+                        .as_ref()
+                        .is_some_and(|codes| !codes.contains(&response.status))
+                        || rule.path.as_ref().is_some_and(|p| {
+                            !f::compile_retry_pattern(p).is_ok_and(|re| re.is_match(path))
+                        })
+                    {
+                        continue;
+                    }
+                    // 与代理一样按需取完整正文，不能拿 decide 的头尾预览做匹配。
+                    // 无法判定的规则也可能是豁免，不能越过它选下一条。
+                    if let Some(pattern) = &rule.body {
+                        let body = text
+                            .get_or_init(|| {
+                                aproxy_ipc::decode::retry_body_text(
+                                    response
+                                        .headers
+                                        .get("content-encoding")
+                                        .map_or("", String::as_str),
+                                    response.body.as_bytes()?,
+                                    || false,
+                                )
                             })
-                    })
-                    .map(|(i, r)| (u64::from(r.max_attempts), format!("rule:{}", i + 1)))
+                            .as_deref()?;
+                        if !f::compile_retry_body_pattern(pattern)?.is_match(body) {
+                            continue;
+                        }
+                    }
+                    return Some((u64::from(rule.max_attempts), format!("rule:{}", i + 1)));
+                }
+                None
             });
         let (cap, by) = matched.unwrap_or_else(|| (0, "default".into()));
         (
@@ -1328,7 +1347,7 @@ fn rehearse(
             &t.units,
             &sample.path,
             n,
-            resp.as_ref().map(|r| r.status),
+            resp.as_ref().filter(|_| !partial),
             failure.is_some(),
             t.mode,
         );
@@ -1728,7 +1747,33 @@ mod tests {
         }
     }
 
-    /// 规则按声明先后生效，不对没有上游头的故障套状态规则；覆盖、直通与成功分别说明来源。
+    /// 代理只对完整的上游失败响应查规则，正文和状态必须同时满足。
+    #[test]
+    fn dry_fallback_checks_the_whole_rule() {
+        let (config, diags) = f::parse(
+            "[[retry.rules]]\nstatus=[503]\nbody='busy|overloaded'\nmax_attempts=0\n[[retry.rules]]\nmax_attempts=1",
+            Path::new("c"),
+        );
+        assert!(diags.is_empty());
+        let mut r = w::Response::new(503);
+        r.body = w::Body::Text("server overloaded".into());
+        assert_eq!(
+            fallback(&config, &[], "/", 2, Some(&r), true, "retry").by,
+            "rule:1"
+        );
+        r.body = w::Body::Text("permanent".into());
+        assert_eq!(
+            fallback(&config, &[], "/", 2, Some(&r), true, "retry").by,
+            "rule:2"
+        );
+        r.headers.insert("content-encoding".into(), "gzip".into());
+        assert_eq!(
+            fallback(&config, &[], "/", 2, Some(&r), true, "retry").by,
+            "default"
+        );
+    }
+
+    /// 规则按声明先后生效，不对没有上游响应的故障套状态规则；覆盖、直通与成功分别说明来源。
     #[test]
     fn dry_fallback_preserves_sources_and_backoff() {
         let (config, diags) = f::parse(
@@ -1757,7 +1802,8 @@ mod tests {
             state: None,
             overrides: None,
         };
-        let matched = fallback(&config, &[], "/", 6, Some(503), true, "retry");
+        let response = w::Response::new(503);
+        let matched = fallback(&config, &[], "/", 6, Some(&response), true, "retry");
         assert_eq!(matched.by, "rule:1");
         assert_eq!(matched.decision, w::Decision::Stop);
         assert_eq!(matched.delay_ms, Some(17000));
@@ -1774,12 +1820,12 @@ mod tests {
             .collect(),
         );
         let units = [unit];
-        let overridden = fallback(&config, &units, "/", 4, Some(503), true, "retry");
+        let overridden = fallback(&config, &units, "/", 4, Some(&response), true, "retry");
         assert_eq!(overridden.by, "override");
         assert_eq!(overridden.decision, w::Decision::Retry);
         assert_eq!(overridden.delay_ms, Some(3000));
         for (failed, mode) in [(true, "forward"), (false, "retry")] {
-            let observed = fallback(&config, &units, "/", 4, Some(503), failed, mode);
+            let observed = fallback(&config, &units, "/", 4, Some(&response), failed, mode);
             assert_eq!(observed.by, "default");
             assert_eq!(observed.decision, w::Decision::Stop);
             assert_eq!(observed.delay_ms, Some(3000));

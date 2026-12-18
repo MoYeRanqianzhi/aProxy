@@ -5,7 +5,7 @@ metadata:
   type: project
   scope: aproxy 里的 format 协议 1（0.2.0 起）；更早的旧信封行为与发版决定在下面分开标明
   status: active
-  last_verified: 2026-11-23
+  last_verified: 2026-12-15
 ---
 
 # format 的 worker：协议 1，以及更早的发版线
@@ -184,19 +184,21 @@ aproxy-format（协议转换 + key 轮换 + 多渠道聚合）。
 
 ## 信封 crate 的版本（2026-10-06 定，2026-10-13 改）
 
-- **现行（2026-10-13 起）**：aproxy 0.2.0 正式版之前，aproxy-envelope 随主线与 aproxy、aproxy-desktop
-  同号发预发布版（0.2.0-alpha.N 等），由 `.github/scripts/align-version.py` 对齐；根包用 `=` 钉住、
-  aproxy-format 用同号的 caret 要求。到 aproxy 0.2.0 正式版才发 0.2.0。
+- **现行（2026-12-15 核实）**：0.2.0 正式版之后，aproxy-envelope 与 aproxy-ipc 仍由主线的
+  `.github/scripts/align-version.py` 对齐；根包用 `=` 钉住，aproxy-format 用同号的 caret 要求。
+  `format-v*` 只对齐 aproxy-format 自己，不按其独立版本号选择共享 crate。
 - **Why:** 正式版号一经发布就永久占用。仓库里 envelope 原是 0.2.0（677f671 升的），照旧不对齐的话，
   alpha.1 会把 0.2.0 发出去，配的却是 W2 之前的接口，而 W2 还要加 `#[non_exhaustive]`、改类型
   （W2 设计稿 §10.13、审查 RT-06；主代理 2026-10-13 定）。
 - **How to apply:** 预发布期间改信封的公开 API 不必再手动升版本，每个 alpha 都带一个新的 envelope 预发布版。
   正式版之后若改回独立的版本线，2026-10-06 的教训又成立：plan-crates 按「版本已存在即跳过」，改了公开 API
   却不升版本，主线会跳过 envelope、照常发布 aproxy，crates.io 上的 aproxy 依赖旧 envelope，
-  `cargo install aproxy` 编译失败。format-v* 在正式版之前发布的隐患记在 TODO。
+  `cargo install aproxy` 编译失败。发 format 前先核实共享版本已经发布且接口匹配，不要让独立工作流意外首发开发版本。
 - **Evidence:** align-version.py 与三个 Cargo.toml 的依赖行；2026-10-13 在临时 worktree 里用 0.2.0-alpha.1
   跑对齐脚本，`cargo metadata --locked` 通过、`cargo package -p aproxy-envelope` 打出 0.2.0-alpha.1。
-  **Recheck when:** aproxy 0.2.0 正式版发布，或发布流程改变 envelope 的对齐方式。
+  2026-12-15，`cargo publish --dry-run --locked --allow-dirty -p aproxy-format` 从 registry 下载这两个
+  0.2.1-alpha.1 依赖，成功编译 aproxy-format 0.2.0。
+  **Recheck when:** 发布流程改变共享 crate 的对齐方式。
 
 ## 跨阶段扩展：心跳、stage/state、every_attempt（2026-10-06）
 

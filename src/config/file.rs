@@ -107,6 +107,7 @@ stages = ["request", "retry"]
             Some(vec![RetryRule {
                 path: Some(r"/v1/messages/count_tokens(\?.*)?".into()),
                 status: None,
+                body: None,
                 max_attempts: 3,
             }])
         );
@@ -192,6 +193,7 @@ body_budget_mb = 8
             Some(vec![RetryRule {
                 path: None,
                 status: Some(vec![404, 400]),
+                body: None,
                 max_attempts: 0,
             }])
         );
@@ -301,6 +303,7 @@ trigger = "always"
             r#"
 [[retry.rules]]
 path = "/ok"
+body = "overloaded"
 max_attempts = 2
 
 [[retry.rules]]
@@ -315,18 +318,28 @@ status = [99, 200, 600]
 max_attempts = 1
 
 [[retry.rules]]
-body = "overloaded"
+body = "("
+max_attempts = 1
+
+[[retry.rules]]
+body = 5
+max_attempts = 1
+
+[[retry.rules]]
+body = ""
 max_attempts = 1
 "#,
         );
         assert_eq!(
             brief(&diagnostics),
             [
-                "config_missing_key retry.rules[1].max_attempts 7",
-                "config_invalid_value retry.rules[2].path 10",
-                "config_invalid_value retry.rules[3].status 14",
-                "config_invalid_value retry.rules[3].status 14",
-                "config_not_supported retry.rules[4].body 18",
+                "config_missing_key retry.rules[1].max_attempts 8",
+                "config_invalid_value retry.rules[2].path 11",
+                "config_invalid_value retry.rules[3].status 15",
+                "config_invalid_value retry.rules[3].status 15",
+                "config_invalid_value retry.rules[4].body 19",
+                "config_type retry.rules[5].body 23",
+                "config_invalid_value retry.rules[6].body 27",
             ]
         );
         // 有问题的规则整条不要：少一个匹配器的规则比用户写的更宽
@@ -335,6 +348,7 @@ max_attempts = 1
             Some(vec![RetryRule {
                 path: Some("/ok".into()),
                 status: None,
+                body: Some("overloaded".into()),
                 max_attempts: 2,
             }])
         );
@@ -534,7 +548,8 @@ rules = [{ max_attempts = 1 }, { path = "/x", max_attempts = 2 }]
             "base_url = 1",
             "max_request_mb = -1",
             "[[retry.rules]]\npath = \"/x\"",
-            "[[retry.rules]]\nbody = \"x\"\nmax_attempts = 1",
+            "[[retry.rules]]\nbody = \"(\"\nmax_attempts = 1",
+            "[[format]]\ncommand = \"f\"\nstages = [\"admit\"]",
             "[[format]]\ncommand = \"f\"\nstages = [\"response\", \"stream\"]\nprocess = \"persistent\"",
         ];
         for text in texts {

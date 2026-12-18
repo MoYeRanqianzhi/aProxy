@@ -169,7 +169,8 @@ pub struct Config {
     /// 这一类因上游而异，所以交由用户配置，不内置任何具体 URL。
     ///
     /// `path` 是对「`路径?查询串` 整体」的正则，编译时自动锚定两端（`^(?:模式)$`）：不含元字符
-    /// 的普通路径即精准匹配；查询串必须显式出现在模式里。`max_attempts = 0` 表示不限，写在宽
+    /// 的普通路径即精准匹配；查询串必须显式出现在模式里。`body` 在已确认失败的完整正文中
+    /// 搜索正则，不自动锚定，也不把成功响应判为失败。`max_attempts = 0` 表示不限，写在宽
     /// 规则前面当豁免。网络类失败不受规则封顶。
     pub retry_rules: Vec<RetryRule>,
     /// 等上游响应头的时限（秒，config.toml 的 `timeouts.first_byte_secs`）。0 = 不设限。
@@ -509,6 +510,18 @@ impl Config {
                     Reason::Regex {
                         error: e.to_string(),
                     },
+                );
+            }
+            if rule
+                .body
+                .as_deref()
+                .is_some_and(|p| file::compile_retry_body_pattern(p).is_none())
+            {
+                push(
+                    "config_invalid_value",
+                    &format!("retry.rules[{index}].body"),
+                    Some("invalid_regex"),
+                    Reason::BodyMatcher,
                 );
             }
         }
@@ -1304,11 +1317,13 @@ mod tests {
                 RetryRule {
                     path: Some("/ok".to_string()),
                     status: None,
+                    body: None,
                     max_attempts: 1,
                 },
                 RetryRule {
                     path: Some("(".to_string()),
                     status: None,
+                    body: Some("(".to_string()),
                     max_attempts: 1,
                 },
             ],
@@ -1330,6 +1345,7 @@ mod tests {
                 "config_invalid_value extra_headers.\"bad name\" invalid_header_name",
                 "config_invalid_value extra_headers.x-ok invalid_header_value",
                 "config_invalid_value retry.rules[1].path invalid_regex",
+                "config_invalid_value retry.rules[1].body invalid_regex",
             ]
         );
         assert!(

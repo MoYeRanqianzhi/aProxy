@@ -265,14 +265,7 @@ pub(super) fn build_stream_replay_response(
         return resp.body(Body::empty()).unwrap().into_response();
     }
 
-    // 将 Bytes 按 8 KiB 零拷贝切块：slice_ref 是引用计数切片，共享同一底层
-    // 分配——峰值内存为响应体一份而非深拷贝的两份。代价是任一未消费的块
-    // 都会把整份分配钉到流结束/断开；body 本就因重试保障全量驻留 spool，
-    // 此处无额外驻留
-    const CHUNK_SIZE: usize = 8 * 1024;
-    let chunks: Vec<Bytes> = body.chunks(CHUNK_SIZE).map(|c| body.slice_ref(c)).collect();
-
-    let stream = futures_util::stream::iter(chunks.into_iter().map(Ok::<Bytes, std::io::Error>));
-    let body = Body::from_stream(stream);
+    // 直接把按需切片的流交给 HTTP 层，既不预取也不再多装一层 BoxStream。
+    let body = Body::from_stream(MemorySpoolStream(body));
     resp.body(body).unwrap().into_response()
 }

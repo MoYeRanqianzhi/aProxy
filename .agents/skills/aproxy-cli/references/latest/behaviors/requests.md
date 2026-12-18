@@ -33,6 +33,9 @@ through these steps:
    the client with the upstream's status, headers and body bytes. Streaming responses are replayed as a
    chunked stream; compressed bodies are forwarded still compressed.
 
+From 0.2.1-alpha.1, aProxy allows 60 seconds to read the client's request headers and 120 seconds
+to wait for the next chunk of the upload. Neither timer limits upstream generation or retries.
+
 If the client disconnects at any step, aProxy aborts the in-flight upstream request and stops
 retrying, so an abandoned request stops consuming tokens. A client that resends starts a new request
 from step 1.
@@ -47,9 +50,9 @@ Forward-only mode replaces steps 3 to 8 with plain streaming; see Forward-only m
 | Upstream outcome | Decision |
 |---|---|
 | Connect, send or read error, including `timeouts.connect_secs`, `timeouts.first_byte_secs` or `timeouts.read_idle_secs` expiring, and a body cut off midway | Retry |
-| Status 400-599, every 4xx included | Retry |
+| Status 400-599, every 4xx included, or an unexpected 101 (from 0.2.1-alpha.1) | Retry |
 | Status 2xx/3xx whose body is a JSON object with a non-null `error` field or `"type": "error"` | Retry |
-| Streaming body in which any SSE `data:` payload or NDJSON line is such an error object | Retry |
+| SSE event or NDJSON line containing such an error object, or a `response.failed` event matching the conditions below | Retry |
 | Response larger than `max_response_mb` | Stop with `502` `x-aproxy-error: response_too_large` (`details.limit_bytes`) |
 | Local disk write or read failed after the response spilled to disk | Stop with `507` `x-aproxy-error: local_storage_failed` (`details.op` names the step) |
 | A failure that came with a response and matches a `[[retry.rules]]` entry whose `max_attempts` is reached | Pass that response through (see Retry rules) |
@@ -78,7 +81,8 @@ matters more than load on the upstream.
 
 `[[retry.rules]]` (config-toml.md) stop retrying for failures that will not improve. A rule matches
 on `path` (a regex over the client's `path?query`, anchored at both ends, before any format
-program), `status` (a list of HTTP status codes), or both; `max_attempts` is required.
+program), `status` (a list of HTTP status codes), and `body` (a regex search in the complete
+failure body). Each condition is optional; `max_attempts` is required.
 
 - Rules are checked in order. The first rule whose matchers all hold decides; a `max_attempts = 0`
   rule is an exemption and keeps retrying, so place it before a wider rule.
@@ -94,8 +98,10 @@ program), `status` (a list of HTTP status codes), or both; `max_attempts` is req
   terminal SSE frame with code `retry_exhausted` instead, because the real status line can no longer
   be sent.
 - An invalid regex, a status outside 100-599, or a missing `max_attempts` reports an error and drops
-  the whole rule, because a rule with a matcher silently removed is wider than written. A `body`
-  matcher is reserved and reports `config_not_supported`.
+  the whole rule, because a rule with a matcher silently removed is wider than written.
+- `body` never decides whether a response is a failure. If a rule needs it and complete UTF-8
+  text is unavailable, the rule list leaves the attempt uncapped rather than skipping a possible
+  exemption. See [Retry rules](../config-toml/retry-and-keepalive.md#retry) for size and version limits.
 
 The log says `retry attempt limit reached`. Use rules for endpoints a particular upstream never supports; troubleshooting.md
 has the Claude Code `count_tokens` case.
@@ -107,9 +113,14 @@ none; rules written in config.toml replace that array as a whole.
 
 - A response counts as streaming when its content type is `text/event-stream` or
   `application/x-ndjson`, or when a body of at most 1 MiB contains `data:` lines.
-- Streaming bodies are checked line by line: any SSE `data:` payload other than `[DONE]`, or any
-  NDJSON line, that is an error object marks the attempt failed. Other bodies of at most 1 MiB are
-  checked as one JSON document.
+- Check the JSON in each SSE event or NDJSON line, not the text of the generated answer. A non-null
+  top-level `error` or `"type":"error"` marks the attempt failed. `[DONE]` is not an error. Other
+  bodies of at most 1 MiB are checked as one JSON document.
+- From 0.2.1-alpha.1, a `"type":"response.failed"` event also counts when `response.status` is
+  `failed` or `response.error` is non-null. `response.incomplete` alone does not trigger a retry.
+  The SSE check ignores one leading UTF-8 BOM, accepts CR, LF or CRLF, and joins `data:` lines
+  within an event. If assembling an event would exceed 512 KiB, it checks individual lines until
+  the next blank line. This limit affects detection only, not the bytes replayed to the client.
 - Compressed bodies (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`, stacked encodings too) are decoded
   into a separate copy of up to 8 MiB for checking and for log previews. The client still receives the
   original bytes.
@@ -141,9 +152,9 @@ of the most recent ones within `[history] body_budget_mb` (default 64 MiB, `0` =
 record holds the method, path, model, every upstream attempt with its failure and the retry
 decision, heartbeats sent, byte counts and the outcome. Forward-only instances record requests too.
 
-- Memory: an instance that has seen enough traffic sits at its baseline plus up to the budget plus
-  about 16 MiB, and stays there. That is the history, not a leak. `body_budget_mb = 0` (then
-  restart) brings it back to the baseline.
+- The budget limits stored body bytes, not the instance's total memory. Request records, buffers
+  still being filled and up to 16 MiB of idle buffers for reuse are separate. Setting
+  `body_budget_mb = 0` and restarting stops body retention but keeps request records.
 - Known secrets (the API key, proxy password, secret header and `[[format]]` values) are replaced
   before anything is stored; secrets aProxy cannot know about that appear inside a body are kept as
   sent. Set the budget to `0` when body content must not be retained.
@@ -175,7 +186,7 @@ it gives up the retry guarantee aProxy exists for.
 - Response stream breaks after bytes were written: no upgrade is possible. The connection ends
   there, and aProxy injects nothing the upstream did not send; only a `stream` program may write a
   closing event in the client's protocol.
-- A 200 whose body is an error object is passed on unchanged but recorded as a failed request
+- A 200 carrying an error object or error event is passed on unchanged but recorded as a failed request
   (`upstream_error_body`), so the request history and `notify` programs see it as a failure.
 - Not used: `keepalive.*`, `retry.*`, and the `heartbeat` and `retry` stages. Responses reach
   `response` and `stream` programs only when they are 2xx; a `response` program makes aProxy gather

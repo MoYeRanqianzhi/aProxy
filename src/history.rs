@@ -11,8 +11,8 @@
 //! - **事件**（[`Event`]）：记录变化时发给订阅者。一个请求的开始与结束立即发，中间的变化
 //!   合并成每秒最多一个；没有订阅者时什么都不构造。
 //!
-//! 锁的次序固定为「记录表 → 单条记录 → 单个体」。热路径上一个请求只在开始时碰一次记录表，
-//! 其余的写都只锁自己那条记录或自己那个体，请求之间互不争抢。
+//! 锁的次序固定为「记录表 → 单条记录 → 单个体」。建档时锁表，结束时只锁单条记录和
+//! 已完成计数。拿着计数锁时不再拿其他锁，也不在里面释放记录。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -325,10 +325,9 @@ pub struct BodyWriter {
     carry: Vec<u8>,
     /// 带 content-encoding：先攒原始字节，结束时解码、替换，再入库
     encoding: Option<Box<str>>,
-    /// [`BodyWriter::feed_copy`] 正在填的一块（[`COPY_BLOCK`] 字节，取自空闲表）、已经填了
-    /// 多少，以及它里面最早的字节是什么时候进来的
-    block: Option<Box<[u8]>>,
-    filled: usize,
+    /// [`BodyWriter::feed_copy`] 正在填的一块。短前缀只攒实收的字节，大块才向空闲表借；
+    /// 长度就是已经填了多少，换缓冲不重置最早字节的到达时间。
+    block: Vec<u8>,
     block_since: Instant,
     /// 这个体已经不保留了（被淘汰、超出预算）：之后进来的块直接丢掉
     dead: bool,
@@ -337,10 +336,12 @@ pub struct BodyWriter {
 
 /// [`BodyWriter::feed_copy`] 攒到多大就入库
 const COPY_BLOCK: usize = 64 * 1024;
+/// 一个常见的网络读缓冲以内先按需增长，避免仅收到几个字节的流各自占用整块。
+const COPY_PREFIX: usize = 8 * 1024;
 /// [`BodyWriter::feed_copy`] 攒着的字节最多留多久再入库：正在接收的体，读的人最多晚这么久
 /// 看到新到的字节
 const COPY_BLOCK_AGE: Duration = Duration::from_millis(250);
-/// 空闲表里最多留多少块（见 [`BlockPool`]）
+/// 空闲表里最多留多少块（见 [`BufferPool`]）
 const MAX_FREE_BLOCKS: usize = 128;
 /// 循环使用的大缓冲区的容量（见 [`BufferPool`]）：正好是请求体在内存里驻留的上限，溢写
 /// 磁盘之前攒下的那一段用的就是这么大的缓冲
@@ -348,56 +349,34 @@ pub const LARGE_BUFFER: usize = 1024 * 1024;
 /// 空闲表里最多留多少个大缓冲区（见 [`BufferPool`]）
 const MAX_FREE_BUFFERS: usize = 8;
 
-/// [`COPY_BLOCK`] 字节的块的空闲表：被丢掉的块回到这里，下一个体接着用。
+/// 两张独立的空闲表：一张回收 [`COPY_BLOCK`] 字节的块，另一张回收 [`LARGE_BUFFER`]
+/// 字节的缓冲区。后者是大请求体溢写磁盘之前在内存里攒的那一段，写进文件之后整块进历史。
 ///
 /// 高吞吐下历史每秒要换掉几百 MiB 的体。每一块都向系统要新内存、用完还回去的话，每次都要
 /// 重新建立页映射，这笔开销比拷贝本身还大，会实实在在拖慢转发；块循环使用，稳定之后就不
-/// 再向系统要内存。空闲表有上限（预算的八分之一，最多 [`MAX_FREE_BLOCKS`] 块），所以历史
-/// 占的内存是「预算，加上至多这么多空闲块，再加上 [`BufferPool`] 里空闲的缓冲区」。
-#[derive(Debug)]
-struct BlockPool {
-    free: Mutex<Vec<Box<[u8]>>>,
-    /// 空闲表最多留几块
-    keep: usize,
-}
-
-impl BlockPool {
-    fn take(&self) -> Box<[u8]> {
-        lock(&self.free)
-            .pop()
-            .unwrap_or_else(|| vec![0u8; COPY_BLOCK].into_boxed_slice())
-    }
-
-    fn give(&self, block: Box<[u8]>) {
-        let mut free = lock(&self.free);
-        if free.len() < self.keep {
-            free.push(block);
-        }
-    }
-}
-
-/// [`LARGE_BUFFER`] 字节的缓冲区的空闲表：大请求体溢写磁盘之前在内存里攒的那一段，写进
-/// 文件之后整块进历史，被丢掉时回到这里，下一个大请求体接着用。
+/// 再向系统要内存。每张表各有上限（预算的八分之一，分别最多 [`MAX_FREE_BLOCKS`] 块和
+/// [`MAX_FREE_BUFFERS`] 个大缓冲区），所以入库的正文之外还有至多两张表的空闲容量。
 ///
-/// 这么大的一块内存，分配器是直接向系统要、用完直接还的：要来时每一页都要缺页一次，还回去
-/// 要拆页表、通知各个核，一来一回是几百微秒的 CPU。循环使用就没有这笔开销。空闲表有上限
-/// （预算的八分之一，最多 [`MAX_FREE_BUFFERS`] 个）。
+/// 大缓冲区由分配器直接向系统要、用完直接还：要来时每一页都要缺页一次，还回去要拆页表、
+/// 通知各个核，一来一回是几百微秒的 CPU。循环使用就没有这笔开销。
 #[derive(Debug)]
 struct BufferPool {
     free: Mutex<Vec<Vec<u8>>>,
+    capacity: usize,
     /// 空闲表最多留几个
     keep: usize,
 }
 
 impl BufferPool {
-    /// 一个空的、容量为 [`LARGE_BUFFER`] 的缓冲区。
+    /// 只预留容量，不先写零再覆盖；无论新旧都从长度零开始，只读本次写过的字节。
     fn take(&self) -> Vec<u8> {
         lock(&self.free)
             .pop()
-            .unwrap_or_else(|| Vec::with_capacity(LARGE_BUFFER))
+            .unwrap_or_else(|| Vec::with_capacity(self.capacity))
     }
 
     fn give(&self, mut buffer: Vec<u8>) {
+        debug_assert_eq!(buffer.capacity(), self.capacity);
         buffer.clear();
         let mut free = lock(&self.free);
         if free.len() < self.keep {
@@ -406,7 +385,7 @@ impl BufferPool {
     }
 }
 
-/// 一个入了库的大缓冲区：没有人再用它时回到空闲表。
+/// 一个入了库的整块或大缓冲区：没有人再用它时回到原来的空闲表。
 struct PooledBuffer {
     data: Option<Vec<u8>>,
     pool: Arc<BufferPool>,
@@ -419,26 +398,6 @@ impl AsRef<[u8]> for PooledBuffer {
 }
 
 impl Drop for PooledBuffer {
-    fn drop(&mut self) {
-        if let Some(data) = self.data.take() {
-            self.pool.give(data);
-        }
-    }
-}
-
-/// 一块填满了、入了库的块：没有人再用它时回到空闲表。
-struct PooledBlock {
-    data: Option<Box<[u8]>>,
-    pool: Arc<BlockPool>,
-}
-
-impl AsRef<[u8]> for PooledBlock {
-    fn as_ref(&self) -> &[u8] {
-        self.data.as_deref().unwrap_or_default()
-    }
-}
-
-impl Drop for PooledBlock {
     fn drop(&mut self) {
         if let Some(data) = self.data.take() {
             self.pool.give(data);
@@ -488,41 +447,48 @@ impl BodyWriter {
     /// 交一块借来的字节（网络库的读缓冲区切片）：拷进自己的块里，填满 [`COPY_BLOCK`] 或
     /// 留了 [`COPY_BLOCK_AGE`] 再入库。入库的块大小正好，记在预算上的就是实际占的。
     pub fn feed_copy(&mut self, mut data: &[u8]) {
+        // 一次交来多块时连尾巴也走空闲表，下一批字节可以直接接着填。分次交来的短前缀
+        // 最多搬一次到整块；即使空闲表有余量，小消息也不借整块，以免并发时把池抽空。
+        let large = self.block.len() + data.len() > COPY_PREFIX;
         while !self.dead && !data.is_empty() {
             let pool = &self.history.pool;
-            let block = self.block.get_or_insert_with(|| pool.take());
-            if self.filled == 0 {
+            if self.block.is_empty() {
                 self.block_since = Instant::now();
             }
-            let n = data.len().min(COPY_BLOCK - self.filled);
-            block[self.filled..self.filled + n].copy_from_slice(&data[..n]);
-            self.filled += n;
+            if large && self.block.capacity() < COPY_BLOCK {
+                let mut block = pool.take();
+                block.extend_from_slice(&self.block);
+                self.block = block;
+            }
+            let n = data.len().min(COPY_BLOCK - self.block.len());
+            self.block.extend_from_slice(&data[..n]);
             data = &data[n..];
-            if self.filled == COPY_BLOCK {
+            if self.block.len() == COPY_BLOCK {
                 // 填满了：整块入库，没有人再用它时回到空闲表
-                self.filled = 0;
-                let full = Bytes::from_owner(PooledBlock {
-                    data: self.block.take(),
+                let full = Bytes::from_owner(PooledBuffer {
+                    data: Some(std::mem::take(&mut self.block)),
                     pool: pool.clone(),
                 });
                 self.accept(&full);
             }
         }
-        if self.filled > 0 && self.block_since.elapsed() >= COPY_BLOCK_AGE {
+        if !self.block.is_empty() && self.block_since.elapsed() >= COPY_BLOCK_AGE {
             self.flush_block();
         }
     }
 
-    /// 把 [`BodyWriter::feed_copy`] 攒着的、还没填满一块的字节入库：按实际大小另存一份，
-    /// 正在填的那一块留着接着用。
+    /// 短前缀直接交出去，去掉多余容量，历史按实长记账；空闲表的整块则按实际大小另存一份，
+    /// 原块留着接着用，不让尚未写过的容量或上个体的内容跟进历史。
     fn flush_block(&mut self) {
-        if self.filled == 0 {
+        if self.block.is_empty() {
             return;
         }
-        let filled = std::mem::take(&mut self.filled);
-        let part = match &self.block {
-            Some(block) => Bytes::copy_from_slice(&block[..filled]),
-            None => return,
+        let part = if self.block.capacity() == COPY_BLOCK {
+            let part = Bytes::copy_from_slice(&self.block);
+            self.block.clear();
+            part
+        } else {
+            Bytes::from(std::mem::take(&mut self.block).into_boxed_slice())
         };
         self.accept(&part);
     }
@@ -648,8 +614,8 @@ impl BodyWriter {
         }
         self.finished = true;
         self.flush_block();
-        if let Some(block) = self.block.take() {
-            self.history.pool.give(block);
+        if self.block.capacity() == COPY_BLOCK {
+            self.history.pool.give(std::mem::take(&mut self.block));
         }
         if self.dead {
             lock(&self.body.inner).complete = true;
@@ -799,7 +765,7 @@ struct LayerReport {
 pub struct Record {
     seq: u64,
     id: Arc<str>,
-    /// 已经结束。淘汰记录时只看它，不必去拿记录的锁
+    /// 淘汰记录、订阅者截取在途快照时只看它，不必去拿记录的锁
     done: AtomicBool,
     inner: Mutex<RecordInner>,
 }
@@ -1011,17 +977,26 @@ pub struct Failure<'a> {
     pub has_response: bool,
 }
 
+/// 只记数量和查找下界，不保留额外的逐请求索引。数量为零时不需要遍历几千条在途记录；
+/// 从零变为一时确切知道是哪条完成了。最早的完成记录被淘汰后，下次从它后面找。
+#[derive(Default)]
+struct Completed {
+    count: usize,
+    floor: u64,
+}
+
 /// 实例的请求历史。
 pub struct History {
     instance_id: Arc<str>,
     budget: Arc<Budget>,
     /// 拷贝入库用的块的空闲表
-    pool: Arc<BlockPool>,
+    pool: Arc<BufferPool>,
     /// 大缓冲区的空闲表
     buffers: Arc<BufferPool>,
     secrets: Secrets,
     header_name_secrets: Secrets,
     records: Mutex<BTreeMap<u64, Arc<Record>>>,
+    completed: Mutex<Completed>,
     /// 序号比它小的记录都没有还留着的体：腾地方时从它开始找，不必每次从头扫过早已空了的
     /// 记录。给旧记录挂上新的体时把它往回拨
     evict_floor: AtomicU64,
@@ -1058,14 +1033,16 @@ impl History {
                 limit,
                 used: AtomicU64::new(0),
             }),
-            pool: Arc::new(BlockPool {
+            pool: Arc::new(BufferPool {
                 free: Mutex::new(Vec::new()),
+                capacity: COPY_BLOCK,
                 keep: usize::try_from(limit / COPY_BLOCK as u64 / 8)
                     .unwrap_or(MAX_FREE_BLOCKS)
                     .min(MAX_FREE_BLOCKS),
             }),
             buffers: Arc::new(BufferPool {
                 free: Mutex::new(Vec::new()),
+                capacity: LARGE_BUFFER,
                 keep: usize::try_from(limit / LARGE_BUFFER as u64 / 8)
                     .unwrap_or(MAX_FREE_BUFFERS)
                     .min(MAX_FREE_BUFFERS),
@@ -1073,6 +1050,7 @@ impl History {
             header_name_secrets: secrets.for_header_names(),
             secrets,
             records: Mutex::new(BTreeMap::new()),
+            completed: Mutex::default(),
             evict_floor: AtomicU64::new(0),
             events,
             event_head: Mutex::default(),
@@ -1210,14 +1188,26 @@ impl History {
             records.insert(seq, record.clone());
             // 先进先出，只淘汰已经结束的：在途的留着，它们的数量受并发数限制
             while records.len() > MAX_RECORDS {
-                let oldest_done = records
-                    .iter()
-                    .find(|(_, r)| r.done.load(Ordering::Relaxed))
-                    .map(|(seq, _)| *seq);
-                match oldest_done {
-                    Some(seq) => records.remove(&seq),
-                    None => break,
+                let mut completed = lock(&self.completed);
+                if completed.count == 0 {
+                    break;
+                }
+                // 通常最早的一条已经结束，直接摘掉首项。否则跳过已知仍在途的前缀，
+                // 只从下界开始找；乱序结束的旧请求会在同一把锁下把下界拨回去。
+                let first = records.first_entry().unwrap();
+                let (oldest, removed) = if first.get().done.load(Ordering::Relaxed) {
+                    first.remove_entry()
+                } else {
+                    let (&seq, _) = records
+                        .range(completed.floor..)
+                        .find(|(_, r)| r.done.load(Ordering::Relaxed))
+                        .unwrap();
+                    records.remove_entry(&seq).unwrap()
                 };
+                completed.count -= 1;
+                completed.floor = oldest.saturating_add(1);
+                drop(completed);
+                drop(removed);
             }
         }
         if self.subscribers.load(Ordering::Relaxed) > 0 {
@@ -1571,8 +1561,7 @@ impl History {
             body: body.clone(),
             carry: Vec::new(),
             encoding: encoding.map(Into::into),
-            block: None,
-            filled: 0,
+            block: Vec::new(),
             block_since: Instant::now(),
             dead: false,
             finished: false,
@@ -2160,7 +2149,16 @@ impl Recorder {
         inner.ended_at = Some(now_millis());
         inner.phase = Phase::Done;
         inner.next_attempt_at = None;
-        live.record.done.store(true, Ordering::Relaxed);
+        // 已持有单条记录的锁，不能回头锁记录表。只有第一次进入 Done 才登记，
+        // 序号顺序而非交付顺序决定下一次建档淘汰谁。
+        {
+            let mut completed = lock(&live.history.completed);
+            live.record.done.store(true, Ordering::Relaxed);
+            if completed.count == 0 || live.record.seq < completed.floor {
+                completed.floor = live.record.seq;
+            }
+            completed.count += 1;
+        }
         live.history.changed(&live.record, &mut inner, true);
     }
 }
@@ -2582,6 +2580,61 @@ mod tests {
         stuck.end(true);
     }
 
+    #[test]
+    fn evict_completed_by_start_order_after_an_in_flight_burst() {
+        let history = history(64, &[]);
+        let last = MAX_RECORDS as u64 + 1;
+        let active: Vec<_> = (1..=last).map(|seq| begin(&history, seq)).collect();
+        // 全在途可以暂时超过上限。乱序交付，且同一条的两个句柄都试图结束它。
+        assert_eq!(lock(&history.records).len(), MAX_RECORDS + 1);
+        for seq in [last, 9, 3] {
+            let rec = &active[seq as usize - 1];
+            rec.end(true);
+            rec.clone().end(false);
+        }
+        let next = begin(&history, last + 1);
+        let records = lock(&history.records);
+        assert_eq!(records.len(), MAX_RECORDS);
+        assert!(records.contains_key(&1));
+        assert!(!records.contains_key(&3));
+        assert!(!records.contains_key(&9));
+        assert!(records.contains_key(&last));
+        drop(records);
+        next.end(false);
+        begin(&history, last + 2).end(true);
+        assert!(history.detail_json(&id(last)).is_none());
+        assert!(history.detail_json(&id(last + 1)).is_some());
+    }
+
+    #[test]
+    fn concurrent_finishes_and_evictions_agree_on_the_completed_prefix() {
+        let history = history(64, &[]);
+        let n = MAX_RECORDS as u64;
+        let active: Vec<_> = (1..=2 * n).map(|seq| begin(&history, seq)).collect();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for chunk in active.chunks(MAX_RECORDS) {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for rec in chunk.iter().rev() {
+                        rec.end(true);
+                    }
+                });
+            }
+            start.wait();
+            // 新的一批全在途，淘汰只能选已经交付的旧请求，不依赖哪一条线程先跑完。
+            for seq in 2 * n + 1..3 * n {
+                begin(&history, seq);
+            }
+        });
+        // 再建最后一条时，旧请求全部结束，表里应当恰好只留下新的一批。
+        begin(&history, 3 * n);
+        let records = lock(&history.records);
+        assert!(records.keys().copied().eq(2 * n + 1..=3 * n));
+        assert_eq!(lock(&history.completed).count, 0);
+    }
+
     /// 列记录：新的在前，`before` 往更早翻，`more` 说明后面还有没有。
     #[test]
     fn listing_pages_backwards() {
@@ -2915,6 +2968,60 @@ mod tests {
             expected
         );
         assert_eq!(history.body_bytes(), expected.len() as u64);
+    }
+
+    /// 一次短消息直接交出自有分配，不占用空闲表；不能把网络切片或多余容量留在历史里。
+    #[test]
+    fn short_borrowed_body_transfers_its_own_storage() {
+        let history = history(1, &[]);
+        let recorder = begin(&history, 1);
+        let mut writer = recorder.request_body(None).unwrap();
+        let network = vec![b'a'; COPY_BLOCK];
+        writer.feed_copy(&network[..1024]);
+        assert_eq!(writer.block.capacity(), 1024);
+        let own = writer.block.as_ptr();
+        assert_ne!(own, network.as_ptr());
+        writer.finish();
+        assert!(lock(&history.pool.free).is_empty());
+        assert_eq!(history.body_bytes(), 1024);
+        let record = history.find(&id(1)).unwrap();
+        let inner = lock(&record.inner);
+        let body = lock(&inner.request_body.as_ref().unwrap().inner);
+        assert_eq!(body.chunks[0].as_ptr(), own);
+        assert_eq!(body.chunks[0], &network[..1024]);
+    }
+
+    /// 到期时先交出短块，再把下一块从短前缀扩成整块。两次入库之间的密钥仍应被整体替换，
+    /// 换缓冲也不能给前缀重新计时。直接拨写者的时间，测试不依赖调度与 sleep。
+    #[test]
+    fn partial_blocks_keep_age_and_redaction_across_promotion() {
+        let history = history(1, &["sk-live-1234"]);
+        let recorder = begin(&history, 1);
+        let mut writer = recorder.request_body(None).unwrap();
+        writer.feed_copy(b"0123456789sk-");
+        writer.block_since = Instant::now() - COPY_BLOCK_AGE;
+        writer.feed_copy(b"live");
+        assert!(history.body_bytes() > 0);
+        assert_eq!(writer.block.capacity(), 0);
+
+        writer.feed_copy(b"-123");
+        writer.block_since = Instant::now() - COPY_BLOCK_AGE;
+        let mut tail = vec![b'z'; COPY_PREFIX];
+        tail[0] = b'4';
+        writer.feed_copy(&tail);
+        assert!(writer.block.is_empty());
+        assert_eq!(writer.block.capacity(), COPY_BLOCK);
+        writer.feed_copy(b"!");
+        drop(writer);
+        let mut expected = b"0123456789<secret>".to_vec();
+        expected.extend_from_slice(&tail[1..]);
+        expected.push(b'!');
+        assert_eq!(history.body_bytes(), expected.len() as u64);
+        assert_eq!(
+            read_all(&history, 1, Part::Request, 0, MAX_BODY_READ),
+            expected
+        );
+        assert_eq!(lock(&history.pool.free).len(), 1);
     }
 
     /// 填满的块在体被丢掉之后回到空闲表，下一个体用的就是同一块内存；空闲表有上限。

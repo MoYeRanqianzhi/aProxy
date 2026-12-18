@@ -118,6 +118,15 @@ pub fn compile_retry_pattern(pattern: &str) -> Result<regex::Regex, regex::Error
     regex::Regex::new(&format!("^(?:{pattern})$"))
 }
 
+/// 正文中搜索错误标记，不像 path 那样自动锚定。空字符串会无意间命中一切响应，
+/// 所以要求显式写出表达式；要匹配空正文可用 `^$`，不限制正文则省略这个键。
+pub fn compile_retry_body_pattern(pattern: &str) -> Option<regex::Regex> {
+    if pattern.is_empty() {
+        return None;
+    }
+    regex::Regex::new(pattern).ok()
+}
+
 /// 请求的默认投递方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,6 +233,9 @@ pub struct RetryRule {
     /// 上游状态码；没写 = 任何状态码
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Vec<u16>>,
+    /// 上游失败响应的完整 UTF-8 正文上搜索的正则；没写时无需读取或解码正文。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// 第 N 次尝试失败、命中这条规则且 N ≥ 它，就停；0 = 不限（写在宽规则前面当豁免）
     pub max_attempts: u32,
 }
@@ -480,14 +492,17 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
             })
             .collect()
     });
-    // 只定了形状、还没实现的匹配器：明说不支持，而不是当成不认识的键
-    if rule.touch("body") {
+    let body = rule.string(ctx, "body");
+    if body
+        .as_deref()
+        .is_some_and(|p| compile_retry_body_pattern(p).is_none())
+    {
         ctx.push(
-            "config_not_supported",
+            "config_invalid_value",
             &rule.key_path("body"),
             rule.span_of("body"),
             Reason::BodyMatcher,
-            json!({}),
+            json!({ "reason": "invalid_regex" }),
         );
     }
     let max_attempts = rule
@@ -506,6 +521,7 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
     (ctx.error_count() == before).then(|| RetryRule {
         path,
         status,
+        body,
         max_attempts: max_attempts.unwrap_or(0),
     })
 }
@@ -902,11 +918,6 @@ impl<'a> Tbl<'a> {
     fn get(&self, key: &'static str) -> Option<&'a Item> {
         self.seen.borrow_mut().insert(key);
         self.table.get(key).filter(|item| !item.is_none())
-    }
-
-    /// 记下这个键认识，返回它在不在
-    fn touch(&self, key: &'static str) -> bool {
-        self.get(key).is_some()
     }
 
     /// 这个键在不在（不改变「认识」的记录）

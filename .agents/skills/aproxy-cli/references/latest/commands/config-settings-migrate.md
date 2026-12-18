@@ -28,8 +28,9 @@ The full procedure, what each review point means and how to settle it with the u
 ## config
 
 ```
+aproxy config [--config ALIAS|PATH] check [--json]
 aproxy config [--config ALIAS|PATH] show [--effective] [--json]
-aproxy config [--config ALIAS|PATH] show --chain [overrides|formats] [--json]
+aproxy config [--config ALIAS|PATH] show --chain [NAME] [--json]
 aproxy config [--config ALIAS|PATH] get KEY [--json]
 aproxy config [--config ALIAS|PATH] set KEY VALUE|- [--json]
 aproxy config [--config ALIAS|PATH] unset KEY [--json]
@@ -39,19 +40,36 @@ aproxy config [--config ALIAS|PATH] unset KEY [--json]
 subcommand: `aproxy config --config work set listen_addr 127.0.0.1:12346` and `aproxy config get
 base_url --config work` are the same command. Without it the default config file is used. A `set`
 creates the file and its parent directories; `get` exits 4 when the file does not exist, and so does
-`show` when `--config` named the missing file explicitly (the default path may legitimately be
+`show` or `check` when `--config` named the missing file explicitly (the default path may legitimately be
 absent before the first configuration).
 
+- **`check`** validates one configuration with its defaults, without `start` overrides. Use it
+  before restarting. Exit 0 means the static checks passed, not that the port, external programs
+  or upstream work: none is tried. Configuration errors exit 3. Once the file is read, `--json`
+  gives `file`, `valid`, `diagnostics` and `not_checked`, not the configuration values. For older
+  builds without `check`, inspect the diagnostics and exit status of `show --effective`.
 - **`show`** prints the values written in the file, with secrets masked. `--effective` also fills in
   the keys the file does not write from the settings.json global defaults and the built-in
   defaults, marks each value's source (`config.toml`, `settings.json global default`, `environment`,
   `built-in default` or `not set`), and lists credentials withheld from a global default. If the file has
   errors, `show` still prints the values, then lists the diagnostics on stderr as
   `file:line:col: key: message [code]` and exits 3.
-- **`show --chain NAME`** shows how the file is put together, one chain at a time. It reads the
-  file only: it starts no program, contacts no instance and judges nothing, so use it to answer
-  "where does this value come from" or "in which order do my formats run", not "is this right"
-  (for that, `doctor`). Without a name it lists the chains this version has.
+- **`show --chain NAME`** lists facts, not a verdict. It reads local files, starts no program
+  and contacts no instance. Omit the name to list the views this binary supports. For a verdict
+  on one file use `check`; for the wider setup use `doctor`.
+  - `source`: which file the command chose and why (alias, path, `default_config` or home).
+  - `programs`: the executable selected for each command and other runnable files it shadows.
+    A path is resolved against the home without fallback. Check `is_file` separately: this is
+    not a handshake. A saved relaunch can use a different PATH from the current terminal.
+  - `spec`: saved restart, restore and watchdog records for that file, not live instances.
+    Check `overrides`, `listen_addr`, `pinned_port_applied` and `log_path`. Under `environment_set`,
+    true means set and false means cleared. With no default file, this lists fileless records.
+  - `network`: listener, configured host and origin lists, request stages, proxy and upstream.
+    Environment variable names do not tell you which proxy a given request will use.
+  - `headers`: header names and their winning writers before programs run. `if_missing` depends
+    on the client; `transport_managed` is not passed as an end-to-end header. No values are shown.
+  - `retry`: default delivery, programs that can change it or vote on a failure, ordered rules
+    and the first eight built-in delays. These are not the outcome of any one request.
   - `overrides`: every key with its effective value and layer, followed by the values lower layers
     set that it shadows (`settings.json global default set "blue" (shadowed)`), withheld
     credentials on their key, and `per instance, not inherited` on `listen_addr`, `log_file` and

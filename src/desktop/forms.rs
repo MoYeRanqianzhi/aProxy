@@ -1,4 +1,6 @@
 //! 文件配置与全局设置的窗口投影。读写都走应用自身的分层、验证与持锁写回，不信任显示路径。
+mod rows;
+
 use super::{DesktopHome, collect_config_secrets, collect_settings_secrets, instances::issues};
 use crate::{
     config::{
@@ -64,6 +66,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "update.agent_skills",
     "ui",
 ];
+const RULE_KEYS: &[&str] = &["path", "status", "body", "max_attempts"];
 const FORMAT_KEYS: &[&str] = &[
     "name",
     "command",
@@ -95,7 +98,26 @@ fn marked(s: &str) -> bool {
 fn present(v: &Value) -> Cell {
     Cell::Secret {
         set: v.as_str().is_some_and(|s| !s.is_empty()),
+        flag: None,
     }
+}
+/// 读投影与编辑参数共用同一个扫描状态。`--key value` 只藏操作数，`--key=value`
+/// 则只保留旗标名；即使操作数碰巧也长得像旗标，也不能再吞掉后一项。
+fn secret_arg(arg: &str, operand: &mut bool) -> bool {
+    if std::mem::take(operand) {
+        return true;
+    }
+    let (name, inline) = arg
+        .split_once('=')
+        .map_or((arg, false), |(name, _)| (name, true));
+    if !config::SECRET_ARG_FLAGS
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    *operand = !inline;
+    inline
 }
 fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
     if matches!(k, "api_key" | "proxy_username" | "proxy_password") {
@@ -126,24 +148,18 @@ fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
             let items = a
                 .iter()
                 .map(|v| {
+                    let was_operand = operand;
                     if k == "args"
-                        && let Some(t) = v.as_str()
+                        && let Some(arg) = v.as_str()
+                        && secret_arg(arg, &mut operand)
                     {
-                        if std::mem::take(&mut operand) {
-                            return present(v);
+                        if !was_operand && let Some((flag, value)) = arg.split_once('=') {
+                            return Cell::Secret {
+                                set: !value.is_empty(),
+                                flag: Some(flag.to_owned()),
+                            };
                         }
-                        let (key, val) = t
-                            .split_once('=')
-                            .map_or((t, None), |(key, val)| (key, Some(val)));
-                        if config::SECRET_ARG_FLAGS
-                            .iter()
-                            .any(|f| f.eq_ignore_ascii_case(key))
-                        {
-                            if val.is_some() {
-                                return present(v);
-                            }
-                            operand = true;
-                        }
+                        return present(v);
                     }
                     cell(k, v, s)
                 })
@@ -157,8 +173,7 @@ fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
                 .into_iter()
                 .filter_map(|(name, v)| {
                     if (k == "format" && !FORMAT_KEYS.contains(&name.as_str()))
-                        || (k == "retry.rules"
-                            && !matches!(name.as_str(), "path" | "status" | "max_attempts"))
+                        || (k == "retry.rules" && !RULE_KEYS.contains(&name.as_str()))
                         || (k == "update.download_chain" && name != "url")
                     {
                         return None;
@@ -185,10 +200,11 @@ fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
                         cell(&sub, v, s)
                     };
                     Some(MapCell {
-                        name: if matches!(k, "extra_headers" | "override_headers") {
-                            Projection::new(s).name(name)
-                        } else {
-                            s.replace(name)
+                        name: match k {
+                            "extra_headers" | "override_headers" => Projection::new(s).name(name),
+                            // 固定列名是编辑地址，不是文件里可任取的名字。
+                            "format" | "retry.rules" => name.clone(),
+                            _ => s.replace(name),
                         },
                         value,
                     })
@@ -268,7 +284,13 @@ fn source(s: &config::resolve::Source) -> Source {
         S::Settings => Source::Settings,
     }
 }
-fn fields(doc: &Value, res: &config::Resolved, s: &Secrets) -> Vec<ConfigField> {
+fn fields(
+    host: &DesktopHome,
+    path: &Path,
+    doc: &Value,
+    res: &config::Resolved,
+    s: &Secrets,
+) -> Vec<ConfigField> {
     let mut result = Vec::new();
     for &k in CONFIG_KEYS {
         let v = at(doc, k);
@@ -277,16 +299,10 @@ fn fields(doc: &Value, res: &config::Resolved, s: &Secrets) -> Vec<ConfigField> 
             value: cell(k, v, s),
             source: res.sources.get(k).map(source),
             header: None,
-            editable: matches!(
-                k,
-                "base_url"
-                    | "listen_addr"
-                    | "api_key"
-                    | "proxy"
-                    | "proxy_username"
-                    | "proxy_password"
-            ) || k.starts_with("timeouts.")
-                || k.starts_with("keepalive."),
+            // 头表按成员改，不把整张脱敏后的表写回去。其余实例选项都可在窗口修改。
+            editable: !matches!(k, "extra_headers" | "override_headers"),
+            revision: (matches!(k, "retry.rules" | "format") && v.is_array())
+                .then(|| rows::revision(host, path, k, res, v)),
         });
         if let Some(table) = match k {
             "extra_headers" => Some(HeaderTable::ExtraHeaders),
@@ -310,13 +326,20 @@ fn fields(doc: &Value, res: &config::Resolved, s: &Secrets) -> Vec<ConfigField> 
                         name: n.clone(),
                     }),
                     editable: ok,
+                    revision: None,
                 });
             }
         }
     }
     result
 }
-fn changes(edits: &[Edit]) -> R<Vec<Change>> {
+fn changes(
+    host: &DesktopHome,
+    path: &Path,
+    old: Option<&str>,
+    layers: &Layers,
+    edits: &[Edit],
+) -> R<Vec<Change>> {
     if edits.len() > 128 || serde_json::to_vec(edits).map_or(true, |v| v.len() > 64 * 1024) {
         return Err(Fault::DesktopBadInput {});
     }
@@ -324,6 +347,20 @@ fn changes(edits: &[Edit]) -> R<Vec<Change>> {
     let mut result = Vec::new();
     for e in edits {
         let (key, val) = match e {
+            // 下标属于读时的那份列表。写回时在锁内按最新原文展开，外部写者触发重试时也重新核对。
+            Edit::Rows {
+                key,
+                revision,
+                rows,
+            } => {
+                let key = fixed(key);
+                if !seen.insert(key.clone()) {
+                    return Err(Fault::DesktopBadInput {});
+                }
+                let tables = rows::apply(host, path, old, layers, &key, revision, rows)?;
+                result.push(Change::Tables { key, tables });
+                continue;
+            }
             Edit::Set(Assignment::Text { key, value }) => {
                 if marked(value) {
                     return Err(Fault::DesktopBadInput {});
@@ -332,6 +369,21 @@ fn changes(edits: &[Edit]) -> R<Vec<Change>> {
             }
             Edit::Set(Assignment::Seconds { key, value }) => {
                 (fixed(key), Some(toml_edit::Value::from(value.get() as i64)))
+            }
+            Edit::Set(Assignment::Size { key, value }) => {
+                (fixed(key), Some(toml_edit::Value::from(value.get() as i64)))
+            }
+            Edit::Set(Assignment::Switch { key, value }) => (fixed(key), Some((*value).into())),
+            Edit::Set(Assignment::List { key, value }) => {
+                if value.iter().any(|v| marked(v)) {
+                    return Err(Fault::DesktopBadInput {});
+                }
+                (
+                    fixed(key),
+                    Some(toml_edit::Value::Array(
+                        value.iter().map(String::as_str).collect(),
+                    )),
+                )
             }
             Edit::Set(Assignment::Trigger { key, value }) => (
                 fixed(key),
@@ -367,7 +419,7 @@ impl From<EditError> for FormError {
     fn from(e: EditError) -> Self {
         Self(match e {
             EditError::Invalid(ds) | EditError::Syntax(ds) => Fault::DesktopConfig {
-                diagnostics: issues(&ds, None),
+                diagnostics: rows::validation_issues(&ds),
             },
             EditError::Conflict | EditError::LockBusy => Fault::DesktopConflict {},
             EditError::BadKey(_) => Fault::DesktopBadInput {},
@@ -441,7 +493,7 @@ fn inspect_patch(
                 can_save: false,
                 occupied_port: None,
                 external_acl: outside,
-                diagnostics: issues(&ds, None),
+                diagnostics: rows::validation_issues(&ds),
             },
             None,
         )),
@@ -522,9 +574,9 @@ impl ConfigOps for DesktopHome {
                     "***".into()
                 },
                 fields: if valid {
-                    fields(&doc, &resolved, &s)
+                    fields(self, &path, &doc, &resolved, &s)
                 } else {
-                    fields(&Value::Null, &resolved, &s)
+                    fields(self, &path, &Value::Null, &resolved, &s)
                 },
                 withheld: if valid {
                     resolved
@@ -553,14 +605,16 @@ impl ConfigOps for DesktopHome {
     fn validate_config(&self, target: ConfigTarget, edits: Vec<Edit>) -> Task<'_, Validation> {
         Box::pin(async move {
             let (path, context, _) = self.form_path(&target, true).await?;
-            let patch = changes(&edits)?;
+            let old = read_optional(&path)?;
+            let layers = Layers::load(&self.home)?;
+            let patch = changes(self, &path, old.as_deref(), &layers, &edits)?;
             let members = aproxy_ipc::enumerate::enumerate_in(&self.home)
                 .await
                 .instances;
             let (v, _) = inspect_patch(
                 &path,
-                read_optional(&path)?.as_deref(),
-                &Layers::load(&self.home)?,
+                old.as_deref(),
+                &layers,
                 &patch,
                 &members,
                 external(&self.home, &path)?,
@@ -572,7 +626,6 @@ impl ConfigOps for DesktopHome {
     fn write_config(&self, target: ConfigTarget, edits: Vec<Edit>, ack: bool) -> Task<'_, Saved> {
         Box::pin(async move {
             let (observed, _, _) = self.form_path(&target, true).await?;
-            let patch = changes(&edits)?;
             let host = self.clone();
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
@@ -595,15 +648,10 @@ impl ConfigOps for DesktopHome {
                         let members = runtime
                             .block_on(aproxy_ipc::enumerate::enumerate_in(&host.home))
                             .instances;
-                        let (v, new) = inspect_patch(
-                            file,
-                            old,
-                            &Layers::load(&host.home)?,
-                            &patch,
-                            &members,
-                            outside,
-                            &context,
-                        )?;
+                        let layers = Layers::load(&host.home)?;
+                        let patch = changes(&host, file, old, &layers, &edits)?;
+                        let (v, new) =
+                            inspect_patch(file, old, &layers, &patch, &members, outside, &context)?;
                         if let Some(port) = v.occupied_port {
                             return Err(Fault::DesktopPort { port }.into());
                         }

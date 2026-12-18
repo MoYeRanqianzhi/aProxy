@@ -26,7 +26,7 @@ pub struct AppState {
     /// 磁盘缓存的 spool 临时目录；None = disk_cache 关闭（全程纯内存）。
     /// 生产路径 `~/.aproxy/spool/<pid>-<启动标记短哈希>/`，测试可经 Config::spool_dir_override 注入。
     pub spool_dir: Option<PathBuf>,
-    /// 重试规则表（源 `config.retry_rules`，空 = 一切请求无限重试），`path` 已预编译。
+    /// 重试规则表（源 `config.retry_rules`，空 = 一切请求无限重试），`path` 与 `body` 已预编译。
     /// 启动时编译一次随 AppState 共享，请求热路径只做 is_match。
     pub retry_rules: Arc<Vec<CompiledRetryRule>>,
     /// 配置顺序就是请求方向的调用顺序。同一条目的所有阶段共用一组会话。
@@ -44,31 +44,25 @@ pub struct AppState {
     pub history: Arc<crate::history::History>,
 }
 
-/// 一条重试规则，`path` 已编译（自动锚定两端）。
+/// 一条重试规则；只有 `path` 自动锚定两端，`body` 在失败响应里搜索。
 #[derive(Debug, Clone)]
 pub struct CompiledRetryRule {
     /// 没有 = 任何路径
     pub path: Option<regex::Regex>,
     /// 没有 = 任何状态码
     pub status: Option<Vec<u16>>,
+    /// 阻塞线程只借一份编译结果，不必为每次失败重新建立正则的搜索缓存。
+    pub body: Option<Arc<regex::Regex>>,
     /// 第 N 次尝试失败、命中这条规则且 N ≥ 它，就停；0 = 不限
     pub max_attempts: u32,
 }
 
-/// 路径已经匹配的规则里，第一条状态码也匹配的：它决定这次失败之后还重不重试。
-/// 返回规则的序号（从 1 起）与它的 `max_attempts`。
-pub fn first_matching_rule(
-    rules: &[(usize, &CompiledRetryRule)],
-    status: u16,
-) -> Option<(usize, u32)> {
-    rules
-        .iter()
-        .find(|(_, rule)| {
-            rule.status
-                .as_ref()
-                .is_none_or(|codes| codes.contains(&status))
-        })
-        .map(|(index, rule)| (*index, rule.max_attempts))
+impl CompiledRetryRule {
+    pub(super) fn matches_status(&self, status: StatusCode) -> bool {
+        self.status
+            .as_ref()
+            .is_none_or(|codes| codes.contains(&status.as_u16()))
+    }
 }
 
 /// 关闭客户端连接的 Nagle，避免流式响应的后续小块等前一次写入的 ACK。
@@ -190,7 +184,7 @@ impl AppState {
         let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(
             crate::daemon::now_millis(),
         ));
-        // 重试规则的 path 模式：启动时编译一次（模式已在配置校验时确认合法，
+        // 重试规则的 path 与 body 模式：启动时编译一次（模式已在配置校验时确认合法，
         // 此处 expect 不会失败——与上方 proxy URL 的信任同一来源）
         let retry_rules = Arc::new(
             config
@@ -202,6 +196,12 @@ impl AppState {
                             .expect("retry path patterns were validated in the configuration")
                     }),
                     status: rule.status.clone(),
+                    body: rule.body.as_deref().map(|p| {
+                        Arc::new(
+                            crate::config::file::compile_retry_body_pattern(p)
+                                .expect("retry body patterns were validated in the configuration"),
+                        )
+                    }),
                     max_attempts: rule.max_attempts,
                 })
                 .collect::<Vec<_>>(),
@@ -352,7 +352,7 @@ impl AppState {
 
     /// 路径可能命中的重试规则：`路径?查询串` 整体匹配 `path` 的规则（没写 `path` 的规则匹配
     /// 任何路径），带着它们在规则表里的序号（从 1 起），保持书写顺序。一个请求只算一次；
-    /// 每次失败再按状态码在这个子集里找第一条命中的（见 [`first_matching_rule`]）。
+    /// 每次失败再按状态码和可选的正文条件在这个子集里找第一条命中的。
     pub fn retry_rules_for(&self, path_and_query: &str) -> Vec<(usize, &CompiledRetryRule)> {
         self.retry_rules
             .iter()

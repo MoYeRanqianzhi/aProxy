@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-// ---- 流式回放零拷贝：切块必须共享原 body 的底层分配（slice_ref 引用
+// ---- 流式回放零拷贝：切块必须共享原 body 的底层分配（split_to 引用
 // 计数切片），而非 copy_from_slice 深拷贝——深拷贝会让峰值内存瞬时
 // 翻倍（50MB SSE 实测曾达 64MB）。指针区间断言：任何拷贝都会落到
 // 原分配之外的新地址 ----
@@ -36,6 +36,33 @@ async fn replay_chunks_are_zero_copy_views_of_source() {
     // 各块按序还原 == 原 body（切块只分不变）
     let reassembled: Vec<u8> = frames.into_iter().flatten().collect();
     assert_eq!(reassembled, body.as_ref());
+}
+
+/// 已经交出去的切片不能受下一次轮询影响。空流、恰好整除和多一字节的流都要在
+/// 最后一块之后直接结束，不多发一个空块；剩余块数也要随每次消费递减。
+#[tokio::test]
+async fn memory_replay_preserves_boundaries_and_remaining_count() {
+    for len in [0, 1, 8192, 8193, 16384, 16385] {
+        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let mut body = SpooledBody::Memory(data.clone());
+        let mut stream = body.into_stream().await.unwrap();
+        assert!(body.is_empty());
+        let want = data.chunks(8192);
+        let count = want.len();
+        let mut got = Vec::new();
+        for (i, original) in want.enumerate() {
+            assert_eq!(stream.size_hint(), (count - i, Some(count - i)));
+            let part = stream.next().await.unwrap().unwrap();
+            assert_eq!(part.as_ptr(), original.as_ptr());
+            assert_eq!(part.len(), original.len());
+            got.push(part);
+        }
+        assert_eq!(stream.size_hint(), (0, Some(0)));
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        assert_eq!(got.concat(), data.as_ref());
+    }
 }
 
 // ---- 保活触发：请求体顶层 "stream": true 的流式判定（只看顶层、只认字面
@@ -513,6 +540,84 @@ async fn hold_spool_worker() -> tokio::sync::oneshot::Sender<()> {
     release
 }
 
+#[tokio::test]
+async fn disk_replay_stops_at_recorded_length_and_relinquishes_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    let data: Vec<u8> = (0..131079).map(|i| (i % 251) as u8).collect();
+    for len in [0, 1, 65536, 65537, 131079] {
+        // 文件末尾即使还有字节，也不能越过已记录的消息边界。保留早先交付的块，
+        // 在读完后再逐字节检查，防止读下一块时改写上一块。
+        std::fs::write(&path, &data).unwrap();
+        let mut body = SpooledBody::Disk {
+            path: path.clone(),
+            len,
+        };
+        let mut stream = body.into_stream().await.unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let bytes = frame.unwrap();
+            assert!((1..=65536).contains(&bytes.len()));
+            frames.push(bytes);
+        }
+        assert_eq!(frames.concat(), &data[..len as usize]);
+        assert!(!path.try_exists().unwrap());
+        // EOF 已经删除原文件，此后同一路径若出现新文件，不再归旧流所有。
+        std::fs::write(&path, b"next").unwrap();
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        drop(body);
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    }
+}
+
+#[tokio::test]
+async fn disk_replay_reports_truncation_after_open_and_releases_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    std::fs::write(&path, b"abc").unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: 3,
+    };
+    let mut stream = body.into_stream().await.unwrap();
+    // 打开时长度正确，真正读取时只剩一部分。短读本身仍是数据，随后的 0 才是异常 EOF。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap(), &b"ab"[..]);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(!path.try_exists().unwrap());
+    assert!(stream.next().await.is_none());
+}
+
+#[test]
+fn disk_replay_cancelled_while_read_is_queued_releases_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    std::fs::write(&path, vec![0x5a; 65537]).unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: 65537,
+    };
+    spool_test_runtime().block_on(async {
+        let mut stream = body.into_stream().await.unwrap();
+        let hold = hold_spool_worker().await;
+        // 重复轮询同一次待决读取；丢弃流时不能要求调用方再来轮询一次才能释放文件。
+        for _ in 0..3 {
+            assert!(futures_util::poll!(stream.next()).is_pending());
+        }
+        drop(stream);
+        drop(hold);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert!(!path.try_exists().unwrap());
+}
+
 #[test]
 fn spool_chunk_dropped_before_disk_create_leaves_no_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -550,6 +655,67 @@ fn spool_chunk_dropped_mid_disk_transition_leaves_no_file() {
     });
     // 运行时退出已等在途写释放句柄；buf 仍存活，不能靠丢弃整个缓冲来通过断言。
     assert_eq!(count(), 0, "迁移中途被丢弃的 spool 文件必须删除");
+}
+
+/// 用确定的帧边界覆盖短前缀、取足大缓冲和溢写；真实 TCP 会合并小块，不能靠分次发送保证。
+#[tokio::test]
+async fn fragmented_upload_preserves_prefix_digest_and_history_at_the_spill_boundary() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    for (len, hinted) in [
+        (RESIDENT_LIMIT, true),
+        (RESIDENT_LIMIT + 1, true),
+        (RESIDENT_LIMIT + 1, false),
+    ] {
+        let state = AppState::new(Config {
+            spool_dir_override: Some(dir.path().into()),
+            ..Config::default()
+        });
+        let rec = state.history.begin(
+            1,
+            format!("{}-1", state.instance_id).into(),
+            crate::history::Start {
+                method: "POST",
+                path_and_query: "/",
+                headers: &HeaderMap::new(),
+                delivery: "retry",
+                phase: crate::history::Phase::ReadingBody,
+            },
+        );
+        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        // 第一块仅一字节，接着停在 64 KiB 前一字节，再跨过去。最后一块决定是否落盘。
+        let parts = [0..1, 1..65535, 65535..65537, 65537..len]
+            .map(|range| Ok::<_, std::io::Error>(data.slice(range)));
+        let body = Body::from_stream(futures_util::stream::iter(parts));
+        let body = if hinted {
+            Body::new(http_body_util::Limited::new(body, len))
+        } else {
+            body
+        };
+        let mut digest = Sha256::new();
+        let Ok((body, _)) = read_request_body(
+            body,
+            len,
+            Some(dir.path()),
+            rec.request_body(None),
+            Some(&mut digest),
+        )
+        .await
+        else {
+            panic!("a body at the configured limit must be accepted")
+        };
+        assert_eq!(digest.finalize(), Sha256::digest(&data));
+        assert_eq!(state.history.body_bytes(), len as u64);
+        match &body {
+            RequestBody::Memory(bytes) if len == RESIDENT_LIMIT => assert_eq!(bytes, &data),
+            RequestBody::Disk { path, .. } if len > RESIDENT_LIMIT => {
+                assert!(std::fs::read(path).unwrap() == data);
+            }
+            _ => panic!("wrong storage for {len} bytes"),
+        }
+        drop(body);
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
 }
 
 #[test]

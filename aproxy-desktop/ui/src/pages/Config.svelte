@@ -3,8 +3,8 @@
 
   读到的是 Rust 给的投影（read_config）：每个键一项，带着值从哪来（文件、settings.json 的全局默认、
   环境变量、启动参数、内置默认）。密钥只说「设没设」，原值永远不会到界面里来。
-  表单能改的只有几类键：上游地址、监听地址、代理与它的账号、API key、三个超时、保活、两张请求头表。
-  其余的只读列出，要改得去编辑文件。Rust 只接受这几类改动（Edit），文件里的注释和排版原样保留。
+  实例配置按键编辑。重试规则与 Format 按原下标标识条目、按新顺序提交，只发送变动的列；
+  隐藏的参数与环境变量由 Rust 从原文保留，不把显示树作为整份文件写回。
 
   保存分两步：先把改动交给 Rust 试算（validate_config），把改动、问题和需要用户确认的事摆进一个对话框；
   用户确认后才写（write_config）。写回只改文件、不替用户重启：正在用这个文件的实例要重启才会用上新配置，
@@ -21,49 +21,49 @@
   import { store } from '../lib/store.svelte';
   import { overlays } from '../lib/overlays.svelte';
   import { pop, fadeOut } from '../lib/motion';
-  import type { Cell, Choice, ConfigField, ConfigTarget, ConfigView, Edit, HeaderTable, SecondsKey, Source, TextKey, Trigger, Validation } from '../lib/backend/contract';
+  import type { Cell, Choice, ConfigField, ConfigTarget, ConfigView, DeliveryMode, Edit, HeaderTable, ListKey, RowsKey, SecondsKey, SizeKey, Source, TextKey, Trigger, Validation } from '../lib/backend/contract';
+  import { isUint, marked, plain, readRows, rowError, rowsEdit, type DraftRow } from '../lib/configRows';
   import { toFailure, type Failure } from '../lib/backend/link';
   import { faultText, issueText } from '../lib/faults';
   import { aliasOf } from '../lib/view';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import Dropdown from '../components/Dropdown.svelte';
   import Segmented from '../components/Segmented.svelte';
+  import ConfigRows from '../components/ConfigRows.svelte';
 
   // ---------------------------------------------------------------------------
   // 键的分类：决定一个字段用哪种输入框、改动编成哪种 Edit
   // ---------------------------------------------------------------------------
 
   /** 明文的文本键：输入框里显示当前值，可以直接改 */
-  const PLAIN_KEYS: TextKey[] = ['base_url', 'listen_addr', 'proxy', 'keepalive.heartbeat'];
+  const PLAIN_KEYS: TextKey[] = ['base_url', 'listen_addr', 'proxy', 'keepalive.heartbeat', 'log_file'];
   /** 密钥：只知道设没设。只能换成新值或者删掉，看不到原值 */
   const SECRET_KEYS: TextKey[] = ['api_key', 'proxy_username', 'proxy_password'];
-  const SECONDS_KEYS: SecondsKey[] = ['timeouts.connect_secs', 'timeouts.first_byte_secs', 'timeouts.read_idle_secs', 'keepalive.interval_secs'];
+  const NUMBER_KEYS: (SecondsKey | SizeKey)[] = ['timeouts.connect_secs', 'timeouts.first_byte_secs', 'timeouts.read_idle_secs', 'keepalive.interval_secs', 'retry.max_backoff_secs', 'history.body_budget_mb', 'max_request_mb', 'max_response_mb'];
+  const ROWS: RowsKey[] = ['retry.rules', 'format'];
   const TABLES: HeaderTable[] = ['extra_headers', 'override_headers'];
   type Mode = Exclude<Trigger, 'unknown'>;
 
   const isPlain = (k: string): k is TextKey => (PLAIN_KEYS as string[]).includes(k);
   const isSecret = (k: string): k is TextKey => (SECRET_KEYS as string[]).includes(k);
-  const isSeconds = (k: string): k is SecondsKey => (SECONDS_KEYS as string[]).includes(k);
+  const isNumber = (k: string): k is SecondsKey | SizeKey => (NUMBER_KEYS as string[]).includes(k);
+  const isList = (k: string): k is ListKey => k === 'allowed_hosts' || k === 'allowed_origins';
+  const isRows = (k: string): k is RowsKey => k === 'retry.rules' || k === 'format';
+  const canReset = (k: string): k is RowsKey | ListKey | 'delivery' | 'disk_cache' | 'keepalive.trigger' => isRows(k) || isList(k) || k === 'delivery' || k === 'disk_cache' || k === 'keepalive.trigger';
 
-  /** 表单的分组；最后一组「其他」收下所有前面没点名的键（只读） */
-  const GROUPS: { id: 'upstream' | 'network' | 'timeouts' | 'keepalive' | 'other'; icon: IconName; keys: string[] | null }[] = [
+  /** 优先级、投递方式和退避放在一起；Format 单独成组，方便直接跳到链头。 */
+  const GROUPS: { id: 'upstream' | 'network' | 'timeouts' | 'keepalive' | 'retry' | 'format' | 'other'; icon: IconName; keys: string[] | null }[] = [
     { id: 'upstream', icon: 'globe', keys: ['base_url', 'api_key', 'extra_headers', 'override_headers'] },
-    { id: 'network', icon: 'server', keys: ['listen_addr', 'proxy', 'proxy_username', 'proxy_password'] },
+    { id: 'network', icon: 'server', keys: ['listen_addr', 'proxy', 'proxy_username', 'proxy_password', 'allowed_hosts', 'allowed_origins'] },
+    { id: 'retry', icon: 'restart', keys: ['delivery', 'retry.max_backoff_secs', 'retry.rules'] },
+    { id: 'format', icon: 'sliders', keys: ['format'] },
     { id: 'timeouts', icon: 'clock', keys: ['timeouts.connect_secs', 'timeouts.first_byte_secs', 'timeouts.read_idle_secs'] },
     { id: 'keepalive', icon: 'heart', keys: ['keepalive.interval_secs', 'keepalive.trigger', 'keepalive.heartbeat'] },
     { id: 'other', icon: 'file', keys: null },
   ];
   const NAMED = new Set(GROUPS.flatMap((g) => g.keys ?? []));
 
-  /** 显示值里的打码标记（与 Rust 认的一致）：带着它写回去会被拒绝，原来的密钥也会丢 */
-  const marked = (s: string) => s.includes('***') || s.includes('<secret>') || s.includes('<secret ');
-  /** 一个值在输入框里的样子：文本、整数原样，其他（没设、密钥、表）是空串 */
-  function plain(c: Cell | undefined): string {
-    if (!c) return '';
-    if (c.kind === 'text') return c.text;
-    if (c.kind === 'integer') return c.decimal;
-    return '';
-  }
+  const listText = (c: Cell | undefined) => c?.kind === 'list' ? c.items.map(plain).join('\n') : '';
   const HEARTBEAT = 'keepalive.heartbeat';
   // 心跳内容里常有换行，单行输入框装不下（浏览器会把换行吞掉）：输入框里换行写成 \n、反斜杠写成 \\，写回时还原
   const escapeText = (s: string) => s.replace(/\\/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
@@ -71,7 +71,7 @@
   /** 一个值在输入框里的样子 */
   const shown = (k: string, c: Cell | undefined) => (k === HEARTBEAT ? escapeText(plain(c)) : plain(c));
   /** 草稿规整成要写进文件的值：心跳内容原样（空格也是内容），其余去掉首尾空白 */
-  const valueOf = (k: string, draft: string | undefined) => (k === HEARTBEAT ? unescapeText(draft ?? '') : (draft ?? '').trim());
+  const valueOf = (k: string, draft: string | undefined) => k === HEARTBEAT ? unescapeText(draft ?? '') : k === 'log_file' ? draft ?? '' : (draft ?? '').trim();
 
   /** 文件里写的是 body_stream，契约里是 body-stream */
   const modeOf = (c: Cell | undefined): Mode => {
@@ -148,6 +148,8 @@
   });
 
   async function load(next: ConfigTarget) {
+    // 读另一个目标期间不能把旧草稿和新目标配对。
+    if (next !== target) config = null;
     target = next;
     try {
       const v = await store.readConfig(next);
@@ -170,13 +172,19 @@
   // 草稿
   // ---------------------------------------------------------------------------
 
-  /** 明文与秒数的草稿，键是配置键 */
+  /** 明文与整数的草稿，键是配置键 */
   let texts = $state<Record<string, string>>({});
   /** 密钥的新值；空串是「不改」 */
   let secrets = $state<Record<string, string>>({});
   /** 要从文件里删掉的密钥 */
   let cleared = $state<Record<string, boolean>>({});
   let mode = $state<Mode>('any');
+  let delivery = $state<DeliveryMode>('retry');
+  let disk = $state<'on' | 'off'>('on');
+  let lists = $state<Record<ListKey, string>>({ allowed_hosts: '', allowed_origins: '' });
+  let rows = $state<Record<RowsKey, DraftRow[]>>({ 'retry.rules': [], format: [] });
+  // 相同的空列表有两种意图：明确不用任何规则，或删除本地覆盖。单独记录后一种。
+  let inherit = $state<Record<string, boolean>>({});
 
   interface HeaderRow {
     id: number;
@@ -192,14 +200,21 @@
   let rowId = 0;
 
   const field = (key: string): ConfigField | undefined => config?.fields.find((f) => f.key === key && !f.header);
+  const before = $derived({ 'retry.rules': readRows('retry.rules', field('retry.rules')), format: readRows('format', field('format')) });
+  const diskOf = (c: Cell | undefined) => c?.kind === 'bool' && !c.value ? 'off' : 'on';
 
   function fill(v: ConfigView) {
     const next: Record<string, string> = {};
-    for (const f of v.fields) if (!f.header && (isPlain(f.key) || isSeconds(f.key))) next[f.key] = shown(f.key, f.value);
+    for (const f of v.fields) if (!f.header && (isPlain(f.key) || isNumber(f.key))) next[f.key] = shown(f.key, f.value);
     texts = next;
     secrets = {};
     cleared = {};
     mode = modeOf(v.fields.find((f) => f.key === 'keepalive.trigger')?.value);
+    inherit = {};
+    delivery = plain(field('delivery')?.value) === 'forward' ? 'forward' : 'retry';
+    disk = diskOf(field('disk_cache')?.value);
+    lists = { allowed_hosts: listText(field('allowed_hosts')?.value), allowed_origins: listText(field('allowed_origins')?.value) };
+    rows = { 'retry.rules': readRows('retry.rules', field('retry.rules')), format: readRows('format', field('format')) };
     headers = v.fields
       .filter((f) => f.header)
       .map((f) => ({ id: ++rowId, table: f.header!.table, existing: true, name: f.header!.name, value: '', removed: false }));
@@ -226,9 +241,10 @@
     const e: Record<string, string> = {};
     for (const [k, v] of Object.entries(texts)) {
       const s = valueOf(k, v);
-      if (isSeconds(k) && s !== '' && (!/^\d+$/.test(s) || Number(s) > Number.MAX_SAFE_INTEGER)) e[k] = t('cfg.err.int');
+      if (isNumber(k) && s !== '' && s !== plain(field(k)?.value) && !isUint(s)) e[k] = t('cfg.err.int');
       else if (isPlain(k) && s !== plain(field(k)?.value) && marked(s)) e[k] = t('cfg.err.marked');
     }
+    for (const [k, s] of Object.entries(lists)) if (!inherit[k] && s !== listText(field(k)?.value) && marked(s)) e[k] = t('cfg.err.marked');
     for (const [k, v] of Object.entries(secrets)) if (marked(v)) e[k] = t('cfg.err.marked');
     for (const r of headers) {
       if (r.removed) continue;
@@ -243,7 +259,8 @@
     }
     return e;
   });
-  const hasErrors = $derived(Object.keys(errors).length > 0);
+  const invalidRows = $derived(ROWS.filter((k) => !inherit[k] && rows[k].some((r) => rowError(k, r, r.from === undefined ? undefined : before[k][r.from]))));
+  const hasErrors = $derived(Object.keys(errors).length > 0 || invalidRows.length > 0);
 
   /**
    * 草稿和读到的值算不算不同。值不是文件里写的（默认、全局默认）而草稿清空了：
@@ -262,10 +279,12 @@
     for (const f of config.fields) {
       if (!f.editable || f.header) continue;
       const k = f.key;
-      if (isSecret(k)) {
+      if (inherit[k] && canReset(k)) {
+        out.push({ op: 'unset', key: k });
+      } else if (isSecret(k)) {
         if (cleared[k]) out.push({ op: 'unset', key: k });
         else if (secrets[k]) out.push({ op: 'set', key: k, value: secrets[k] });
-      } else if (isSeconds(k)) {
+      } else if (isNumber(k)) {
         const s = valueOf(k, texts[k]);
         if (!differs(f, s) || errors[k]) continue;
         out.push(s === '' ? { op: 'unset', key: k } : { op: 'set', key: k, value: Number(s) });
@@ -273,6 +292,15 @@
         const s = valueOf(k, texts[k]);
         if (!differs(f, s) || errors[k]) continue;
         out.push(s === '' ? { op: 'unset', key: k } : { op: 'set', key: k, value: s });
+      } else if (k === 'delivery' && delivery !== (plain(f.value) || 'retry')) {
+        out.push({ op: 'set', key: k, value: delivery });
+      } else if (k === 'disk_cache' && disk !== diskOf(f.value)) {
+        out.push({ op: 'set', key: k, value: disk === 'on' });
+      } else if (isList(k) && lists[k] !== listText(f.value) && !errors[k]) {
+        out.push({ op: 'set', key: k, value: lists[k].split('\n').map((s) => s.trim()).filter(Boolean) });
+      } else if (isRows(k) && !invalidRows.includes(k)) {
+        const edit = rowsEdit(k, f, rows[k], before[k]);
+        if (edit) out.push(edit);
       } else if (k === 'keepalive.trigger' && mode !== modeOf(f.value)) {
         out.push({ op: 'set', key: 'keepalive.trigger', value: mode });
       }
@@ -284,15 +312,7 @@
     return out;
   });
   /** 草稿里动过的地方（含还有错、编不成改动的），保存条按它出现 */
-  const touched = $derived.by(() => {
-    if (!config) return 0;
-    let n = 0;
-    for (const [k, v] of Object.entries(texts)) if (differs(field(k), valueOf(k, v))) n++;
-    n += Object.values(secrets).filter(Boolean).length + Object.values(cleared).filter(Boolean).length;
-    if (mode !== modeOf(field('keepalive.trigger')?.value)) n++;
-    n += headers.filter((r) => (r.existing ? r.removed || r.value : r.name || r.value)).length;
-    return n;
-  });
+  const touched = $derived(edits.length + invalidRows.length + Object.keys(errors).filter((k) => !isSecret(k)).length);
 
   /** 文件读不懂（语法错）：Rust 给的字段全是空的，表单无从改起 */
   const unreadable = $derived(config?.diagnostics.some((d) => d.code === 'config_syntax') ?? false);
@@ -316,7 +336,10 @@
     if (!to) return;
     checking = true;
     try {
-      check = await store.validateConfig(to, edits);
+      const draft = edits;
+      const validation = await store.validateConfig(to, draft);
+      if (draft !== edits) return;
+      check = validation;
       ack = false;
       saveFault = null;
       reviewing = true;
@@ -378,7 +401,17 @@
   /** 对话框里一处改动的说法；密钥只说「换成新值」，值不出现在屏幕上 */
   function changeText(e: Edit): { key: string; text: string } {
     switch (e.op) {
+      case 'rows': {
+        // 只列源行号和变动列，避免把参数、正则或环境变量的值带进预览。
+        const order = e.rows.map((row) => {
+          const name = row.from === undefined ? t('cfg.ch.new') : `#${row.from + 1}`;
+          const cols = Object.keys(row.fields);
+          return cols.length ? `${name} (${cols.join(', ')})` : name;
+        }).join(' → ');
+        return { key: e.key, text: e.rows.length ? t('cfg.ch.rows', { n: e.rows.length, order }) : t('cfg.ch.clear') };
+      }
       case 'set':
+        if (Array.isArray(e.value) && !e.value.length) return { key: e.key, text: t('cfg.ch.clear') };
         return { key: e.key, text: isSecret(e.key) ? t('cfg.ch.secret') : t('cfg.ch.set', { value: (e.key as string) === HEARTBEAT ? escapeText(String(e.value)) : String(e.value) }) };
       case 'unset':
         return { key: e.key, text: t('cfg.ch.unset') };
@@ -469,7 +502,7 @@
 {/snippet}
 
 {#snippet lbl(f: ConfigField)}
-  {@const changedHere = edits.some((e) => ('key' in e ? e.key : '') === f.key && (e.op === 'set' || e.op === 'unset'))}
+  {@const changedHere = edits.some((e) => e.key === f.key)}
   <div class="lbl">
     <div class="lbl-top">
       <!-- 输入框靠 aria-labelledby 指回这里取得可读的名字（字段名在左栏，不和输入框嵌套） -->
@@ -478,6 +511,9 @@
         <span class="tag {sourceTone[f.source]}">{t(`cfg.src.${f.source}`)}</span>
       {/if}
       {#if changedHere}<span class="dirty-dot" title={t('cfg.dirty', { n: 1 })}></span>{/if}
+      {#if f.source === 'toml' && canReset(f.key)}
+        <button class="btn sm ghost" onclick={() => (inherit[f.key] = !inherit[f.key])}><Icon name="undo" size={13} />{t(inherit[f.key] ? 'cfg.secretKeep' : 'cfg.inherit')}</button>
+      {/if}
     </div>
     <code class="mono tkey">{f.key}</code>
     {#if help(f.key)}<p class="help">{help(f.key)}</p>{/if}
@@ -497,8 +533,31 @@
 {/snippet}
 
 {#snippet editor(f: ConfigField)}
-  {#if !f.editable}
+  {#if inherit[f.key]}
+    <span class="msg warn">{t('cfg.inheriting')}</span>
+  {:else if !f.editable || (isRows(f.key) && !f.revision)}
     <div class="ctl">{@render cellView(f.value)}</div>
+  {:else if isRows(f.key)}
+    <div class="ctl">
+      <ConfigRows kind={f.key} bind:rows={rows[f.key]} before={before[f.key]} />
+      {@render notes(f)}
+    </div>
+  {:else if isList(f.key)}
+    <div class="ctl">
+      <textarea class="input mono" class:invalid={!!errors[f.key]} spellcheck="false" aria-labelledby="lbl-{f.key}" bind:value={lists[f.key]}></textarea>
+      <span class="hint">{t('cfg.listHint')}</span>
+      {@render notes(f)}
+    </div>
+  {:else if f.key === 'delivery'}
+    <div class="ctl">
+      <Segmented options={[{ value: 'retry', label: 'retry' }, { value: 'forward', label: 'forward' }]} bind:value={delivery} label={label(f.key)} size="sm" />
+      {@render notes(f)}
+    </div>
+  {:else if f.key === 'disk_cache'}
+    <div class="ctl">
+      <Segmented options={[{ value: 'on', label: t('cfg.yes') }, { value: 'off', label: t('cfg.no') }]} bind:value={disk} label={label(f.key)} size="sm" />
+      {@render notes(f)}
+    </div>
   {:else if isSecret(f.key)}
     {@const set = f.value.kind === 'secret' && f.value.set}
     <div class="ctl">
@@ -525,11 +584,11 @@
       </div>
       {@render notes(f)}
     </div>
-  {:else if isSeconds(f.key)}
+  {:else if isNumber(f.key)}
     <div class="ctl">
       <div class="num-wrap">
         <input class="input mono" class:invalid={!!errors[f.key]} inputmode="numeric" aria-labelledby="lbl-{f.key}" bind:value={texts[f.key]} aria-invalid={!!errors[f.key]} />
-        <span class="unit">{t('cfg.seconds')}</span>
+        <span class="unit">{f.key.endsWith('_mb') ? 'MiB' : t('cfg.seconds')}</span>
       </div>
       {#if (texts[f.key] ?? '').trim() === '' && f.source === 'toml'}<span class="msg warn">{t('cfg.unsetHint')}</span>{/if}
       {@render notes(f)}
@@ -676,12 +735,11 @@
           {@const fields = g.keys ? g.keys.map((k) => field(k) ?? k) : others}
           <section class="group" id="g-{g.id}">
             <h2><Icon name={g.icon} size={17} />{t(`cfg.group.${g.id}`)}</h2>
-            {#if g.id === 'other'}<p class="group-desc">{t('cfg.other.desc')}</p>{/if}
             {#each fields as f (typeof f === 'string' ? f : f.key)}
               {#if typeof f === 'string' ? TABLES.includes(f as HeaderTable) : TABLES.includes(f.key as HeaderTable)}
                 {@render headerTable((typeof f === 'string' ? f : f.key) as HeaderTable)}
               {:else if typeof f !== 'string'}
-                <div class="field">
+                <div class="field" class:ordered={isRows(f.key)}>
                   {@render lbl(f)}
                   {@render editor(f)}
                 </div>
@@ -868,6 +926,17 @@
   }
   .group h2 + .field {
     border-top: 0;
+  }
+  .field.ordered {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .ordered .help { max-width: none; }
+  textarea.input {
+    padding: 8px 12px;
+    min-height: 68px;
+    resize: vertical;
+    border-radius: var(--r-md);
   }
   .lbl-top {
     display: flex;
@@ -1071,11 +1140,6 @@
     color: var(--text-2);
     font-size: var(--fs-sm);
   }
-  .group-desc {
-    margin: 0 0 6px;
-    color: var(--text-2);
-    font-size: var(--fs-sm);
-  }
 
   /* 只读的值 */
   .val {
@@ -1230,6 +1294,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px 10px;
+    overflow-wrap: anywhere;
     font-size: var(--fs-sm);
   }
   .changes code {

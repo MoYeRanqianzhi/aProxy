@@ -3103,16 +3103,17 @@ async fn large_upstream_body_reaches_decide_truncated() {
 async fn decision_and_reports_are_recorded_in_the_attempt() {
     let home = TestHome::new();
     let (up, _) = upstream(&[503, 200]).await;
-    let cfg = String::from("[[retry.rules]]\nstatus=[503]\nmax_attempts=1\n")
-        + &layer(
-            &home,
-            "voter",
-            "'decide'",
-            &[
-                "reply",
-                r#"{"decision":"retry","report":{"summary":"decision note","actions":[]}}"#,
-            ],
-        );
+    let cfg =
+        String::from("[[retry.rules]]\nstatus=[503]\nbody='upstream bytes'\nmax_attempts=1\n")
+            + &layer(
+                &home,
+                "voter",
+                "'decide'",
+                &[
+                    "reply",
+                    r#"{"decision":"retry","report":{"summary":"decision note","actions":[]}}"#,
+                ],
+            );
     let (c, url) = running(&home, up, &cfg);
     let response = c.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
@@ -5675,6 +5676,11 @@ async fn forward_200_error_body_is_recorded_as_upstream_error() {
     for (encoding, bytes) in [
         ("identity", plain.to_vec()),
         ("gzip", gz.finish().unwrap()),
+        // 没有流式 Content-Type 时也要认出首行，并且只在旁路判错，不改写或重试。
+        (
+            "identity",
+            b"\xef\xbb\xbfdata: {\rdata: \"error\":1}\r\r".to_vec(),
+        ),
         ("identity", large),
     ] {
         let home = TestHome::new();

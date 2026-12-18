@@ -172,6 +172,11 @@ struct ReportDetails {
     stamp: String,
 }
 impl LaunchReport {
+    /// 只认本次交接槽里明确报告的目标地址冲突。共享日志可能混有其他进程的绑定错误。
+    pub(crate) fn address_in_use(&self, expected: &str) -> bool {
+        matches!(&self.render, LaunchReason::InUse { addr } if addr == expected)
+    }
+
     // 交接槽不是额外的日志通道；丢弃放不进摘录、带控制字符或无法验证的排版参数。
     fn bounded_payload(&self) -> Option<Vec<u8>> {
         const MAX_BYTES: usize = 32 * 1024;

@@ -176,11 +176,11 @@ pub(super) async fn drain_original(
         .unwrap_or(false))
 }
 
-/// 小实体可解码后整体检查；越过驻留界限时只向单行扫描器移交前缀，不落盘也不保留整串。
+/// 小实体可解码后整体检查；越过驻留界限时只向增量扫描器移交前缀，不落盘也不保留整串。
 enum PassiveCheck {
     /// 原始表示，不同于程序改写后交给客户端的字节。
     Resident(Vec<u8>),
-    /// 与 retry 磁盘路径的原始 SSE / NDJSON 行判定一致，不解码超大下载。
+    /// 与 retry 磁盘路径的原始 SSE 事件 / NDJSON 行判定一致，不解码超大下载。
     Lines(StreamErrorScanner),
 }
 impl PassiveCheck {

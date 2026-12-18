@@ -943,6 +943,7 @@ x-toml = "1"
                 rules: Some(vec![RetryRule {
                     path: Some("/from-settings".into()),
                     status: None,
+                    body: None,
                     max_attempts: 3,
                 }]),
                 ..Default::default()
@@ -966,6 +967,7 @@ x-toml = "1"
             [RetryRule {
                 path: None,
                 status: Some(vec![404]),
+                body: None,
                 max_attempts: 1,
             }]
         );
@@ -993,6 +995,7 @@ x-toml = "1"
                 rules: Some(vec![RetryRule {
                     path: Some("(".into()),
                     status: None,
+                    body: None,
                     max_attempts: 3,
                 }]),
                 ..Default::default()

@@ -14,6 +14,8 @@ message!(create(), en: "No configuration file yet. Run aproxy config set <key> <
 
 message!(warning(issue: &str), en: "Warning: {issue}", zh: "警告: {issue}");
 
+message!(checked(), en: "Static configuration checks passed. Port availability, external programs and upstream connectivity were not tested.", zh: "配置静态检查通过。未测试端口是否可用、外部程序或上游连通性。");
+
 message!(invalid(), en: "This configuration has errors and cannot start an instance:", zh: "这份配置有错误，现在不能用来启动:");
 
 message!(base_url(), en: "base_url is empty. Set it with:", zh: "提示: base_url 为空，请设置:");
@@ -125,6 +127,13 @@ message!(instance_only(), en: " — per instance, not inherited", zh: " —— �
 message!(lower_layer(source: &str, value: &str), en: "    {source} set {value} (shadowed)", zh: "    {source} 设为 {value}（被上层覆盖）");
 
 message!(no_formats(), en: "This configuration has no format programs.", zh: "这份配置没有 format 程序。");
+
+message!(selection_order(), en: "An explicit alias wins over a path. Without --config, settings.json default_config wins over the home file. A missing home file contributes no values.", zh: "显式指定时别名优先于路径；不写 --config 时优先用 settings.json 的 default_config，否则用主目录的配置文件。后者不存在时只用默认值。");
+message!(program_search(), en: "A bare command searches home/bin before PATH. An explicit path has no fallback. No program was started.", zh: "裸命令先查主目录的 bin，再查 PATH。指定路径不回退搜索。没有启动任何程序。");
+message!(saved_specs(), en: "Saved records only, not live instances. Relaunch reads the file again, then applies saved overrides. A pinned port is used only if the resolved port is still 0.", zh: "仅列保存的记录，不代表实例正在运行。重拉时重新读文件，再应用保存的覆盖参数。只有解析后的端口仍为 0，才沿用钉住的端口。");
+message!(network_runtime(), en: "The client path and query are appended to base_url. Programs can change the target; environment proxy selection and the final destination depend on the request.", zh: "客户端路径和查询串拼到 base_url 后。程序可改写目标；环境代理的选择和最终目的地要到请求时才确定。");
+message!(headers_runtime(), en: "api_key replaces both credential headers. Overrides replace; extras only fill gaps. Programs can rewrite headers. Keepalive may force identity encoding. The final headers depend on the request.", zh: "api_key 覆盖两种凭据头，override_headers 再覆盖，extra_headers 只补缺失。程序可重写请求头，保活可能要求 identity 编码。最终请求头在请求时确定。");
+message!(retry_order(), en: "Only retry delivery uses these rules. The first matching rule on an upstream failure wins; 0 means unlimited. Network failures are not capped by rules. Decisions and per-request limits take priority.", zh: "规则只用于 retry 投递。上游返回失败响应时按顺序取首条命中规则，0 表示不限；规则不限制网络失败。decide 决定和按请求设置的上限优先。");
 
 message!(format_entry(name: &str), en: "format {name}:", zh: "format {name}：");
 

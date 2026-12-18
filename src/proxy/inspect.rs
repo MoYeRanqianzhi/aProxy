@@ -5,6 +5,74 @@ use aproxy_ipc::redact::Secrets;
 
 pub(super) use aproxy_ipc::inspection::StreamErrorScanner;
 
+/// 第一条路径和状态都合适的规则还要求检查正文。在阻塞池读盘、解码、匹配，
+/// 一次尝试只取一次完整正文；原件仍归响应所有，供 decide、透传或重试时清理。
+/// 不能确定前面一条豁免是否命中时，不能跳过它去用后面的宽规则终止重试。
+pub(super) async fn match_retry_body(
+    response: &UpstreamResponse,
+    candidates: &[(usize, &CompiledRetryRule)],
+) -> Option<(usize, u32)> {
+    let len = response.body.len();
+    if len > crate::decode::MAX_DECODED as u64 {
+        return None;
+    }
+    let encoding = request_encoding(&response.raw_headers, true);
+    let encoding = encoding
+        .as_deref()
+        .map(HeaderValue::to_str)
+        .transpose()
+        .ok()?
+        .unwrap_or("")
+        .to_owned();
+    let mut rules = Vec::new();
+    for &(index, rule) in candidates {
+        if !rule.matches_status(response.status) {
+            continue;
+        }
+        rules.push((index, rule.body.clone(), rule.max_attempts));
+        if rule.body.is_none() {
+            break;
+        }
+    }
+    // wait 被取消时接收端随 future 一起释放。阻塞任务可能还没开始，不必再打开文件。
+    let (cancel, alive) = tokio::sync::oneshot::channel::<()>();
+    enum Source {
+        Memory(Bytes),
+        Disk(PathBuf),
+    }
+    let source = match &response.body {
+        SpooledBody::Memory(bytes) => Source::Memory(bytes.clone()),
+        SpooledBody::Disk { path, .. } => Source::Disk(path.clone()),
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let cancelled = || cancel.is_closed();
+        if cancelled() {
+            return None;
+        }
+        let text = match &source {
+            Source::Memory(bytes) => crate::decode::retry_body_text(&encoding, bytes, cancelled)?,
+            Source::Disk(path) => {
+                let file = std::fs::File::open(path).ok()?;
+                std::borrow::Cow::Owned(crate::decode::read_retry_body(
+                    &encoding, file, len, cancelled,
+                )?)
+            }
+        };
+        for (index, pattern, max) in rules {
+            if cancelled() {
+                return None;
+            }
+            if pattern.is_none_or(|re| re.is_match(&text)) {
+                return Some((index, max));
+            }
+        }
+        None
+    });
+    let matched = task.await.ok()?;
+    drop(alive);
+    matched
+}
+
 /// 统一的重试判定入口：内存模式走整体判定（旧行为），磁盘模式走增量扫描
 /// 结论 + 头部快照预览。三处（首轮/两个重试通道）共用，保证判定语义一致。
 pub(super) fn needs_retry_response(

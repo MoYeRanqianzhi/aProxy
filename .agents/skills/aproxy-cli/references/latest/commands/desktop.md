@@ -23,6 +23,13 @@ channel as the CLI, so `aproxy status` and the window agree; for your own work, 
 you can read. Its preferences, the enabled extensions and their settings are kept in
 `<home>/desktop/desktop.toml`.
 
+On builds after 0.2.1-alpha.1, the Config page also edits delivery, backoff, body limits and
+history budget, disk cache, allowed hosts and origins, the log path, retry rules and format
+programs. Order matters: the first matching retry rule wins. Removing every rule writes `[]`,
+which overrides any global rules; **Use default** removes the local override instead. Leave hidden
+values untouched to keep them. Saving checks the changes and lists affected instances without
+restarting them. Restart the instance, not just the format program, to read the new file.
+
 **Themes and extensions** are installed from the window's settings page, from a local .zip or an
 unpacked folder, into `<home>/desktop/extensions/`. An extension is JavaScript that runs inside the
 window without a sandbox and can do anything the window can; before installing, the window explains

@@ -551,6 +551,11 @@ pub struct ConfigArgs {
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum ConfigCmd {
+    #[command(about = help::config_check(current()))]
+    Check {
+        #[arg(long, help = help::json(current()))]
+        json: bool,
+    },
     #[command(about = help::config_show(current()))]
     Show {
         #[arg(help = help::effective(current()))]
@@ -600,6 +605,18 @@ pub enum ConfigChain {
     /// 静态声明的程序及各阶段的执行顺序。
     #[value(help = Self::Formats.description(current()))]
     Formats,
+    #[value(help = Self::Source.description(current()))]
+    Source,
+    #[value(help = Self::Programs.description(current()))]
+    Programs,
+    #[value(help = Self::Spec.description(current()))]
+    Spec,
+    #[value(help = Self::Network.description(current()))]
+    Network,
+    #[value(help = Self::Headers.description(current()))]
+    Headers,
+    #[value(help = Self::Retry.description(current()))]
+    Retry,
 }
 
 impl ConfigChain {
@@ -608,6 +625,12 @@ impl ConfigChain {
         match self {
             Self::Overrides => help::chain_overrides(lang),
             Self::Formats => help::chain_formats(lang),
+            Self::Source => help::chain_source(lang),
+            Self::Programs => help::chain_programs(lang),
+            Self::Spec => help::chain_spec(lang),
+            Self::Network => help::chain_network(lang),
+            Self::Headers => help::chain_headers(lang),
+            Self::Retry => help::chain_retry(lang),
         }
     }
 }

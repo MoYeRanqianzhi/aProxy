@@ -1030,14 +1030,16 @@ Ubuntu 22.04 等系统启动即报 `GLIBC_2.39 not found`（alpha.17 实测如�
 
 和 `format-v*` 一样，`tui-vX.Y.Z`（或带 `-alpha.N`、`-beta.N`、`-rc.N` 的标签）不进入
 主程序更新通道，也不占用 GitHub 的 Latest。[release-tui.yml](../.github/workflows/release-tui.yml)
-只对齐 `aproxy-tui` 的版本；主线对齐时只更新它对 `aproxy-ipc` 的精确依赖。先发布配套的 IPC，
-再打看板标签。测试阶段用 crates.io 上的依赖编译打包后的看板，避免工作区里的新字段掩盖版本差异。
+只对齐 `aproxy-tui` 的版本；主线对齐时只更新它对 `aproxy-ipc` 的精确依赖。IPC 已发布时，用
+crates.io 上的依赖验证看板，避免工作区里的新字段掩盖版本差异。若注册表还缺该版本，则先打包
+并发布 IPC，再发看板；不会连带发布主程序或 format。使用看板仍需支持启动插件的宿主。
 
 Windows、Linux 和 macOS 的无界面工作区测试及真实插件注册测试通过后，构建九个基线产物和三个
 x86-64-v3 产物。核对摘要并演练 npm 组包后才建立 GitHub Release。npm 与 crates.io 两个任务
 并行发布，可分别重跑。GitHub 的 `release` 环境需允许 `tui-v*` 标签；`aproxy-tui` crate、
 `@meowo/aproxy-tui` 及其九个平台包分别授权 `MoYeRanqianzhi/aProxy` 的 `release-tui.yml`、
-环境 `release`。首发时先由包所有者在注册表建立包及可信发布绑定，不把长期令牌保存在工作流中。
+环境 `release`。若要由看板补发 IPC，`aproxy-ipc` 也需额外信任这条工作流；否则先从主线发 IPC。
+首发时先由包所有者在注册表建立包及可信发布绑定，不把长期令牌保存在工作流中。
 
 ### npm dist-tag
 

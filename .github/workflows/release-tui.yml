@@ -3,7 +3,7 @@ name: Release TUI
 # 独立的 tui-v* 发布线：三平台门槛 → 12 个二进制 → 组包演练 → GitHub Release
 # → npm（九个平台包和主包）与 crates.io。两条渠道可以分别重跑，不上传长期令牌。
 # 发布环境只放行受信任的标签。每个包的可信发布方都要绑定本文件名和 release 环境。
-# IPC 随主线发布，先用真实 registry 依赖校验插件，避免给看板授予发布宿主或 IPC 的权限。
+# IPC 沿用工作区里的主线版本。和 format 一样，缺这个版本时先发依赖，绝不对齐成插件的版本。
 on:
   push:
     tags: ["tui-v*"]
@@ -45,9 +45,15 @@ jobs:
       # 常规工作区测试不会执行这条依赖独立插件二进制的测试。
       - run: cargo build --locked -p aproxy-tui
       - run: cargo test --locked --no-default-features --test plugins -- --ignored --exact tui_only_shows_registered_runs_even_when_a_port_is_reused
-      # 只验证 TUI；不能把尚未发布的本地 IPC 当作 registry 里的真实依赖。
-      - if: runner.os == 'Linux'
-        run: cargo publish --locked --allow-dirty --dry-run --registry crates-io -p aproxy-tui
+      # 如果 IPC 已发，必须用注册表中的那一份验证看板；否则让 Cargo 先打包 IPC，
+      # 再用它验证看板。只有明确的 404 才列入发布计划，网络错误不能当作缺包。
+      - name: Plan crates for verification
+        if: runner.os == 'Linux'
+        id: plan
+        run: bash .github/scripts/plan-crates.sh aproxy-ipc aproxy-tui
+      - name: Verify the planned crates
+        if: runner.os == 'Linux' && steps.plan.outputs.args != ''
+        run: cargo publish --locked --allow-dirty --dry-run --registry crates-io ${{ steps.plan.outputs.args }}
 
   build-tui:
     name: build-tui (${{ matrix.target }}${{ matrix.v3 && '-v3' || '' }})
@@ -223,14 +229,19 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 .github/scripts/align-version.py --tui
-      - id: plan
-        run: bash .github/scripts/plan-crates.sh aproxy-tui
+      # 不能沿用测试时的计划。主线可能刚发过 IPC，也可能是两包只成功了一个后的重跑。
+      - name: Plan crates to publish
+        id: plan
+        run: bash .github/scripts/plan-crates.sh aproxy-ipc aproxy-tui
+      - name: Dry run
+        if: steps.plan.outputs.args != ''
+        run: cargo publish --locked --allow-dirty --dry-run --registry crates-io ${{ steps.plan.outputs.args }}
       # 只在确实需要发布时换取短期凭据；版本已存在的重跑不再请求发布权限。
       - uses: rust-lang/crates-io-auth-action@v1.0.6
         if: steps.plan.outputs.args != ''
         id: crates-auth
-      - name: Publish aproxy-tui
+      - name: Publish the missing crates in dependency order
         if: steps.plan.outputs.args != ''
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
-        run: cargo publish --locked --allow-dirty --registry crates-io -p aproxy-tui
+        run: cargo publish --locked --allow-dirty --registry crates-io ${{ steps.plan.outputs.args }}

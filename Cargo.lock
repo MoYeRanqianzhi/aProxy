@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "aproxy"
-version = "0.2.1-alpha.1"
+version = "0.2.1-alpha.2"
 dependencies = [
  "aproxy-desktop",
  "aproxy-envelope",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aproxy-desktop"
-version = "0.2.1-alpha.1"
+version = "0.2.1-alpha.2"
 dependencies = [
  "aproxy-ipc",
  "base64 0.22.1",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "aproxy-envelope"
-version = "0.2.1-alpha.1"
+version = "0.2.1-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "aproxy-ipc"
-version = "0.2.1-alpha.1"
+version = "0.2.1-alpha.2"
 dependencies = [
  "brotli",
  "brotli-decompressor",

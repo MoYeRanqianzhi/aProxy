@@ -21,9 +21,9 @@ switchyard-translation = "0.3"
 # 纯 path 依赖会被 cargo publish 硬性拒绝（crates.io 发布链必需 version）。
 # 两个共享 crate 随主线发布。普通（caret）要求既接受工作区的同号预发布版，
 # 也接受之后的兼容正式版；改依赖行的写法要同步改 .github/scripts/align-version.py。
-aproxy-envelope = { version = "0.2.1-alpha.1", path = "../aproxy-envelope" }
+aproxy-envelope = { version = "0.2.1-alpha.2", path = "../aproxy-envelope" }
 # 跨 origin 与回程的凭据边界复用代理记录所用的头名判定，不能分别枚举。
-aproxy-ipc = { version = "0.2.1-alpha.1", path = "../aproxy-ipc", features = ["config-file", "body-inspection"] }
+aproxy-ipc = { version = "0.2.1-alpha.2", path = "../aproxy-ipc", features = ["config-file", "body-inspection"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 serde_path_to_error = "0.1"

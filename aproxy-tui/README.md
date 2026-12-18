@@ -6,8 +6,8 @@ reads local IPC while open. It does not intercept requests or run a polling daem
 
 ## Install
 
-Check `aproxy plugin --help` first. **aProxy v0.2.1-alpha.1 and earlier do not support
-startup plugins** and reject the new configuration keys. If building from source, use
+Check `aproxy plugin --help` first. Startup plugins require **aProxy v0.2.1-alpha.2 or
+later**. Older builds reject the new configuration keys. If building from source, use
 the host from the same checkout as the plugin.
 
 Install the plugin separately, using **one** of these methods:

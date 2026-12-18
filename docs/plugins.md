@@ -7,8 +7,8 @@ command. It is **not** a `[[format]]` request handler or a [JavaScript desktop e
 No plugin callback runs on the request path. Formats supplied by a plugin do run there and have
 the same cost and privileges as formats declared in the file.
 
-Use a build that has `aproxy plugin --help` and `aproxy config show --preview` (after
-`v0.2.1-alpha.1`). Check the installed binary before editing files. Older binaries reject unknown
+Use a build that has `aproxy plugin --help` and `aproxy config show --preview` (starting with
+`v0.2.1-alpha.2`). Check the installed binary before editing files. Older binaries reject unknown
 keys; remove the new keys before switching back, especially those in `settings.json`.
 
 ## Try the terminal dashboard

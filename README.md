@@ -477,7 +477,7 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 
 ### 启动插件与 aproxy-tui
 
-在支持 `aproxy plugin --help` 的版本上，用 `[[plugin]]` 为单份配置启用插件。示例终端看板需单独构建：
+在支持 `aproxy plugin --help` 的版本上，用 `[[plugin]]` 为单份配置启用插件。终端看板[单独安装](aproxy-tui/README.md)，不会随主程序升级。运行 `aproxy-tui --version` 核对插件版本。也可从本仓库一起构建：
 
 ```sh
 cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins

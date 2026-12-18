@@ -396,6 +396,12 @@ fn tui_only_shows_registered_runs_even_when_a_port_is_reused() {
     assert_eq!(run(&h, &["plugin", "list"], 0)["commands"], json!([]));
     let first = run(&h, &["start"], 0)["port"].to_string();
     h.stop_on_drop(first.parse().unwrap());
+    // tui 与宿主独立发版，注册后也要透传 --version，不能误报宿主的版本。
+    let direct = h.cmd_with(&tui).arg("--version").output().unwrap();
+    let registered = h.cmd().args(["tui", "--version"]).output().unwrap();
+    assert!(direct.status.success() && registered.status.success());
+    assert!(direct.stdout.starts_with(b"aproxy-tui v"));
+    assert_eq!(registered.stdout, direct.stdout);
     let second = run(&h, &["start"], 0)["port"].to_string();
     h.stop_on_drop(second.parse().unwrap());
     assert_eq!(

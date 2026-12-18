@@ -215,9 +215,15 @@ fn run() -> io::Result<ExitCode> {
         match arg.as_str() {
             "--once" => once = true,
             "--json" => json = true,
+            // 插件独立于宿主发版。直接执行和注册后的 `aproxy tui` 都报告插件自身的版本，
+            // 不访问 home 或启动采样，便于安装前对照下载的资产和协议握手中的身份。
+            "-V" | "--version" => {
+                println!("{NAME} v{}", env!("CARGO_PKG_VERSION"));
+                return Ok(ExitCode::SUCCESS);
+            }
             "-h" | "--help" => {
                 println!(
-                    "aproxy tui [--once | --json]\n\
+                    "aproxy tui [--once | --json | --version]\n\
                      Show live instances enrolled in aproxy-tui.\n\
                      Click a row, scroll or use Up/Down (k/j) to select an instance.\n\
                      Click the chart or press Tab to switch between live rates and history.\n\
@@ -227,7 +233,7 @@ fn run() -> io::Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             _ => {
-                eprintln!("Usage: aproxy tui [--once | --json]");
+                eprintln!("Usage: aproxy tui [--once | --json | --version]");
                 return Ok(ExitCode::from(2));
             }
         }

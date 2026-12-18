@@ -802,7 +802,8 @@ the **first** attempt:
 ### Startup plugins and aproxy-tui
 
 On a build with `aproxy plugin --help`, add `[[plugin]]` to the individual configurations you want
-to enroll. Build the sample terminal dashboard separately:
+to enroll. [Install the dashboard separately](aproxy-tui/README.md) and check its version with
+`aproxy-tui --version`. Upgrading the proxy does not upgrade the plugin. To build both from source:
 
 ```sh
 cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins

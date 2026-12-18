@@ -53,7 +53,9 @@ remove a declaration: a later start can register the command again.
 
 ## aproxy-tui
 
-Use a separately built, trusted `aproxy-tui` executable in `<home>/bin/` or give its absolute path.
+Check the plugin version with `aproxy-tui --version`. It is installed separately from aProxy.
+Use the trusted executable in `<home>/bin/` or give its absolute path. On Windows point to
+`aproxy-tui.exe`, not the npm `.cmd` launcher.
 Add this to each configuration the user wants in the dashboard:
 
 ```toml

@@ -13,8 +13,11 @@ keys; remove the new keys before switching back, especially those in `settings.j
 
 ## Try the terminal dashboard
 
-Build both binaries from this checkout. The dashboard is a separate example, not bundled into
-the proxy or installed automatically.
+The dashboard is a separate plugin. Installing or upgrading aProxy does not install it.
+See the [plugin installation guide](../aproxy-tui/README.md) for binary, Cargo and npm options.
+Run `aproxy-tui --version` to check the plugin independently of the proxy.
+
+To build both binaries from this checkout instead:
 
 ```sh
 cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins

@@ -1,4 +1,4 @@
-"""把要发布的版本号写进 Cargo.toml 与 Cargo.lock（release.yml 里每个构建、打包、发布 job 都先跑它）。
+"""把要发布的版本号写进 Cargo.toml 与 Cargo.lock。主线与终端看板在各自的 checkout 里对齐。
 
 产物的 `--version` 自报的就是 Cargo.toml 里的版本，安装器下载后核对「自报 == 要装的版本」，
 crates.io 也按 .crate 里的 manifest 登记版本——所以构建与发布之前必须先对齐。漏掉对齐时，tag
@@ -6,19 +6,19 @@ v…t1 发出去的产物仍自报旧版本，按版本安装的全部渠道自�
 （alpha.10、alpha.11 就是这么被占的）。
 
 版本从哪来：
-- tag 推送（GITHUB_EVENT_NAME=push）：tag 去掉开头的 v；
+- 主线 tag 推送（GITHUB_EVENT_NAME=push）：tag 去掉开头的 v；
+- --tui：只接受 tui-v*，只改 aproxy-tui 自己的版本和锁文件条目，保留已选定的 IPC 版本；
 - 手动演练（workflow_dispatch）：输入的 version（环境变量 DRY_RUN_VERSION），留空就用 Cargo.toml
   里现有的版本。
 
-改动的地方（aproxy 与 aproxy-desktop、aproxy-ipc 同步发版，见各自 Cargo.toml 开头；aproxy-envelope
-在 aproxy 0.2.0 正式版之前也随主线同号发预发布版，见 aproxy-envelope/Cargo.toml 开头）：
+主线改动的地方：
 - 根 Cargo.toml 的 [package] version，以及它对 aproxy-desktop、aproxy-envelope、aproxy-ipc 的版本要求
   （`=` 精确钉住）；
 - aproxy-desktop/Cargo.toml、aproxy-envelope/Cargo.toml 与 aproxy-ipc/Cargo.toml 的 version；
-- aproxy-desktop 对 aproxy-ipc 的精确版本要求；
+- aproxy-desktop 与 aproxy-tui 对 aproxy-ipc 的精确版本要求；
 - aproxy-format/Cargo.toml 对 aproxy-envelope 与 aproxy-ipc 的版本要求（普通的 caret 要求，与它们同号）；
 - Cargo.lock 里 aproxy、aproxy-desktop、aproxy-envelope、aproxy-ipc 四个条目的 version。
-aproxy-format 自己的版本属于它独立的发版线（release-format workflow），不动。
+aproxy-format 与 aproxy-tui 各有独立的发版线，主线不改它们自己的版本号。
 
 最后把版本写进 $GITHUB_ENV 的 RELEASE_VERSION，同一 job 后面的步骤直接用。
 
@@ -50,7 +50,33 @@ def substitute(text, pattern, replacement, what, flags=0):
     return text
 
 
-def main():
+def lock_version(lock, name, version):
+    return substitute(
+        lock,
+        rf'(name = "{name}"\r?\nversion = )"[^"]*"',
+        rf'\g<1>"{version}"',
+        f"Cargo.lock 里 {name} 的版本行",
+    )
+
+
+def align_tui():
+    # GitHub 的 tag 通配符也会匹配测试后缀。npm 与 crates.io 都不能覆盖已发布的版本，
+    # 只接受项目的正式版与三种预发布版文法，不把额外后缀或前导零交给注册表归一化。
+    tag = os.environ.get("GITHUB_REF_NAME", "")
+    n = r"(?:0|[1-9][0-9]*)"
+    match = re.fullmatch(rf"tui-v({n}\.{n}\.{n}(?:-(?:alpha|beta|rc)\.{n})?)", tag)
+    if not match:
+        sys.exit(f"align-version: 非法的 tui-v<版本> 标签：{tag!r}")
+    version = match.group(1)
+    path = "aproxy-tui/Cargo.toml"
+    manifest = substitute(read(path), r'^version = "[^"]*"', f'version = "{version}"', f"{path} 的 version", re.M)
+    lock = lock_version(read("Cargo.lock"), "aproxy-tui", version)
+    write(path, manifest)
+    write("Cargo.lock", lock)
+    return version
+
+
+def align_host():
     root = read("Cargo.toml")
     current = re.search(r'^version = "([^"]*)"', root, flags=re.M)
     if current is None:
@@ -79,10 +105,12 @@ def main():
         )
     write("Cargo.toml", root)
 
-    for member in ("aproxy-desktop", "aproxy-envelope", "aproxy-ipc"):
+    for member in ("aproxy-desktop", "aproxy-envelope", "aproxy-ipc", "aproxy-tui"):
         path = f"{member}/Cargo.toml"
-        text = substitute(read(path), r'^version = "[^"]*"', f'version = "{version}"', f"{path} 的 version", re.M)
-        if member == "aproxy-desktop":
+        text = read(path)
+        if member != "aproxy-tui":
+            text = substitute(text, r'^version = "[^"]*"', f'version = "{version}"', f"{path} 的 version", re.M)
+        if member in ("aproxy-desktop", "aproxy-tui"):
             text = substitute(text, r'^(aproxy-ipc = \{ version = )"[^"]*"', rf'\g<1>"={version}"', f"{path} 对 aproxy-ipc 的依赖行", re.M)
         write(path, text)
 
@@ -100,13 +128,15 @@ def main():
 
     lock = read("Cargo.lock")
     for name in ("aproxy", "aproxy-desktop", "aproxy-envelope", "aproxy-ipc"):
-        lock = substitute(
-            lock,
-            rf'(name = "{name}"\r?\nversion = )"[^"]*"',
-            rf'\g<1>"{version}"',
-            f"Cargo.lock 里 {name} 的版本行",
-        )
+        lock = lock_version(lock, name, version)
     write("Cargo.lock", lock)
+    return version
+
+
+def main():
+    if sys.argv[1:] not in ([], ["--tui"]):
+        sys.exit("usage: align-version.py [--tui]")
+    version = align_tui() if sys.argv[1:] else align_host()
 
     env_file = os.environ.get("GITHUB_ENV")
     if env_file:

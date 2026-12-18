@@ -1,5 +1,6 @@
 [package]
 name = "aproxy-tui"
+# tui-v* 独立发布；宿主及其 IPC 的发版不改变看板的版本。
 version = "0.1.0"
 description = "A terminal dashboard for aProxy instances that opt in at startup"
 license = "MIT"
@@ -11,11 +12,12 @@ readme = "README.md"
 include = ["/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md"]
 edition = "2024"
 rust-version = "1.90"
-publish = false
+publish = ["crates-io"]
 
 # Independent example: the proxy does not link the terminal stack or start a UI daemon.
 [dependencies]
-aproxy-ipc = { path = "../aproxy-ipc", features = ["client"] }
+# 预发布版之间的字段可能不同。安装时使用与构建时相同的 IPC，避免丢失核对插件所属实例的状态。
+aproxy-ipc = { version = "=0.2.1-alpha.1", path = "../aproxy-ipc", features = ["client"] }
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 serde_json = "1"

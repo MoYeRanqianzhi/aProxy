@@ -86,7 +86,8 @@ described in [start](start.md#options-for-start), "Reason and note".
 
 - **Only running instances.** A target that is not running exits 4 (`target_not_running`), and
   so does `restart` with no target when nothing is running; use `start` for that.
-- **Checks before stopping.** `restart` first dry-runs what the new instance will do: load and
+- **Checks before stopping.** `restart` does not run plugins or formats until the new instance
+  starts. A handoff can therefore fail after the old instance stops. The preflight will load and
   validate the config with settings.json defaults applied, and, if the listen address changed,
   check that the new address is free. On failure it prints
   `Port <port> was not restarted: preflight failed. The old instance is still running.`

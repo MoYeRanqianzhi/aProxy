@@ -79,13 +79,14 @@
 - **本体不含任何转换逻辑** —— 协议转换、多 key 轮换、按模型路由、重试策略，全部由外部的 format 程序提供（见下一节）。不需要的能力不配置，就不加载、不占资源。
 - **少即是多** —— 一个可执行文件，无界面版本约 7.7 MB；一个实例就是一份 `config.toml`，整个 home 的程序状态只有一份 `settings.json`。
 
-### 可编程：其余能力全靠 format 程序与扩展
+### 可编程：format 程序、启动插件与桌面扩展
 
 > 道生一，一生二，二生三，三生万物。——《道德经》
 
 - **七个时刻全部可编程** —— 化而欲作，吾将镇之以无名之朴。发往上游之前、重试之前、一次尝试失败之后、响应交付之前、流式响应逐块经过时、每一拍心跳、请求结束之后，aProxy 都可以把决定交给外部的 format 程序。程序可以是任何可执行文件、用任何语言写，一行 JSON 一问一答。改写请求、换 key 换渠道、决定重试还是停止、等多久，都由你的程序说了算：能写成代码的转发与重试策略都能接进来，在这个意义上，aProxy 的行为是图灵完备的。
 - **串成一条链，坏了有熔断** —— 多个程序按配置顺序串成链，官方与自己写的可以混用。程序连续出错就熔断：判断类程序被跳过，请求回到无限重试。
 - **官方 `aproxy-format` 开箱即用** —— OpenAI Chat、OpenAI Responses 与 Anthropic Messages 之间的协议转换（**流式与非流式**），多 key 轮换与冷却，按模型的多渠道路由与故障切换，按状态码与响应体的重试策略，按请求在真流式与无限重试之间自动选择。
+- **启动插件** —— 一个独立程序就能为某些实例提供配置、预设整条 format 链，或通过本地 IPC 做另一套界面。示例 [aproxy-tui](docs/plugins.md) 只展示启用了它的实例。
 - **桌面扩展与主题** —— 扩展是在窗口里运行的 JavaScript，可以加页面和面板、读写实例与配置；主题换颜色、样式表、图片与字体。写法见 [docs/extensions.md](docs/extensions.md)。
 
 ### 高性能
@@ -193,7 +194,7 @@ cargo binstall aproxy --pkg-url '{ repo }/releases/download/v{ version }/{ name 
 手动下载：带界面的是 `aproxy-<target>[-v3]`，无界面的是 `aproxy-headless-<target>[-v3]`，Releases 页的 `.sha256` 与发布清单 `aproxy-manifest.json` 可供核对。npm 装的带界面版本在 Linux 上缺库起不来时，启动器会提示改装 `@meowo/aproxy-headless`。
 
 升级：`aproxy install`（在线下载，替换二进制后逐个重启实例；`--from <路径>` 本地安装、`--adopt` 收编既有安装）。每个实例重启时给在途请求最多 10 秒收尾，更长的请求（长流式、还在等待重试的请求）会被中断。
-- **更新通道**：`install` 默认的 `latest` 在「通道」内取版本号最大者。当前是正式版则只取正式版（不会被带到预发布）；当前是预发布（如 alpha）则默认就在预发布通道；`--pre` 显式让预发布参与选择。只认 `vX.Y.Z` / `vX.Y.Z-(alpha|beta|rc).N`，按版本号而非创建时间比较，`format-v*` 与历史测试 tag 不参与。通道内没有更新版本时提示「已是最新」或「暂无可用版本」并保持现状，不会偷偷换通道。指定具体版本号（`aproxy install 0.2.0`）不受通道影响；低于当前版本的目标默认拒绝，需 `--allow-downgrade`；低于 0.2.0 的版本一律不装。
+- **更新通道**：`install` 默认的 `latest` 在「通道」内取版本号最大者。当前是正式版则只取正式版（不会被带到预发布）；当前是预发布（如 alpha）则默认就在预发布通道；`--pre` 显式让预发布参与选择。只认 `vX.Y.Z` / `vX.Y.Z-(alpha|beta|rc).N`，按版本号而非创建时间比较，`format-v*`、`tui-v*` 与历史测试 tag 不参与。通道内没有更新版本时提示「已是最新」或「暂无可用版本」并保持现状，不会偷偷换通道。指定具体版本号（`aproxy install 0.2.0`）不受通道影响；低于当前版本的目标默认拒绝，需 `--allow-downgrade`；低于 0.2.0 的版本一律不装。
 - **从 0.1.x 升级**：0.1.x 与 0.2.0 起的版本互相控制不了对方的实例，0.1.x 的 `aproxy install` 装不上 0.2.0（下载后报 `--version 输出无版本号` 退出，什么都不改）。按 [CHANGELOG](CHANGELOG.md) 的「从 0.1.x 迁移」停掉实例、重新安装，再用 `aproxy migrate` 把 settings.json 与配置文件转换成 0.2.0 的写法（先 `--dry-run` 预览，原文留 `.0.1.bak` 备份）。
 - **下载渠道与代理**：在线安装按 github → npm → cargo-binstall → cargo 的顺序尝试，settings.json 的 `update.download_chain` 可以调整次序、加镜像（url 模板）；下载走代理用 `--download-proxy <URL>` 或 settings.json 的 `update.download_proxy`，与上游请求代理无关。字段说明见 skill 文档 [settings-json.md](.agents/skills/aproxy-cli/references/latest/settings-json.md)。强制安装不读 settings.json，只用命令行的 `--download-proxy`（没给就走系统环境代理）。
 - **变体**：升级保持已装的变体（`aproxy --version` 括号里的第一段）；`aproxy install --variant desktop|headless` 换变体，通道里没有更新的版本时重装当前版本的另一个变体。安装器不预先猜本机缺什么，只看下载下来的二进制自检（`--version`）能不能跑：没写 `--variant` 时，带界面的版本跑不起来（Linux 上多半是缺 WebKitGTK）就改装同一目标的 headless 并说明，Linux 上再不行换 musl 产物；写了 `--variant desktop` 就报错退出，什么都不改。`install --force` 也一样。
@@ -355,7 +356,10 @@ npx skills add MoYeRanqianzhi/aProxy -g --skill aproxy-cli   # 只装一个
 | `aproxy alias add\|remove\|list` | 管理配置别名（存于 settings.json） |
 | `aproxy doctor` | 配置体检：settings.json 与每份配置都按 `start` 的规则检查，另查 home 与配置文件的权限、读不懂的记录；有 error 时以 3 结束 |
 | `aproxy find [关键字]` | 从配置目录发现全部配置；`--aliased/--unaliased --port PORT` 过滤 |
-| `aproxy config check [--config 别名或路径] [--json]` | 静态检查一份配置的语法和合并默认值后的启动参数。配置错误退出 3，显式指定的文件不存在退出 4。不占用端口、不运行外部程序、不连接上游 |
+| `aproxy config check [--config 别名或路径] [--formats] [--json]` | 校验配置并试运行声明的插件。加 `--formats` 还会启动合并后的 format 程序做握手。不绑定代理端口、不发送上游请求 |
+| `aproxy config show --preview` | 试运行插件，查看合并后的值和 format 阶段顺序。加 `--json` 查看逐键来源。普通 `show` 和 `--effective` 不执行插件 |
+| `aproxy status [端口或别名] --chain` | 从运行中实例读取插件交接结果与实际的 format 链，不重跑外部程序 |
+| `aproxy plugin list\|register\|unregister` | 查看、注册或注销当前 home 的第三方命令。内置命令及其别名始终优先 |
 | `aproxy config show\|get\|set\|unset` | `show` 打印文件里写的值，`--effective` 补上全局默认、内置默认并注明来源；`set`/`unset` 每次改一个键 |
 | `aproxy config show --chain [名称]` | 不写名称列出全部链路。`source` 选中文件的原因，`overrides` 每个值的覆盖关系，`programs` 程序路径与同名遮挡，`formats` 阶段顺序，`spec` 重拉时复用的规格，`network` 网络路径，`headers` 头名与覆盖顺序，`retry` 投递、规则与退避。只读、不运行程序；保存的规格不等于在线状态 |
 | `aproxy settings show\|get\|set\|unset` | 查看或修改全局设置（`~/.aproxy/settings.json`）：别名、`defaults` 全局默认、看护者、日志、安装更新；settings.json 有错误时也能用，用来修复它 |
@@ -453,7 +457,7 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 
 重试规则只处理已经判为失败的响应，按顺序取第一条满足全部条件的规则。`body` 不会把正常回答里的关键词当成错误。
 需要匹配正文时，若原始体或解码后超过 8 MiB、编码损坏、无法读全或不是 UTF-8，就不套用后面的宽规则，以免跳过可能的豁免。
-`body` 是开发版新增项；aProxy 0.2.0、0.2.1-alpha.1 和 `aproxy-format` 0.2.0 的离线 `check`、`try` 会拒绝含它的配置。
+`body` 从 0.2.1-alpha.2 起可用；aProxy 0.2.0、0.2.1-alpha.1 和 `aproxy-format` 0.2.0 的离线 `check`、`try` 会拒绝含它的配置。
 
 运行数据在 `~/.aproxy/`：`run/`（实例记录 `<端口>.instance.json`、期望状态记录 `<端口>.restore.json`、看护者记录 `watchdog.json`；启动瞬间还有短暂存在的拉起规格交接文件）、`logs/`（守护日志，按启动随机命名、自动清理与轮转，地址经 IPC 向实例询问；可用 `log_file` 自定义去向）、
 `spool/<pid>-<短哈希>/`（磁盘缓存临时文件，每个实例进程一个目录；实例停止时删掉，崩溃留下的由下一个启动的实例或看门狗清理）、
@@ -470,6 +474,29 @@ listen_addr = "127.0.0.1:12345"          # 本地监听（端口 0 = 系统分�
 - 提交之后，无论是在等首字节、上游在途、缓冲上游流还是退避，都按 `keepalive.interval_secs` 发 SSE 注释心跳；响应体仍是缓冲完整、校验无误后才回放，失败尝试的数据不会混入。
 - 为避免往压缩流里插入明文心跳，保活适用的请求发往上游时 `accept-encoding` 一律改为 `identity`——这是对「完全透传」的一个有意例外，代价只是上游到本机这一段多传一些字节；不适用保活的请求不改写。
 - `"stream": false` 的普通请求没有保活通道；以 `forward` 方式投递的请求与 `keepalive.interval_secs = 0` 同样没有。
+
+### 启动插件与 aproxy-tui
+
+从 aProxy 0.2.1-alpha.2 起，用 `[[plugin]]` 为单份配置启用插件。先用 `aproxy plugin --help` 确认宿主支持，再[单独安装终端看板](aproxy-tui/README.md)，它不会随主程序升级。运行 `aproxy-tui --version` 核对插件版本。也可从本仓库一起构建：
+
+```sh
+cargo build --release --locked --no-default-features -p aproxy -p aproxy-tui --bins
+```
+
+使用新构建的 `target/release/aproxy`，将同目录的 `aproxy-tui`（Windows 上为 `aproxy-tui.exe`）放进 `<home>/bin/`，或把下面的 `command` 换成可执行文件的绝对路径。把这段追加到想查看的实例配置中：
+
+```toml
+[[plugin]]
+name = "aproxy-tui"
+command = "aproxy-tui"
+args = ["start"]
+```
+
+启动或重启这份配置后，运行 `aproxy tui`。看板沿用终端背景，每秒刷新。点击实例行、滚动鼠标滚轮或按 ↑/↓ 选择实例，点击图表或按 `Tab` 切换实时速率与历史计数。底栏按钮可以直接点击，也可以按 `r` 刷新、`q` 退出。
+
+`aproxy tui --once` 输出一次表格，`--json` 输出一次快照。它不常驻，也不接触代理请求。试运行不会注册命令。
+
+`settings.json` 顶层 `plugins` 数组对所有配置生效，先于本地条目执行。同名报错，后执行的插件可以覆盖之前的配置值，包括 `start` 的覆盖参数。插件是以当前用户身份运行的程序，**试运行也会执行代码**。只添加可信程序；检查陌生配置先用 `config show --chain programs`。协议、命令注册、作用范围和卸载见 [插件文档](docs/plugins.md)。
 
 ### format 程序与官方 aproxy-format
 

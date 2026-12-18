@@ -445,7 +445,8 @@ async fn wait_ready(
     if expected_id.is_some() {
         tracing::debug!(pid, "waiting for existing instance readiness");
     }
-    let deadline = std::time::Instant::now() + timeout;
+    let mut deadline = std::time::Instant::now() + timeout;
+    let mut accounted_plugins = false;
     // 刚拉起的实例常在几毫秒内就能服务；慢握手则回到每 100 ms 检查一次，避免
     // 整个就绪窗口都在高频遍历注册表。旁观者和启动者都先立即检查一次。
     let mut interval = Duration::from_millis(4);
@@ -454,9 +455,25 @@ async fn wait_ready(
             && let Ok(live) = daemon::ipc_ping_in(&run_dir, daemon::port_of(&rec.listen_addr)).await
             && live.instance.pid == pid
             && expected_id.is_none_or(|id| live.instance.instance_id == id)
-            && live.state == daemon::InstanceState::Serving
         {
-            return Ok(live);
+            if live.state == daemon::InstanceState::Serving {
+                return Ok(live);
+            }
+            // 交接依次进行，不能让父进程原有的 format 窗口截断后面的插件。
+            // 每次启动只延长一次，不因反复 ping 无限续期。
+            if !accounted_plugins
+                && live.state == daemon::InstanceState::Starting
+                && !live.plugins.is_empty()
+            {
+                accounted_plugins = true;
+                for entry in &live.plugins {
+                    if let Some(secs) = entry["timeout_secs"].as_u64() {
+                        deadline = deadline
+                            .checked_add(Duration::from_secs(secs))
+                            .unwrap_or(deadline);
+                    }
+                }
+            }
         }
         let exited = crate::process::process_exited(pid) == Some(true);
         // 旁观者只看本次运行原子发布的终态；拉起者的交接文件在退出前还可能含有原始规格。

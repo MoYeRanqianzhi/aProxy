@@ -44,7 +44,7 @@ different directory.
 
 **Which version it installs:** only releases tagged `vX.Y.Z` or
 `vX.Y.Z-(alpha|beta|rc).N` are considered (the repository also hosts
-`format-v*` releases for `aproxy-format` and a few historical test tags such
+`format-v*` and `tui-v*` releases for the standalone programs and a few historical test tags such
 as `v0.1.0-alpha.12t3`; those are ignored) and drafts are skipped. By default it installs the newest **stable**
 release; if the repository has no stable release at all it falls back to the
 highest-versioned pre-release and prints a note. Pass `--pre`
@@ -134,7 +134,7 @@ version number, not creation time). If the installed version is a stable release
 only stable releases are considered, so you are never carried onto a pre-release;
 if it is a pre-release (e.g. an alpha) the default is already the pre-release
 channel; `--pre` selects the pre-release channel explicitly. Only `vX.Y.Z` and
-`vX.Y.Z-(alpha|beta|rc).N` releases count (`format-v*` and historical test tags
+`vX.Y.Z-(alpha|beta|rc).N` releases count (`format-v*`, `tui-v*` and historical test tags
 do not). If the channel has nothing newer you get "already up to date" or "no
 version available" and nothing changes — it never switches channels on its own.
 A specific version (`aproxy install 0.2.0`) ignores the channel; a target below

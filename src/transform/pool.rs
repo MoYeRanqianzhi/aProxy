@@ -85,7 +85,7 @@ const STDERR_BYTES: usize = 8 * 1024;
 const STDERR_LINES: u32 = 50;
 
 /// 在每次从读缓冲取出字节时就检查剩余空间；没有换行的 EOF 是进程退出，不是帧。
-async fn read_reply<R: tokio::io::AsyncBufRead + Unpin>(
+pub(crate) async fn read_reply<R: tokio::io::AsyncBufRead + Unpin>(
     r: &mut R,
     limit: usize,
 ) -> Result<Vec<u8>, Fault> {
@@ -132,7 +132,7 @@ impl LogWindow {
     /// 窗口交界处可由定时器或下一行触发汇总，但只清零一次。
     fn report(&mut self, name: &str) {
         if self.dropped > 0 {
-            tracing::warn!("format[{}] dropped {} stderr lines", name, self.dropped);
+            tracing::warn!("{} dropped {} stderr lines", name, self.dropped);
             self.dropped = 0;
         }
     }
@@ -162,6 +162,21 @@ impl LogWindow {
         }
         false
     }
+}
+
+/// 每个插件的日志独立限流，与 format 共用有界行读取和截断脱敏。
+pub(crate) async fn plugin_stderr(
+    pipe: tokio::process::ChildStderr,
+    secrets: Secrets,
+    name: String,
+) {
+    log_stderr(
+        pipe,
+        secrets,
+        format!("plugin[{name}]").into(),
+        Arc::new(Mutex::new(LogWindow::new())),
+    )
+    .await;
 }
 
 /// 边读边丢弃超长行的余部，保留有界前缀；截点若切进密钥，宁可多遮而不泄露前半段。
@@ -206,7 +221,7 @@ async fn log_stderr<R: tokio::io::AsyncRead + Unpin>(
                     end -= 1;
                 }
                 tracing::warn!(
-                    "format[{}] {}{}",
+                    "{} {}{}",
                     name,
                     text[..end].trim_end_matches('\r'),
                     if truncated { "…(truncated)" } else { "" }
@@ -224,6 +239,8 @@ async fn log_stderr<R: tokio::io::AsyncRead + Unpin>(
 /// 不把外部程序输出的原文拼进错误：畸形 JSON 或错位帧也可能含凭据。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Fault {
+    /// 只用于启动交接。沿用已有的跨进程启动诊断槽，不在共享日志里猜失败原因。
+    Plugin(Box<crate::plugin::Failure>),
     /// 操作系统无法拉起程序，冷却后可以重试。
     Spawn,
     /// 管道写入或读取失败。
@@ -249,6 +266,7 @@ impl Fault {
     /// 错误分类在快照与请求历史里共用同一个词表。
     pub(crate) fn kind(&self) -> &'static str {
         match self {
+            Self::Plugin(_) => "plugin",
             Self::Spawn => "spawn",
             Self::Io => "io",
             Self::LocalIo => "local_io",
@@ -274,7 +292,7 @@ impl Fault {
             Self::LocalIo => super::fault_text::local_io(lang),
             Self::Died => super::fault_text::died(lang),
             Self::Timeout => super::fault_text::timeout(lang),
-            Self::Protocol => super::fault_text::protocol(lang),
+            Self::Protocol | Self::Plugin(_) => super::fault_text::protocol(lang),
             Self::Invalid | Self::TooLarge => super::fault_text::invalid(lang),
             Self::Stages(_) => super::fault_text::stages(lang),
         }
@@ -955,7 +973,7 @@ impl Pool {
         let stderr = tokio::spawn(log_stderr(
             stderr,
             self.secrets.clone(),
-            self.secrets.replace(&self.entry.name).into(),
+            format!("format[{}]", self.secrets.replace(&self.entry.name)).into(),
             self.stderr_window.clone(),
         ));
         let stdout = BufReader::new(stdout);

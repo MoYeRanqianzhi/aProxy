@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 列出这次要发布到 crates.io 的 crate（两条发版线的发布与演练 job 共用）。
+# 列出这次要发布到 crates.io 的 crate（主程序、format 和 TUI 的发布与演练共用）。
 #
 # 逐个查询 crates.io API 的 /api/v1/crates/<名>/<版本>，版本取工作区里的（发布前已对齐成 tag
 # 版本）。200 = 该版本已存在，跳过；404 = 未发布（含 crate 本身不存在），列入待发布；其他状态码

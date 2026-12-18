@@ -136,6 +136,10 @@ pub struct StartArgs {
 pub enum Commands {
     #[command(about = help::status(current()))]
     Status {
+        #[arg(value_name = "PORT|ALIAS", requires = "chain")]
+        target: Option<String>,
+        #[arg(long, conflicts_with_all = ["idle", "busy"], help = help::live_chain(current()))]
+        chain: bool,
         #[arg(help = help::idle(current()))]
         #[arg(long, conflicts_with = "busy")]
         idle: bool,
@@ -264,6 +268,14 @@ pub enum Commands {
     // 永久兼容契约 C7：`upgrade --force …` 与 `install --force …` 是同一个命令
     #[command(visible_alias = "upgrade")]
     Install(InstallArgs),
+
+    #[command(about = help::plugin(current()))]
+    Plugin {
+        #[arg(long, global = true, help = help::json(current()))]
+        json: bool,
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
 
     #[command(about = help::skill(current()))]
     Skill {
@@ -433,6 +445,24 @@ pub struct InstallArgs {
     pub handover_from: Option<u32>,
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum PluginCmd {
+    #[command(about = help::plugin_list(current()))]
+    List,
+    #[command(about = help::plugin_register(current()))]
+    Register {
+        name: String,
+        #[arg(long, value_name = "OWNER")]
+        plugin: String,
+        #[arg(value_name = "ABSOLUTE-PROGRAM")]
+        program: PathBuf,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    #[command(about = help::plugin_unregister(current()))]
+    Unregister { name: String },
+}
+
 /// 文档的版本随二进制，不提供独立选版或切换通道的入口。
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum SkillCmd {
@@ -553,11 +583,15 @@ pub struct ConfigArgs {
 pub enum ConfigCmd {
     #[command(about = help::config_check(current()))]
     Check {
+        #[arg(long, help = help::check_formats(current()))]
+        formats: bool,
         #[arg(long, help = help::json(current()))]
         json: bool,
     },
     #[command(about = help::config_show(current()))]
     Show {
+        #[arg(long, conflicts_with = "chain", help = help::preview(current()))]
+        preview: bool,
         #[arg(help = help::effective(current()))]
         #[arg(long)]
         effective: bool,

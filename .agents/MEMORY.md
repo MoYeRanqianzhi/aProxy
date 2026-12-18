@@ -34,14 +34,14 @@
 - [Claude Code 流超时实测](memory/claude-code-stream-watchdogs.md) — 2026-10-04 黑盒实测：Accept: application/json + stream:true；首字节 ~360s / 字节空闲 300s / 事件空闲 600s（注释与 ping 都不算事件，须客户端设 CLAUDE_STREAM_IDLE_TIMEOUT_MS）
 - [共用工作区提交必须带路径](memory/2026-10-12-shared-worktree-commit-pathspec.md) — 裸 git commit 会把其他代理已暂存的改动一起提交（2026-10-11 实际发生，已拆回）；一律 `git commit -- <路径>` [[shared-target-dir-stale-tests]]
 - [共用 target 目录测到旧代码](memory/2026-10-04-shared-target-dir-stale-tests.md) — worktree 与主工作区共用 CARGO_TARGET_DIR 时 cargo 按 mtime 误判新鲜、静默执行旧二进制（实测 73 项冒充 86 项）；各用独立目录，汇报附测试数 [[unix-stress-review]]
-- [GitHub 发布安全设置](memory/2026-10-04-github-release-settings.md) — 私密漏洞报告开；release 环境只许 v* / format-v* tag 部署（新 tag 格式须加 policy）；main 禁强推删除不强制 PR；CARGO_REGISTRY_TOKEN 留仓库级的原因 [[trusted-publishing-p0]]
+- [GitHub 发布安全设置](memory/2026-10-04-github-release-settings.md) — 私密漏洞报告开；release 环境只许 v* / format-v* / tui-v* tag 部署（新 tag 格式须加 policy）；main 禁强推删除不强制 PR；CARGO_REGISTRY_TOKEN 留仓库级的原因 [[trusted-publishing-p0]]
 - [Codex 流空闲超时](memory/2026-10-04-codex-stream-idle-timeout.md) — Codex 按 SSE 事件计 300s 空闲（eventsource-stream 丢弃注释，aProxy 心跳续不了命），超时重连 5 次后失败；provider 须设 stream_idle_timeout_ms=86400000（源码 + 正反黑盒实测）[[claude-code-stream-watchdogs]]
 - [Gemini CLI 与保活](memory/2026-10-04-gemini-cli-sse-parsing.md) — Gemini 流请求不触发保活（默认可用但受写死的 300s 响应头超时限制）；注释心跳会触发 @google/genai 1.30.0 解析 bug 吞掉整段响应，空行前缀无害（真实客户端实测）[[codex-stream-idle-timeout]]
 - [agent 客户端流超时调研](memory/2026-10-04-agent-client-timeouts-survey.md) — 判断法（字节级续得住、事件级续不住）+ Qwen Code / dsh / pi / OpenCode / Aider / Cline / Roo / Kimi 的源码依据与核实程度 [[codex-stream-idle-timeout]] [[gemini-cli-sse-parsing]]
 - [0.2.0 定调](memory/2026-10-11-0.2.0-direction.md) — 用户 2026-10-11：去掉全部兼容（含 0.1.0 原地升级）、前瞻稳定优先、给人看的 i18n 给 agent 的固定英文、注释文档仍中文、Tauri 编进本体默认启用（另出无 UI 版）、Mica 默认关、新增 aproxy skill 命令；默认无条件无限重试，等与停只由 format 决定，本体不自行放弃、不本地应答、不读 Retry-After [[ipc-v1-upgrade-contract]]
 - [桌面界面风格](memory/2026-10-11-ui-design-style.md) — 用户要求：新颖、略高对比、鲜艳不刺眼、柔和圆润可爱、有动效；先浏览器原型审风格，通过后再接入与做日志性能 [[0.2.0-direction]]
 - [IPC v1 与升级契约](memory/2026-10-06-ipc-v1-upgrade-contract.md) — 跨版本永久接口清单（.pid/.restore/claim/install.state 词表/socket 路径/CLI 含 --handover-from）、早交接由目标版本驱动；0.1.x 兼容层已于 W1 删除，0.1.0 的安装器在交换前失败 [[install-pitfalls]] [[ci-unix-blindspot]]; why the JSON waiter needs the terminal state after cleanup
-- [0.2.0 的配置与设置形状](memory/2026-11-17-config-settings-shape.md) — config.toml、settings.json 的新键、严格解析、分层与写回在哪实现；旧记忆里的 0.1.x 键名按它换；运行时字段名没改；凭据随目标继承 [[config-settings-shape-0-2-0]]
+- [0.2.0 起的配置与设置形状](memory/2026-11-17-config-settings-shape.md) — config.toml、settings.json 的新键、严格解析、分层与写回；旧记忆里的 0.1.x 键名按它换；启动插件的层次与凭据随目标继承 [[config-settings-shape-0-2-0]]
 - [请求历史](memory/2026-11-19-request-history.md) — 体为什么拷贝而不零拷贝、量出来的四处开销（1 MiB 缓冲的释放、多开一次文件、锁里释放、事件逐个写）、几个百分点的差别怎么量 [[request-history]]
 - [Windows login restore carrier](memory/desktop-login-carrier.md) -- Why the per-home Run command uses the headless system console host and how to remeasure it.
 - [CLI language and stored evidence](memory/cli-language-evidence.md) -- When a later reader can localize a recorded failure, and when the original evidence must survive.

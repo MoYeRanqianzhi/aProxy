@@ -163,6 +163,32 @@ impl AppState {
     }
 
     pub fn new(config: Config) -> Self {
+        Self::for_instance(
+            config,
+            Self::new_instance_id(),
+            &crate::plugin::Session::default(),
+        )
+    }
+
+    /// 注册、插件请求与最终的请求历史必须用同一个运行标识。
+    pub fn new_instance_id() -> Arc<str> {
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let instance_id = format!(
+            "{:016x}",
+            ((started_ms & 0xffff_ffff_ffff) << 16) | u64::from(std::process::id() & 0xffff)
+        );
+        let instance_id: Arc<str> = instance_id.into();
+        instance_id
+    }
+
+    pub fn for_instance(
+        config: Config,
+        instance_id: Arc<str>,
+        plugins: &crate::plugin::Session,
+    ) -> Self {
         let client = Self::upstream_client(&config);
         // 磁盘缓存目录：关闭（disk_cache=false）时为 None——全程纯内存；
         // 开启时用测试注入覆盖，否则是本进程自己的 <home>/spool/<pid>-<启动标记短哈希>/
@@ -207,21 +233,26 @@ impl AppState {
                 .collect::<Vec<_>>(),
         );
         let inbound = Arc::new(InboundPolicy::from_config(&config));
-        let started_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let instance_id = format!(
-            "{:016x}",
-            ((started_ms & 0xffff_ffff_ffff) << 16) | u64::from(std::process::id() & 0xffff)
-        );
-        let instance_id: Arc<str> = instance_id.into();
         let history = crate::history::History::new(
             config.history_body_budget_mb,
             config.known_secrets(),
             instance_id.clone(),
         );
         let mut stats = crate::daemon::IpcStats::sharing(last_activity_ms.clone(), history.clone());
+        if !plugins.plugins.is_empty() {
+            stats.plugins = plugins.plugins.clone();
+            stats.format_owners = config
+                .formats
+                .iter()
+                .map(|e| {
+                    plugins
+                        .sources
+                        .get(&format!("format.{}", e.name))?
+                        .strip_prefix("plugin:")
+                        .map(str::to_owned)
+                })
+                .collect();
+        }
         let formats: crate::transform::Formats = config
             .formats
             .iter()

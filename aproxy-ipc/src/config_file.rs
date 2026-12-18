@@ -224,6 +224,34 @@ impl FormatEntry {
     }
 }
 
+/// 插件只在实例启动时交接一次，不进入请求链。`global` 由设置层标记，
+/// 不接受用户填写，也不序列化为配置字段。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PluginEntry {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_secs: u64,
+    #[serde(skip)]
+    pub global: bool,
+}
+
+/// 名字也是共享数据目录的最后一段；每个平台都拒绝 Windows 设备名，
+/// 避免同一份配置换机器后指向设备而非目录。
+pub fn valid_plugin_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && !matches!(name, "con" | "prn" | "aux" | "nul")
+        && !(bytes.len() == 4
+            && (name.starts_with("com") || name.starts_with("lpt"))
+            && matches!(bytes[3], b'1'..=b'9'))
+}
+
 /// 一条 `[[retry.rules]]`。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RetryRule {
@@ -292,6 +320,7 @@ pub struct FileConfig {
     pub retry: FileRetry,
     pub history: FileHistory,
     pub format: Option<Vec<FormatEntry>>,
+    pub plugin: Option<Vec<PluginEntry>>,
 }
 
 /// 没有实例覆盖时的退避秒数封顶。
@@ -425,6 +454,15 @@ pub fn parse(text: &str, file: &Path) -> (FileConfig, Vec<Diagnostic>) {
         check_format_chain(&mut ctx, &formats, &entries);
         config.format = Some(formats);
     }
+    if let Some(entries) = root.tables(&mut ctx, "plugin") {
+        let mut seen = HashSet::new();
+        config.plugin = Some(
+            entries
+                .iter()
+                .filter_map(|t| read_plugin(&mut ctx, t, &mut seen))
+                .collect(),
+        );
+    }
     root.finish(&mut ctx);
     (config, ctx.diagnostics)
 }
@@ -526,9 +564,8 @@ fn read_retry_rule(ctx: &mut Ctx, rule: &Tbl) -> Option<RetryRule> {
     })
 }
 
-/// 一条 `[[format]]`。有 error 级问题的条目不要：带着一个配错的程序启动，不如不启动。
-fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
-    let before = ctx.error_count();
+/// format 和 plugin 共用可执行文件语义，不把命令当 shell 文本解析。
+fn read_command(ctx: &mut Ctx, entry: &Tbl) -> Option<String> {
     let command = entry.string(ctx, "command");
     match &command {
         None if !entry.has("command") => ctx.push(
@@ -565,6 +602,53 @@ fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
         }
         _ => {}
     }
+    command
+}
+
+fn read_plugin(ctx: &mut Ctx, entry: &Tbl, seen: &mut HashSet<String>) -> Option<PluginEntry> {
+    let before = ctx.error_count();
+    let command = read_command(ctx, entry);
+    let name = entry.string(ctx, "name").unwrap_or_default();
+    if !valid_plugin_name(&name) || !seen.insert(name.clone()) {
+        ctx.push(
+            if entry.has("name") {
+                "config_invalid_value"
+            } else {
+                "config_missing_key"
+            },
+            &entry.key_path("name"),
+            entry.span_of("name").or_else(|| entry.span()),
+            Reason::PluginName,
+            json!({}),
+        );
+    }
+    let args = entry.string_list(ctx, "args").unwrap_or_default();
+    let env = entry.string_map(ctx, "env").unwrap_or_default();
+    let timeout_secs = entry.integer(ctx, "timeout_secs").unwrap_or(10);
+    if timeout_secs == 0 {
+        ctx.push(
+            "config_invalid_value",
+            &entry.key_path("timeout_secs"),
+            entry.span_of("timeout_secs"),
+            Reason::PluginTimeout,
+            json!({"reason":"out_of_range"}),
+        );
+    }
+    entry.finish(ctx);
+    (ctx.error_count() == before).then(|| PluginEntry {
+        name,
+        command: command.unwrap_or_default().trim().to_owned(),
+        args,
+        env,
+        timeout_secs,
+        global: false,
+    })
+}
+
+/// 一条 `[[format]]`。有 error 级问题的条目不要：带着一个配错的程序启动，不如不启动。
+fn read_format(ctx: &mut Ctx, entry: &Tbl) -> Option<FormatEntry> {
+    let before = ctx.error_count();
+    let command = read_command(ctx, entry);
     let name = entry.string(ctx, "name").or_else(|| {
         // 默认名：command 的文件名主干（`/opt/x/aproxy-format.exe` → `aproxy-format`）
         command.as_deref().and_then(|command| {

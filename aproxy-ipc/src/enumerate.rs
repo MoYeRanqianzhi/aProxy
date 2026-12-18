@@ -90,6 +90,9 @@ pub enum Liveness {
 /// 应答了的实例的实时状态：IPC 状态快照去掉 `instance`（它在 [`Enumerated::instance`]）。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LiveStatus {
+    /// 这是本次成功交接的插件，不是磁盘上尚未生效的配置。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<serde_json::Value>,
     /// 实例已脱敏的条目快照；没有条目时保持旧枚举文档的形状。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<serde_json::Value>,
@@ -331,6 +334,7 @@ fn classify(
             liveness: Liveness::Live,
             instance: Some(status.instance),
             status: Some(LiveStatus {
+                plugins: status.plugins,
                 formats: status.formats,
                 state: status.state,
                 behavior: status.behavior,
@@ -444,6 +448,7 @@ mod tests {
 
     fn live_status() -> LiveStatus {
         LiveStatus {
+            plugins: vec![],
             formats: vec![],
             state: InstanceState::Serving,
             behavior: Behavior {

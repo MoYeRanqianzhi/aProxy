@@ -288,11 +288,11 @@ alias help:
 alias list: --json -h --help
 alias remove: -h --help
 config: --config -h --help
-config check: --config --json -h --help
+config check: --config --formats --json -h --help
 config get: --config --json -h --help
 config help:
 config set: --config --json -h --help
-config show: --config --effective --chain --json -h --help
+config show: --config --preview --effective --chain --json -h --help
 config unset: --config --json -h --help
 desktop: -h --help
 doctor: --json -h --help
@@ -301,6 +301,11 @@ help:
 install: --from --adopt --no-path --no-shortcut --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --no-agent-skills --check --json -h --help
 logs: -n --lines -f --follow -h --help
 migrate: --dry-run --json -h --help
+plugin: --json -h --help
+plugin help:
+plugin list: --json -h --help
+plugin register: --json --plugin -h --help
+plugin unregister: --json -h --help
 restart: --idle-threshold-secs --format --force --json --reason --note -h --help
 restore: --json --reason --note -h --help
 restore-at-login: --home -h --help
@@ -317,7 +322,7 @@ skill install: --download-proxy --no-agent-skills --json -h --help
 skill list: --json -h --help
 skill show: --files -h --help
 start: --config --base-url --listen-addr --proxy --api-key --log-file --foreground --json --reason --note -h --help
-status: --idle --busy --json -h --help
+status: --chain --idle --busy --json -h --help
 stop: --idle-threshold-secs --force --json -h --help"#;
     // 每个语言在独立进程里构建真正用于解析的树，含隐藏路径；clap 的 help 镜像不重复遍历。
     if std::env::var_os("APROXY_TEST_WALK_TREE").is_some() {

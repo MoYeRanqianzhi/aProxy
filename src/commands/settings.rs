@@ -153,7 +153,7 @@ async fn apply(path: &Path, change: edit::Change, json: bool) {
         std::slice::from_ref(&change),
     )
     .unwrap_or_else(|e| fail(&e, path, json));
-    let ports = if applied.changed && in_defaults(key) {
+    let ports = if applied.changed && needs_restart(key) {
         running_ports().await
     } else {
         Vec::new()
@@ -186,12 +186,12 @@ async fn apply(path: &Path, change: edit::Change, json: bool) {
     }
 }
 
-/// 这个键是不是 `defaults` 或它下面的键。按解析后的第一段判断：键路径的名字可以加引号，
-/// `"defaults".max_request_mb` 与 `defaults.max_request_mb` 是同一个键。
-fn in_defaults(key: &str) -> bool {
+/// 实例只在启动时合成全局默认与全局插件。跳过检查的名单只用于下次交接，
+/// 不改变已经接收的配置。按解析后的第一段判断，兼容带引号的键名。
+fn needs_restart(key: &str) -> bool {
     parse_key_path(key)
         .and_then(|segments| segments.into_iter().next())
-        .is_some_and(|first| first.name == "defaults")
+        .is_some_and(|first| matches!(first.name.as_str(), "defaults" | "plugins"))
 }
 
 /// 运行中的全部实例的端口，从小到大。实例只在启动时读 settings.json 的全局默认，与它用哪份
@@ -340,12 +340,14 @@ mod tests {
         );
         assert!(!is_string_key("aliases"));
         // 键名加不加引号都是同一个键
-        assert!(in_defaults("defaults"));
-        assert!(in_defaults("defaults.max_request_mb"));
-        assert!(in_defaults("\"defaults\".max_request_mb"));
-        assert!(!in_defaults("defaultsx.max_request_mb"));
-        assert!(!in_defaults("watchdog.enabled"));
-        assert!(!in_defaults("bad..path"));
+        assert!(needs_restart("defaults"));
+        assert!(needs_restart("defaults.max_request_mb"));
+        assert!(needs_restart("\"defaults\".max_request_mb"));
+        assert!(needs_restart("plugins"));
+        assert!(!needs_restart("plugin_skip_checks"));
+        assert!(!needs_restart("defaultsx.max_request_mb"));
+        assert!(!needs_restart("watchdog.enabled"));
+        assert!(!needs_restart("bad..path"));
         assert!(!is_string_key("defaults.max_request_mb"));
         assert!(!is_string_key("bad..path"));
     }

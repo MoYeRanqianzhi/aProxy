@@ -101,6 +101,8 @@ export interface CardMeta {
   keepaliveIntervalSecs: number;
   keepaliveTrigger: Trigger;
   retryRuleCount: number;
+  /** 这次启动的插件交接，不代表外部进程仍在运行。旧实例或没有插件时省略。 */
+  plugins?: { name: string; global: boolean; accepted: boolean; skipped: boolean }[];
 }
 
 /** 这次运行的计数：实例重启后从头算 */
@@ -352,7 +354,7 @@ export type SecondsKey =
 
 export type SizeKey = 'max_request_mb' | 'max_response_mb' | 'history.body_budget_mb';
 export type ListKey = 'allowed_hosts' | 'allowed_origins';
-export type RowsKey = 'retry.rules' | 'format';
+export type RowsKey = 'retry.rules' | 'format' | 'plugin';
 export type DeliveryMode = 'retry' | 'forward';
 
 /** 保留参数时传原下标，隐藏的值不用也不能从窗口拼回来。env 只带改了的变量，null 表示删除。 */
@@ -442,6 +444,7 @@ export interface Saved {
 
 export interface SettingsView {
   watchdogEnabled: boolean;
+  pluginSkipChecks: string[];
   readOnly: { key: string; value: Cell }[];
   diagnostics: Issue[];
 }
@@ -967,6 +970,7 @@ export type DiagCode =
   | 'forward_default_unguarded'
   | 'forward_response_buffered'
   | 'settings_schema_too_new'
+  | 'plugin_failed'
   | 'format_handshake_failed'
   | 'format_stage_unsupported'
   | 'file_permissions_too_open'
@@ -1008,6 +1012,7 @@ export interface Commands {
   write_config: [{ target: ConfigTarget; changes: Edit[]; acknowledgeExternalAcl: boolean }, Saved];
   read_settings: [None, SettingsView];
   set_watchdog: [{ enabled: boolean }, boolean];
+  set_plugin_check: [{ name: string; skip: boolean }, string[]];
   read_desktop_state: [None, DesktopState];
   set_preferences: [{ changes: Partial<Preferences> }, Preferences];
   set_pinned: [{ ref: Ref; pinned: boolean }, Bookmark[]];

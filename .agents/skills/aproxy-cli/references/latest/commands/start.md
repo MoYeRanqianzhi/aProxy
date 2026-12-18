@@ -22,6 +22,9 @@ Only `start` takes start options; each other command lists its own options with 
 | `-h, --help` / `-V, --version` | help / print `aproxy v<version> (<variant>; <target>[; x86-64-v3])` (compatibility.md) |
 
 - The positional target, `--config`, `--foreground` and the overrides all belong to `start`.
+- [Startup plugins](../config-toml/plugins.md) run after the listener binds and before serving.
+  Replies can override `--base-url`, `--proxy` and `--api-key` for this run. Every plugin must
+  answer successfully. Check `aproxy status PORT --chain --json` for the live result.
 - The override options matter only when starting. They are not written to config.toml, but they
   become part of the instance's launch spec (in its desired-state record), so `restart`, `restore`,
   the watchdog and `install` reuse them. `config show` and `config show --effective` do not show
@@ -93,9 +96,9 @@ What `start` checks, in order:
    line per problem; the codes are listed in config-toml.md, "Checks at start". A fresh install has no `base_url`, so
    run `aproxy config set base_url URL` and `aproxy config set api_key KEY` before the first start.
    Field rules: config-toml.md. When `start` is given neither `--config` nor a positional target and
-   `<home>/config.toml` does not exist, the instance starts with no config file: the override flags
-   and settings.json `defaults` supply everything, and `base_url` must come from one of them. Such
-   an instance can still be restarted and restored.
+   `<home>/config.toml` does not exist, it can start without a config file: the override flags,
+   settings.json `defaults` or a global plugin must supply `base_url`. Such an instance can still
+   be restarted and restored.
 2. **Same port.** If an aProxy instance already answers on the port with the same listen address,
    `start` prints `aProxy is already running on this port:` and
    exits 0, so repeating `start` is safe. With a different listen address it refuses
@@ -105,7 +108,8 @@ What `start` checks, in order:
 4. **Launch.** The instance is started from a launch spec and detaches from the launching terminal
    (on Unix it gets its own session, so Ctrl+C in that terminal does not reach it; on Windows it
    tries to leave the launcher's job object, and startup.log warns when it cannot). `start` waits
-   up to 30 s for it to answer over IPC; an early exit is reported at once. Success prints pid,
+   up to 30 s for readiness over IPC, adding the reported plugin timeouts when it observes the
+   startup handoff. An early exit is reported at once. Success prints pid,
    listen address, upstream, config and `Log: <path>`. A timeout prints
    `The new instance (pid <pid>) did not become ready in time (process is running)` (the parenthesis
    says `process state unknown` when liveness cannot be determined) and the reason is usually in

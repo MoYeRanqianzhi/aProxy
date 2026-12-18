@@ -64,6 +64,9 @@ pub struct InstanceStatus {
     /// 每个配置条目的协商与熔断状态，配置顺序不变；早期实例没有这个字段。
     #[serde(default)]
     pub formats: Vec<serde_json::Value>,
+    /// 只报告启动交接的身份与来源，不公开命令参数、插件环境或原始应答。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<serde_json::Value>,
     /// 实例支持的 op。调用较新的、有副作用的 op 之前先查这里
     pub ops: Vec<String>,
     /// 实例认得的 op 参数，名字是 `<op>.<参数>`，例如 `shutdown.keep_restore`。依赖某个

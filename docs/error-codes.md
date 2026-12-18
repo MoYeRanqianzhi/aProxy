@@ -113,6 +113,7 @@ Problems found in config.toml and settings.json. Each diagnostic is an object wi
 | `forward_default_unguarded` | warning | The default delivery is forward while the chain has a decide program or an optional request program: when they are unavailable, requests are not retried. | — |
 | `forward_response_buffered` | info | The default delivery is forward and the chain has a response program; that layer gathers each response, so those responses are not streamed. Declare stream instead where the program supports it. | `format` (string) |
 | `settings_schema_too_new` | error | settings.json has a schema newer than this version understands. | — |
+| `plugin_failed` | varies | A plugin did not complete the startup handoff. | `plugin` (string), `kind` (string) |
 | `format_handshake_failed` | varies | A format's handshake failed at startup. | `format` (string), `kind` (string) |
 | `format_stage_unsupported` | error | A format does not support a stage the config declares for it. | `format` (string), `stages` (string list) |
 | `file_permissions_too_open` | warning | Other users can access the aProxy home or a configuration file. | — |

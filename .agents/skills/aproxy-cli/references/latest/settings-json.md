@@ -17,6 +17,16 @@ This reference is split by topic into the files below (paths relative to this fi
 | [settings-json/instances.md](settings-json/instances.md) | `aliases`, `default_config`, `config_dirs` and the global `defaults` for config.toml. | [aliases](settings-json/instances.md#aliases) · [default_config](settings-json/instances.md#default_config) · [config_dirs](settings-json/instances.md#config_dirs) · [defaults: global defaults for config.toml](settings-json/instances.md#defaults-global-defaults-for-configtoml) · [Credentials in defaults follow their target](settings-json/instances.md#credentials-in-defaults-follow-their-target) |
 | [settings-json/runtime.md](settings-json/runtime.md) | `logs.rotate_mb`, `instances.idle_threshold_secs`, the watchdog, update settings and `ui`. | [logs.rotate_mb](settings-json/runtime.md#logsrotate_mb) · [instances.idle_threshold_secs](settings-json/runtime.md#instancesidle_threshold_secs) · [watchdog](settings-json/runtime.md#watchdog) · [Watchdog tuning](settings-json/runtime.md#watchdog-tuning) · [update.download_chain](settings-json/runtime.md#updatedownload_chain) · [update.download_proxy](settings-json/runtime.md#updatedownload_proxy) · [update.skill_auto_update](settings-json/runtime.md#updateskill_auto_update) · [update.agent_skills](settings-json/runtime.md#updateagent_skills) · [ui](settings-json/runtime.md#ui) |
 
+## Startup plugins
+
+Check `aproxy plugin --help` for support. Top-level `plugins` runs before the local `[[plugin]]`
+entries of **every** configuration in this home, including future configurations. These are not
+`defaults`. `plugin_skip_checks` exempts named entries from the inline shell command check across
+the home, including later replacements with the same name. It does not skip configuration or
+protocol checks. Manage individual exceptions under Settings → Startup plugin exceptions. Prefer
+an explicit script file and do not add an exception without the user's agreement. See
+[Startup plugins](config-toml/plugins.md) before checking or starting a config.
+
 ## File shape
 
 Keys are grouped by subject. The sample below writes out the built-in defaults, so a file that
@@ -29,6 +39,8 @@ contains it behaves exactly like no file at all:
   "default_config": null,
   "aliases": {},
   "config_dirs": [],
+  "plugins": [],
+  "plugin_skip_checks": [],
   "defaults": {},
   "watchdog": {
     "enabled": true,
@@ -66,6 +78,8 @@ means running instances keep the old value until `aproxy restart PORT|ALIAS`.
 | `aliases` | object, name to path | `{}` | next command |
 | `default_config` | string or `null` | `null` | next command |
 | `config_dirs` | array of paths | `[]` | next `find` / `doctor` |
+| `plugins` | array of startup plugin objects | `[]` | next instance start or dry run |
+| `plugin_skip_checks` | array of plugin names | `[]` | next check or start |
 | `defaults` | object of config.toml keys | `{}` | instance start |
 | `watchdog.enabled` | boolean | `true` | next watchdog scan (a running watchdog exits) |
 | `watchdog.heartbeat_secs` | integer | `30` | watchdog start |

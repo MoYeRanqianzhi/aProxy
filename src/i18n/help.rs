@@ -162,6 +162,10 @@ message!(skill_install(), en: "Install the skills for the running version. The u
 
 message!(skill_proxy(), en: "Proxy URL for this download only; overrides the download proxy in settings", zh: "仅本次下载使用的代理 URL，优先于设置中的下载代理");
 
+message!(plugin(), en: "Manage third-party commands registered by startup plugins", zh: "管理启动插件注册的第三方命令");
+message!(plugin_list(), en: "List registered commands without running them", zh: "列出已注册的命令，不运行插件");
+message!(plugin_register(), en: "Register a command for this home. Arguments after -- precede user arguments", zh: "为当前 home 注册命令。-- 后的参数将放在用户参数之前");
+message!(plugin_unregister(), en: "Remove a command registration, leaving plugin data and configuration intact", zh: "注销命令，保留插件数据和配置");
 message!(skill_list(), en: "List installed skills, versions, locations and files", zh: "列出已安装的 skill、版本、位置和文件");
 
 message!(skill_show(), en: "Read and verify a file from the manifest. Defaults to SKILL.md", zh: "读取并核对清单中的文件，默认读取 SKILL.md");
@@ -202,7 +206,10 @@ message!(settings_unset(), en: "Remove a key and return to the built-in default.
 
 message!(config_file(), en: "Configuration alias or path to inspect or edit. Defaults to default_config in settings.json, otherwise ~/.aproxy/config.toml", zh: "要查看或修改的配置文件：别名或路径。不写时用默认配置文件（settings.json 的 default_config，否则 ~/.aproxy/config.toml）");
 
-message!(config_check(), en: "Check syntax and startup configuration after applying defaults. Exit 3 on configuration errors. Does not bind a port, start programs or contact the upstream", zh: "检查语法和合并默认值后的启动配置。配置错误时以 3 退出。不绑定端口、不启动程序、不连接上游");
+message!(config_check(), en: "Check startup configuration and dry-run declared plugins. Does not bind a port or send requests", zh: "检查启动配置并试运行已声明的插件。不绑定端口，不发送请求");
+message!(check_formats(), en: "Also start each format for a handshake only", zh: "另外拉起每个 format，只做握手");
+message!(live_chain(), en: "Show the live plugin handoff and format stage order for one target or all running instances, without executing programs", zh: "显示指定或全部运行中实例的插件交接与 Format 阶段顺序，不重新执行程序");
+message!(preview(), en: "Run plugins in dry-run mode and show their merged configuration without starting an instance", zh: "试运行插件并显示叠加后的配置，不启动实例");
 
 message!(config_show(), en: "Print the values in the file. Credentials are shown as placeholders. Invalid files are shown with diagnostics and exit code 3", zh: "打印配置文件里写了的值。密钥显示成占位，不给明文。文件有错误时照样显示，附上诊断，退出码 3");
 

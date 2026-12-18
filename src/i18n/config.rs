@@ -16,6 +16,8 @@ message!(warning(issue: &str), en: "Warning: {issue}", zh: "警告: {issue}");
 
 message!(checked(), en: "Static configuration checks passed. Port availability, external programs and upstream connectivity were not tested.", zh: "配置静态检查通过。未测试端口是否可用、外部程序或上游连通性。");
 
+message!(programs_checked(plugins: usize, formats: usize), en: "Configuration checks passed. Plugin dry runs: {plugins}; format handshakes: {formats}. Port availability and upstream connectivity were not tested.", zh: "配置检查通过。插件试运行 {plugins} 个，format 握手 {formats} 个。未测试端口是否可用或上游连通性。");
+
 message!(invalid(), en: "This configuration has errors and cannot start an instance:", zh: "这份配置有错误，现在不能用来启动:");
 
 message!(base_url(), en: "base_url is empty. Set it with:", zh: "提示: base_url 为空，请设置:");

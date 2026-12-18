@@ -46,6 +46,7 @@ const CONFIG_KEYS: &[&str] = &[
     "retry.rules",
     "history.body_budget_mb",
     "format",
+    "plugin",
 ];
 const SETTINGS_KEYS: &[&str] = &[
     "schema",
@@ -53,6 +54,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "aliases",
     "default_config",
     "config_dirs",
+    "plugins",
     "defaults",
     "watchdog.heartbeat_secs",
     "watchdog.stale_after_cycles",
@@ -67,6 +69,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "ui",
 ];
 const RULE_KEYS: &[&str] = &["path", "status", "body", "max_attempts"];
+const PLUGIN_KEYS: &[&str] = &["name", "command", "args", "env", "timeout_secs"];
 const FORMAT_KEYS: &[&str] = &[
     "name",
     "command",
@@ -173,6 +176,8 @@ fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
                 .into_iter()
                 .filter_map(|(name, v)| {
                     if (k == "format" && !FORMAT_KEYS.contains(&name.as_str()))
+                        || (matches!(k, "plugin" | "plugins")
+                            && !PLUGIN_KEYS.contains(&name.as_str()))
                         || (k == "retry.rules" && !RULE_KEYS.contains(&name.as_str()))
                         || (k == "update.download_chain" && name != "url")
                     {
@@ -203,7 +208,7 @@ fn cell(k: &str, v: &Value, s: &Secrets) -> Cell {
                         name: match k {
                             "extra_headers" | "override_headers" => Projection::new(s).name(name),
                             // 固定列名是编辑地址，不是文件里可任取的名字。
-                            "format" | "retry.rules" => name.clone(),
+                            "format" | "plugin" | "plugins" | "retry.rules" => name.clone(),
                             _ => s.replace(name),
                         },
                         value,
@@ -284,6 +289,17 @@ fn source(s: &config::resolve::Source) -> Source {
         S::Settings => Source::Settings,
     }
 }
+/// 全局插件是追加而非继承。行下标、版本和原始值必须始终指向同一份本地数组，
+/// 不能把 settings 的插件带回实例文件或让它们占用本地条目的下标。
+fn editable_doc(resolved: &config::Resolved, raw: Option<&Value>) -> Value {
+    let mut doc = config::view::effective_value(resolved, raw);
+    doc["plugin"] = raw
+        .and_then(|v| v.get("plugin"))
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    doc
+}
+
 fn fields(
     host: &DesktopHome,
     path: &Path,
@@ -297,11 +313,15 @@ fn fields(
         result.push(ConfigField {
             key: k.into(),
             value: cell(k, v, s),
-            source: res.sources.get(k).map(source),
+            source: if k == "plugin" && !matches!(res.sources.get(k), Some(config::Source::Toml)) {
+                Some(Source::Default)
+            } else {
+                res.sources.get(k).map(source)
+            },
             header: None,
             // 头表按成员改，不把整张脱敏后的表写回去。其余实例选项都可在窗口修改。
             editable: !matches!(k, "extra_headers" | "override_headers"),
-            revision: (matches!(k, "retry.rules" | "format") && v.is_array())
+            revision: (matches!(k, "retry.rules" | "format" | "plugin") && v.is_array())
                 .then(|| rows::revision(host, path, k, res, v)),
         });
         if let Some(table) = match k {
@@ -565,7 +585,7 @@ impl ConfigOps for DesktopHome {
             let valid = text
                 .as_deref()
                 .is_none_or(|t| !config::file::parse(t, &path).1.iter().any(|d| d.is_error()));
-            let doc = config::view::effective_value(&resolved, raw.as_ref());
+            let doc = editable_doc(&resolved, raw.as_ref());
             Ok(ConfigView {
                 file_token,
                 file: if valid {
@@ -680,6 +700,12 @@ impl ConfigOps for DesktopHome {
             let s = l.secrets(None);
             Ok(SettingsView {
                 watchdog_enabled: l.settings.watchdog,
+                plugin_skip_checks: l
+                    .settings
+                    .plugin_skip_checks
+                    .iter()
+                    .map(|name| s.replace(name))
+                    .collect(),
                 read_only: SETTINGS_KEYS
                     .iter()
                     .map(|k| Setting {
@@ -706,6 +732,50 @@ impl ConfigOps for DesktopHome {
             })
             .await
             .map_err(|_| Fault::DesktopUnavailable {})?
+        })
+    }
+    fn set_plugin_check(&self, name: String, skip: bool) -> Task<'_, Vec<String>> {
+        Box::pin(async move {
+            if !config::file::valid_plugin_name(&name) {
+                return Err(Fault::DesktopBadInput {});
+            }
+            let home = self.home.clone();
+            tokio::task::spawn_blocking(move || {
+                // 多个窗口和 CLI 共用名单。拿到写锁后只改指定名字，不能用窗口上次看到的
+                // 整张表覆盖刚加的例外，也不能把解析失败时得到的部分名单落盘。
+                edit::rewrite_locked(
+                    &settings::settings_path_in(&home),
+                    &home,
+                    true,
+                    || {},
+                    |old, file| {
+                        let (settings, diagnostics) =
+                            settings::file::parse(old.unwrap_or("{}"), file);
+                        if diagnostics.iter().any(|d| d.is_error()) {
+                            return Err(EditError::Invalid(diagnostics));
+                        }
+                        let mut names = settings.plugin_skip_checks;
+                        if names.contains(&name) == skip {
+                            return Ok(old.unwrap_or_default().to_owned());
+                        }
+                        if skip {
+                            names.push(name.clone());
+                        } else {
+                            names.retain(|n| n != &name);
+                        }
+                        let change = if names.is_empty() {
+                            settings::edit::Change::unset("plugin_skip_checks")
+                        } else {
+                            settings::edit::Change::set("plugin_skip_checks", names)
+                        };
+                        settings::edit::apply_to_text(old, file, &[change])
+                    },
+                )
+                .map_err(|e| FormError::from(e).0)
+            })
+            .await
+            .map_err(|_| Fault::DesktopUnavailable {})??;
+            Ok(self.read_settings().await?.plugin_skip_checks)
         })
     }
 }

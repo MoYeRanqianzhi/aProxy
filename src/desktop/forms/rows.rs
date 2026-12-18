@@ -44,6 +44,7 @@ pub(super) fn validation_issues(ds: &[aproxy_ipc::diag::Diagnostic]) -> Vec<supe
         };
         let columns = match list {
             "format" => FORMAT_KEYS,
+            "plugin" => super::PLUGIN_KEYS,
             "retry.rules" => RULE_KEYS,
             _ => continue,
         };
@@ -73,7 +74,7 @@ pub(super) fn apply(
 ) -> R<ArrayOfTables> {
     let resolved = layers.resolve(path, old);
     let file = old.and_then(config::view::file_value);
-    let doc = config::view::effective_value(&resolved, file.as_ref());
+    let doc = super::editable_doc(&resolved, file.as_ref());
     let value = at(&doc, key);
     if revision(host, path, key, &resolved, value) != expected {
         return Err(Fault::DesktopChanged {});
@@ -101,10 +102,10 @@ pub(super) fn apply(
         .first()
         .and_then(Option::as_ref)
         .and_then(Table::position);
-    let columns = if key == "format" {
-        FORMAT_KEYS
-    } else {
-        RULE_KEYS
+    let columns = match key {
+        "format" => FORMAT_KEYS,
+        "plugin" => super::PLUGIN_KEYS,
+        _ => RULE_KEYS,
     };
     let mut result = ArrayOfTables::new();
     for patch in rows {

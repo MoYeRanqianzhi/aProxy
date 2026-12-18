@@ -10,6 +10,7 @@ export const PROGRAM_LIMITS = {
 };
 export const marked = (s: string) => s.includes('***') || s.includes('<secret>') || s.includes('<secret ');
 export const isUint = (s: string) => /^\d+$/.test(s) && Number.isSafeInteger(Number(s));
+export const validPluginName = (s: string) => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(s);
 
 /** 新填的参数也按 Rust 的 SECRET_ARG_FLAGS 遮住。null 是普通参数，空串是独立的密钥操作数，
  * 非空的旗标名表示 --key=value。扫描时不把操作数本身当成下一个旗标。 */
@@ -49,12 +50,14 @@ export function draftRow(key: RowsKey, item?: Cell, from?: number): DraftRow {
     return c?.kind === 'list' ? c.items : [];
   };
   const values: Record<string, string> = {};
-  const names = key === 'retry.rules' ? ['path', 'body', 'max_attempts'] : ['command', 'name', 'process', ...Object.keys(PROGRAM_LIMITS)];
+  const names = key === 'retry.rules' ? ['path', 'body', 'max_attempts']
+    : key === 'plugin' ? ['command', 'name', 'timeout_secs']
+    : ['command', 'name', 'process', ...Object.keys(PROGRAM_LIMITS)];
   for (const name of names) values[name] = plain(get(name));
   if (key === 'retry.rules') {
     values.status = get('status') ? list('status').map(plain).join(', ') || '[]' : '';
     if (!item) values.max_attempts = '0';
-  } else {
+  } else if (key === 'format') {
     const required = get('required');
     values.required = required?.kind === 'bool' ? String(required.value) : '';
   }
@@ -83,7 +86,11 @@ export function rowError(key: RowsKey, row: DraftRow, before?: DraftRow): Messag
     return;
   }
   if (!v.command.trim()) return 'cfg.err.command';
-  if (!row.stages.length) return 'cfg.err.stages';
+  if (key === 'format' && !row.stages.length) return 'cfg.err.stages';
+  if (key === 'plugin') {
+    if (!validPluginName(v.name)) return 'cfg.err.pluginName';
+    if (v.timeout_secs && (!isUint(v.timeout_secs) || Number(v.timeout_secs) < 1)) return 'cfg.err.pluginTimeout';
+  }
   if (Object.keys(PROGRAM_LIMITS).some((k) => v[k] && v[k] !== before?.values[k] && !isUint(v[k]))) return 'cfg.err.int';
   if (row.args.some((a) => marked(a.value) && (a.from === undefined || a.value !== before?.args[a.from].value))) return 'cfg.err.marked';
   const flags = argumentFlags(row.args.map((a) => a.flag ? `${a.flag}=${a.value}` : a.value));

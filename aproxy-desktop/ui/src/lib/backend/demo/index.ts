@@ -29,6 +29,7 @@ import type {
   UpdateInfo,
 } from '../contract';
 import type { EventHandler, Link } from '../link';
+import { validPluginName } from '../../configRows';
 import type { Instance } from '../../types';
 import type { BackendEvent } from '../types';
 import { Engine } from '../mock/engine';
@@ -256,6 +257,7 @@ async function bringUp(inst: Instance, reason: 'start' | 'restore'): Promise<Run
 // ---------------------------------------------------------------------------
 
 let watchdogEnabled = true;
+const pluginSkipChecks = new Set<string>();
 let registration: Registration = { enabled: false, issue: null };
 // 截图用的窗口（APROXY_DESKTOP_DEMO）预设了语言与深浅色，见 ../index.ts
 let preferences: Preferences = {
@@ -500,6 +502,7 @@ const handlers: Handlers = {
   read_settings: () =>
     later({
       watchdogEnabled,
+      pluginSkipChecks: [...pluginSkipChecks],
       readOnly: [
         { key: 'update.channel', value: { kind: 'text', text: 'stable' } },
         { key: 'update.download_chain', value: { kind: 'list', items: [{ kind: 'text', text: 'github' }, { kind: 'text', text: 'npm' }] } },
@@ -511,6 +514,14 @@ const handlers: Handlers = {
     watchdogEnabled = enabled;
     notify({ type: 'settings-changed' });
     return later(watchdogEnabled, 150);
+  },
+
+  async set_plugin_check({ name, skip }) {
+    if (!validPluginName(name)) throw fault('desktop_bad_input', {});
+    if (skip) pluginSkipChecks.add(name);
+    else pluginSkipChecks.delete(name);
+    notify({ type: 'settings-changed' });
+    return later([...pluginSkipChecks], 150);
   },
 
   read_desktop_state: () =>

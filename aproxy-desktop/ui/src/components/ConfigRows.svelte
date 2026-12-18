@@ -27,9 +27,10 @@
     {@const v = row.values}
     {@const flags = argumentFlags(row.args.map((a) => a.flag ? `${a.flag}=${a.value}` : a.value))}
     {@const error = rowError(kind, row, row.from === undefined ? undefined : before[row.from])}
-    <section class="entry" aria-label={t(kind === 'format' ? 'cfg.program' : 'cfg.rule', { n: i + 1 })}>
+    {@const title = t(kind === 'plugin' ? 'cfg.plugin' : kind === 'format' ? 'cfg.program' : 'cfg.rule', { n: i + 1 })}
+    <section class="entry" aria-label={title}>
       <div class="line">
-        <strong>{t(kind === 'format' ? 'cfg.program' : 'cfg.rule', { n: i + 1 })}</strong>
+        <strong>{title}</strong>
         {@render controls(rows, i)}
       </div>
       {#if kind === 'retry.rules'}
@@ -41,8 +42,11 @@
         </div>
       {:else}
         <div class="grid">
-          <label>{t('cfg.command')}<input class="input mono" spellcheck="false" placeholder="aproxy-format" bind:value={v.command} /></label>
-          <label>{t('cfg.programName')}<input class="input mono" spellcheck="false" placeholder={t('cfg.autoName')} bind:value={v.name} /></label>
+          <label>{t('cfg.command')}<input class="input mono" spellcheck="false" placeholder={kind === 'plugin' ? 'aproxy-tui' : 'aproxy-format'} bind:value={v.command} /></label>
+          <label>{t('cfg.programName')}<input class="input mono" spellcheck="false" placeholder={kind === 'plugin' ? 'aproxy-tui' : t('cfg.autoName')} bind:value={v.name} /></label>
+          {#if kind === 'plugin'}
+            <label><code class="mono">timeout_secs</code><input class="input mono" inputmode="numeric" placeholder={t('cfg.defaultValue', { value: 10 })} bind:value={v.timeout_secs} /></label>
+          {:else}
           <div class="choice">
             {t('cfg.process')}
             <Dropdown label={t('cfg.process')} bind:value={v.process} options={[{ value: '', label: t('cfg.defaultValue', { value: 'spawn' }) }, { value: 'spawn', label: 'spawn' }, { value: 'persistent', label: 'persistent' }]} />
@@ -51,13 +55,16 @@
             {t('cfg.required')}
             <Dropdown label={t('cfg.required')} bind:value={v.required} options={[{ value: '', label: t('cfg.defaultValue', { value: t('cfg.yes') }) }, { value: 'true', label: t('cfg.yes') }, { value: 'false', label: t('cfg.no') }]} />
           </div>
+          {/if}
         </div>
+        {#if kind === 'format'}
         <div class="stages" role="group" aria-label={t('cfg.stages')}>
           <span>{t('cfg.stages')}</span>
           {#each STAGES as stage (stage)}
             <button class="btn sm mono" class:selected={row.stages.includes(stage)} aria-pressed={row.stages.includes(stage)} onclick={() => (row.stages = row.stages.includes(stage) ? row.stages.filter((s) => s !== stage) : [...row.stages, stage])}>{stage}</button>
           {/each}
         </div>
+        {/if}
         <!-- 参数是字符串数组，不经过 shell，空格、引号和空参数都有意义。 -->
         {#each row.args as arg, j (arg)}
           <div class="line">
@@ -77,6 +84,7 @@
           <button class="btn sm" onclick={() => row.args.push({ value: '', hidden: false })}><Icon name="plus" size={13} />{t('cfg.addArg')}</button>
           <button class="btn sm" onclick={() => row.env.push({ name: '', value: '', existing: false })}><Icon name="plus" size={13} />{t('cfg.addEnv')}</button>
         </div>
+        {#if kind === 'format'}
         <details>
           <summary>{t('cfg.limits')}</summary>
           <div class="grid">
@@ -85,12 +93,13 @@
             {/each}
           </div>
         </details>
+        {/if}
       {/if}
       {#if error}<span class="error" role="alert"><Icon name="alert" size={14} />{t(error)}</span>{/if}
     </section>
   {/each}
-  {#if !rows.length}<span class="empty">{t(kind === 'format' ? 'cfg.noPrograms' : 'cfg.noRules')}</span>{/if}
-  <button class="btn sm" onclick={() => rows.push(draftRow(kind))}><Icon name="plus" size={14} />{t(kind === 'format' ? 'cfg.addProgram' : 'cfg.addRule')}</button>
+  {#if !rows.length}<span class="empty">{t(kind === 'plugin' ? 'cfg.noPlugins' : kind === 'format' ? 'cfg.noPrograms' : 'cfg.noRules')}</span>{/if}
+  <button class="btn sm" onclick={() => rows.push(draftRow(kind))}><Icon name="plus" size={14} />{t(kind === 'plugin' ? 'cfg.addPlugin' : kind === 'format' ? 'cfg.addProgram' : 'cfg.addRule')}</button>
 </div>
 
 <style>

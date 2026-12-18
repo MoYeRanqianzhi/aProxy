@@ -3,7 +3,7 @@
 
 // aProxy npm 入口转发器（esbuild/rollup 同款多平台包模式）。
 //
-// 原理：npm 主包（@meowo/aproxy / @meowo/aproxy-format）只含这个 JS 脚本；
+// 原理：npm 主包用这个 JS 脚本作为入口；
 // 真正的二进制在各平台子包里（optionalDependencies），npm install 时按
 // os/cpu/libc 字段自动只装当前平台的那一个——全程 registry 内分发，无二次
 // 网络下载。本脚本运行时解析出平台子包内的二进制路径，spawn 并透传参数/
@@ -11,14 +11,14 @@
 //
 // 包名自检测：wrapper 由主包 package.json 推导子包前缀（name 加 -）与二进制名（bin 的命令名）
 // ——@meowo/aproxy → 子包 @meowo/aproxy-*、二进制 aproxy；@meowo/aproxy-headless →
-// 子包 @meowo/aproxy-headless-*、二进制同样是 aproxy；@meowo/aproxy-format 同理。一份脚本
-// 三组通用，改包名时无需同步此处。
+// 子包 @meowo/aproxy-headless-*、二进制同样是 aproxy；aproxy-format 和 aproxy-tui
+// 则使用各自的同名二进制。各组通用，改包名时无需同步此处。
 
 const { spawnSync } = require('child_process');
 const path = require('path');
 
 const PKG = require('../package.json');
-const SELF_NAME = Object.keys(PKG.bin)[0]; // aproxy | aproxy-format
+const SELF_NAME = Object.keys(PKG.bin)[0]; // aproxy | aproxy-format | aproxy-tui
 const PKG_PREFIX = PKG.name + '-';
 // 带桌面界面的那一组：Linux 上它的 gnu 二进制动态链接 GTK 与 WebKitGTK
 const DESKTOP_GROUP = PKG.name === '@meowo/aproxy';

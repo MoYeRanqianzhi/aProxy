@@ -1,6 +1,6 @@
 ---
 name: aproxy-cli
-description: Operate and configure aProxy, the local API proxy that retries failed LLM API requests indefinitely so agent workflows keep running. Covers every aproxy command (start, status, stop, restart, logs, restore, alias, find, doctor, config, settings, skill, desktop, install/upgrade, install --force for a broken install, migrate from 0.1.x), the config.toml and settings.json fields, runtime behavior (retries, keepalive heartbeats, instances, logs, watchdog), connecting agent clients such as Claude Code and Codex, and troubleshooting. Use this skill whenever the user wants to run, configure, connect, upgrade or diagnose aproxy, or route an agent client through a local retrying proxy, even without asking for docs, e.g. "point Claude Code at aproxy", "add a second instance on port 12346", "why is the port still in use after stop", "move my 0.1 config". [[format]] entries are configured here; writing a format program belongs to aproxy-format, and judging whether a format, theme or extension is safe to aproxy-audit-*.
+description: Operate and configure aProxy, the local API proxy that retries failed LLM API requests indefinitely so agent workflows keep running. Covers aproxy commands (start, status, stop, restart, logs, restore, alias, find, doctor, config, settings, plugin, skill, desktop, install/upgrade, install --force, migrate from 0.1.x), config.toml and settings.json, startup plugins ([[plugin]], aproxy-tui), retries, keepalive heartbeats, instances, logs, watchdog, connecting agent clients and troubleshooting. Use whenever the user wants to run, configure, connect, upgrade or diagnose aproxy, or route a client through a local retrying proxy, e.g. "point Claude Code at aproxy", "add a second instance on port 12346", "why is the port still in use after stop", "move my 0.1 config". Configure [[format]] entries here; writing a format program belongs to aproxy-format, and judging whether a format, theme or extension is safe to aproxy-audit-*.
 ---
 
 # aProxy
@@ -132,10 +132,16 @@ Every other client, the reasoning behind the timeouts, and how to verify the set
   run (`settings`, `doctor`, `status`, `stop`, `install`, `skill`, `migrate`, `desktop`); how each
   behaves is in [settings-json/editing.md](references/latest/settings-json/editing.md), "When
   settings.json is invalid".
-- Precedence, highest first: `start` flags (this run only, never saved), config.toml, the `defaults`
-  section of settings.json (any config.toml key except `listen_addr`, `log_file` and `format`),
+- Precedence, highest first: startup plugin replies (last wins), `start` flags (kept in the launch
+  spec, not the file), config.toml, the `defaults` section of settings.json (any config.toml key
+  except `listen_addr`, `log_file`, `format` and `plugin`),
   built-in defaults. Credentials in `defaults` are inherited only by instances whose `base_url` (or
   `proxy`) points at the same target as the default's.
+- **Inspect unfamiliar configs without running code.** Use `aproxy config show --effective` or
+  `aproxy config show --chain programs`. With `[[plugin]]` or global `plugins`, `config check` and
+  `config show --preview` **execute native programs**, even in dry-run mode. A registered command
+  such as `aproxy tui` also runs third-party code, including with `--help`. Check the registration
+  and the executable first. See [Startup plugins](references/latest/config-toml/plugins.md).
 - Apply an edit with `aproxy restart PORT|ALIAS`. It parses and validates the edited config, and
   checks that a changed listen address can be bound, before it stops anything, so a bad edit is
   reported while the old instance keeps serving. `aproxy doctor` is the wider check: aliased

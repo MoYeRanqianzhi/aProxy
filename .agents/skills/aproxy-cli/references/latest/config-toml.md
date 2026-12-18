@@ -17,6 +17,7 @@ This reference is split by topic into the files below (paths relative to this fi
 | [config-toml/retry-and-keepalive.md](config-toml/retry-and-keepalive.md) | `keepalive`, `retry` rules and `delivery`. | [keepalive](config-toml/retry-and-keepalive.md#keepalive) · [retry](config-toml/retry-and-keepalive.md#retry) · [delivery](config-toml/retry-and-keepalive.md#delivery) |
 | [config-toml/storage-and-access.md](config-toml/storage-and-access.md) | `disk_cache`, `allowed_hosts` / `allowed_origins`, `log_file`, `history`. | [disk_cache](config-toml/storage-and-access.md#disk_cache) · [allowed_hosts / allowed_origins](config-toml/storage-and-access.md#allowed_hosts--allowed_origins) · [log_file](config-toml/storage-and-access.md#log_file) · [history](config-toml/storage-and-access.md#history) |
 | [config-toml/format.md](config-toml/format.md) | Configuring `[[format]]` entries on the aProxy side. | [format](config-toml/format.md#format) |
+| [config-toml/plugins.md](config-toml/plugins.md) | Startup plugins and their home-wide commands. | [Scope and precedence](config-toml/plugins.md#scope-and-precedence) · [aproxy-tui](config-toml/plugins.md#aproxy-tui) |
 | [config-toml/checks.md](config-toml/checks.md) | What `start` validates and how values are normalized. | [Checks at start](config-toml/checks.md#checks-at-start) · [Normalization](config-toml/checks.md#normalization) |
 
 ## Field summary
@@ -27,7 +28,7 @@ nesting in the `defaults` section of settings.json, whose built-in value is show
 
 | Field | Type | Default | 0 / empty means |
 |---|---|---|---|
-| `base_url` | string | none, required (may come from settings.json `defaults.base_url`) | start fails |
+| `base_url` | string | none, required after defaults, flags and any plugin replies | start fails if still absent |
 | `listen_addr` | string `host:port` | `"127.0.0.1:12345"` | port 0: the OS picks one |
 | `api_key` | string | settings.json (`defaults.api_key`), unset | blank = unset |
 | `extra_headers` | table of strings | `{}` | |
@@ -52,3 +53,4 @@ nesting in the `defaults` section of settings.json, whose built-in value is show
 | `allowed_origins` | array of strings | settings.json (`defaults.allowed_origins`), `[]` | empty = built-in policy; `["*"]` = check off |
 | `log_file` | string (path) | unset: random name in `<APROXY_HOME>/logs/` | |
 | `[[format]]` | array of tables | `[]` | no format program |
+| `[[plugin]]` | array of tables | `[]` | no local entries; global `plugins` still run |

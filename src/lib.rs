@@ -11,6 +11,7 @@ pub mod install;
 /// 显式迁移旧的配置文件，不影响普通读者的严格解析。
 pub mod migrate;
 pub mod ops;
+pub mod plugin;
 pub mod process;
 pub mod proxy;
 pub mod retry;

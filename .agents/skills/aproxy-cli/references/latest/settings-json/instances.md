@@ -51,8 +51,8 @@ again is harmless. `~` is expanded. A listed directory that does not exist is a 
 
 `defaults` holds config.toml keys under their config.toml names and nesting, written as JSON: an
 object for a TOML table, an array for an array, an array of objects for an array of tables. Every
-instance that does not set the key in its own config.toml takes this value. A key written in
-config.toml always wins; the full precedence is in config-toml.md, "Precedence". A running instance
+instance can inherit this value. A key written in config.toml wins over `defaults`, but launch flags
+and plugin replies can override it; see config-toml.md, "Precedence". A running instance
 keeps the values it loaded until it restarts.
 
 ```json
@@ -72,9 +72,9 @@ keeps the values it loaded until it restarts.
 }
 ```
 
-- **Three keys cannot have a global default:** `listen_addr`, `log_file` and `format`. They belong
-  to one instance, so two instances cannot share them; set them in that instance's config.toml. A
-  value for them here is `config_unknown_key`.
+- **Keep `listen_addr`, `log_file`, `format` and `plugin` out of `defaults`.** Set them in the
+  instance's config.toml. To declare a startup plugin for every configuration use the separate
+  [top-level `plugins` array](../settings-json.md#startup-plugins).
 - **Values are checked exactly like config.toml.** An invalid URL, regex, trigger or type is an error
   pointing at `defaults.<key>` in settings.json, and every instance that inherits it refuses to
   start. A default that is wrong therefore stops instances that were fine before; check a new global

@@ -40,7 +40,7 @@
   /** 密钥：只知道设没设。只能换成新值或者删掉，看不到原值 */
   const SECRET_KEYS: TextKey[] = ['api_key', 'proxy_username', 'proxy_password'];
   const NUMBER_KEYS: (SecondsKey | SizeKey)[] = ['timeouts.connect_secs', 'timeouts.first_byte_secs', 'timeouts.read_idle_secs', 'keepalive.interval_secs', 'retry.max_backoff_secs', 'history.body_budget_mb', 'max_request_mb', 'max_response_mb'];
-  const ROWS: RowsKey[] = ['retry.rules', 'format'];
+  const ROWS: RowsKey[] = ['retry.rules', 'format', 'plugin'];
   const TABLES: HeaderTable[] = ['extra_headers', 'override_headers'];
   type Mode = Exclude<Trigger, 'unknown'>;
 
@@ -48,15 +48,16 @@
   const isSecret = (k: string): k is TextKey => (SECRET_KEYS as string[]).includes(k);
   const isNumber = (k: string): k is SecondsKey | SizeKey => (NUMBER_KEYS as string[]).includes(k);
   const isList = (k: string): k is ListKey => k === 'allowed_hosts' || k === 'allowed_origins';
-  const isRows = (k: string): k is RowsKey => k === 'retry.rules' || k === 'format';
+  const isRows = (k: string): k is RowsKey => ROWS.some((key) => key === k);
   const canReset = (k: string): k is RowsKey | ListKey | 'delivery' | 'disk_cache' | 'keepalive.trigger' => isRows(k) || isList(k) || k === 'delivery' || k === 'disk_cache' || k === 'keepalive.trigger';
 
   /** 优先级、投递方式和退避放在一起；Format 单独成组，方便直接跳到链头。 */
-  const GROUPS: { id: 'upstream' | 'network' | 'timeouts' | 'keepalive' | 'retry' | 'format' | 'other'; icon: IconName; keys: string[] | null }[] = [
+  const GROUPS: { id: 'upstream' | 'network' | 'timeouts' | 'keepalive' | 'retry' | 'format' | 'plugin' | 'other'; icon: IconName; keys: string[] | null }[] = [
     { id: 'upstream', icon: 'globe', keys: ['base_url', 'api_key', 'extra_headers', 'override_headers'] },
     { id: 'network', icon: 'server', keys: ['listen_addr', 'proxy', 'proxy_username', 'proxy_password', 'allowed_hosts', 'allowed_origins'] },
     { id: 'retry', icon: 'restart', keys: ['delivery', 'retry.max_backoff_secs', 'retry.rules'] },
     { id: 'format', icon: 'sliders', keys: ['format'] },
+    { id: 'plugin', icon: 'play', keys: ['plugin'] },
     { id: 'timeouts', icon: 'clock', keys: ['timeouts.connect_secs', 'timeouts.first_byte_secs', 'timeouts.read_idle_secs'] },
     { id: 'keepalive', icon: 'heart', keys: ['keepalive.interval_secs', 'keepalive.trigger', 'keepalive.heartbeat'] },
     { id: 'other', icon: 'file', keys: null },
@@ -182,7 +183,7 @@
   let delivery = $state<DeliveryMode>('retry');
   let disk = $state<'on' | 'off'>('on');
   let lists = $state<Record<ListKey, string>>({ allowed_hosts: '', allowed_origins: '' });
-  let rows = $state<Record<RowsKey, DraftRow[]>>({ 'retry.rules': [], format: [] });
+  let rows = $state<Record<RowsKey, DraftRow[]>>({ 'retry.rules': [], format: [], plugin: [] });
   // 相同的空列表有两种意图：明确不用任何规则，或删除本地覆盖。单独记录后一种。
   let inherit = $state<Record<string, boolean>>({});
 
@@ -200,7 +201,7 @@
   let rowId = 0;
 
   const field = (key: string): ConfigField | undefined => config?.fields.find((f) => f.key === key && !f.header);
-  const before = $derived({ 'retry.rules': readRows('retry.rules', field('retry.rules')), format: readRows('format', field('format')) });
+  const before = $derived({ 'retry.rules': readRows('retry.rules', field('retry.rules')), format: readRows('format', field('format')), plugin: readRows('plugin', field('plugin')) });
   const diskOf = (c: Cell | undefined) => c?.kind === 'bool' && !c.value ? 'off' : 'on';
 
   function fill(v: ConfigView) {
@@ -214,7 +215,7 @@
     delivery = plain(field('delivery')?.value) === 'forward' ? 'forward' : 'retry';
     disk = diskOf(field('disk_cache')?.value);
     lists = { allowed_hosts: listText(field('allowed_hosts')?.value), allowed_origins: listText(field('allowed_origins')?.value) };
-    rows = { 'retry.rules': readRows('retry.rules', field('retry.rules')), format: readRows('format', field('format')) };
+    rows = { 'retry.rules': readRows('retry.rules', field('retry.rules')), format: readRows('format', field('format')), plugin: readRows('plugin', field('plugin')) };
     headers = v.fields
       .filter((f) => f.header)
       .map((f) => ({ id: ++rowId, table: f.header!.table, existing: true, name: f.header!.name, value: '', removed: false }));

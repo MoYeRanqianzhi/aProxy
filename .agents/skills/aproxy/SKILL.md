@@ -1,6 +1,6 @@
 ---
 name: aproxy
-description: "Points to the aProxy skills installed with aProxy on this machine. Use whenever the user mentions aProxy or aproxy, a local proxy that retries failed LLM API requests, or wants to start, configure, connect, upgrade or troubleshoot it, write a format program for it, or check whether an aProxy format, theme or extension is safe. Read the full skill it points to before running any aproxy command."
+description: "Points to the aProxy skills installed with aProxy on this machine. Use whenever the user mentions aProxy or aproxy, a local proxy that retries failed LLM API requests, or wants to start, configure, connect, upgrade or troubleshoot it, write a format program for it, or check whether an aProxy format, startup plugin, theme or extension is safe. Read the full skill it points to before running any aproxy command."
 ---
 
 # aProxy skills
@@ -11,9 +11,10 @@ there. Read the one the task needs before running aproxy commands:
 
 | Task | Skill in `<home>/skills/` |
 |---|---|
-| Run, configure, connect, upgrade or troubleshoot aProxy | `aproxy-cli/SKILL.md` |
+| Run, configure, connect, upgrade or troubleshoot aProxy, including startup plugins | `aproxy-cli/SKILL.md` |
 | Write or configure a format program | `aproxy-format/SKILL.md` |
-| Judge whether a format program, theme or extension is safe | `aproxy-audit-format/`, `aproxy-audit-theme/`, `aproxy-audit-extension/` |
+| Judge whether a format program or native startup plugin is safe | `aproxy-audit-format/SKILL.md` |
+| Judge whether a theme or desktop extension is safe | `aproxy-audit-theme/`, `aproxy-audit-extension/` |
 | Report a new danger signal to the aProxy project | `aproxy-contribute-security/SKILL.md` |
 
 The home is `~/.aproxy` (`%USERPROFILE%\.aproxy` on Windows), or the absolute path in the environment variable `APROXY_HOME` when it is set. So by default the skills are in `~/.aproxy/skills/`.

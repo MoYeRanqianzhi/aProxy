@@ -24,6 +24,18 @@ pub struct FileReport {
 }
 
 impl FileReport {
+    fn plugin_issue(&mut self, name: &str, reason: &str, level: Level) {
+        self.push(
+            "plugin_failed",
+            level,
+            Some(name),
+            Reason::PluginProgram {
+                reason: reason.to_owned(),
+            },
+            json!({"plugin":name,"kind":reason}),
+        );
+    }
+
     /// 先登记检查对象，没有问题的文件也有一个空的诊断列表。
     fn new(file: String, kind: &'static str) -> Self {
         Self {
@@ -124,6 +136,26 @@ pub async fn run(settings_path: &Path) -> Report {
         &defaults,
     ));
     files.push(home_report(&home));
+    // 静态检查第三方命令，绝不运行它们；老版本留下的登记可能与新内置命令撞名。
+    use crate::plugin::registry;
+    let path = registry::path(&home);
+    if path.exists() {
+        let mut file = FileReport::new(path.display().to_string(), "plugin_commands");
+        let tree = crate::cli::command_tree();
+        match registry::read(&home) {
+            Err(_) => file.plugin_issue("registry", "registry_read", Level::Error),
+            Ok(commands) => {
+                for (name, entry) in commands {
+                    if !registry::available(&tree, &name) {
+                        file.plugin_issue("registry", "invalid_or_builtin_command", Level::Warning);
+                    } else if let Err(reason) = entry.validate() {
+                        file.plugin_issue(&name, reason, Level::Warning);
+                    }
+                }
+            }
+        }
+        files.push(file);
+    }
 
     let found = enumerate::enumerate_in(&home).await;
     for item in found.unreadable {
@@ -318,6 +350,16 @@ fn config_reports(home: &Path, settings: &Settings, defaults: &Defaults) -> Vec<
                 crate::migrate::Kind::Config.append_hint(&path, false, &mut file.diagnostics);
                 if !has_errors(&file.diagnostics) {
                     let cfg = resolved.config;
+                    for entry in &cfg.plugins {
+                        let skip = settings.plugin_skip_checks.contains(&entry.name);
+                        if let Err(e) = crate::plugin::program(entry, home, skip) {
+                            let reason =
+                                e.details["reason"].as_str().unwrap_or("program_not_found");
+                            file.plugin_issue(&entry.name, reason, Level::Error);
+                        } else if skip {
+                            file.plugin_issue(&entry.name, "check_skipped", Level::Info);
+                        }
+                    }
                     if cfg.forward_only_enabled() {
                         use config::file::Stage;
                         // required 的请求层不可用会直接终止请求，不会无声地改走直通。

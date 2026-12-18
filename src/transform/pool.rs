@@ -59,6 +59,9 @@ async fn worker_pipe(
     Ok((server, Stdio::from(client)))
 }
 
+mod control;
+mod generation;
+pub(crate) use generation::{FormatSlot, Formats};
 mod notify;
 /// 能逐请求改变的键在握手时逐项公布；未协商的键不会成为隐式配置入口。
 const OVERRIDES: [&str; 8] = [
@@ -100,7 +103,7 @@ async fn read_reply<R: tokio::io::AsyncBufRead + Unpin>(
             return Ok(line);
         }
         if visible.len() == remaining {
-            return Err(Fault::Invalid);
+            return Err(Fault::TooLarge);
         }
         let n = visible.len();
         line.extend_from_slice(visible);
@@ -225,12 +228,16 @@ pub(crate) enum Fault {
     Spawn,
     /// 管道写入或读取失败。
     Io,
+    /// 本地准备或读取输入帧失败，不是程序故障，不进入熔断器。
+    LocalIo,
     /// 对方提前关闭 stdout。
     Died,
     /// 从开始写出起，往返没有按时完成。
     Timeout,
     /// 版本、帧边界或序号不相符。
     Protocol,
+    /// 换行不在当前阶段的字节预算内；业务面仍归类为 invalid_output。
+    TooLarge,
     /// 收到匹配的帧，但它的内容不合法。
     Invalid,
     /// 握手成功但程序未声明这些配置阶段。
@@ -244,10 +251,11 @@ impl Fault {
         match self {
             Self::Spawn => "spawn",
             Self::Io => "io",
+            Self::LocalIo => "local_io",
             Self::Died => "died",
             Self::Timeout => "timeout",
             Self::Protocol | Self::Stages(_) => "protocol",
-            Self::Invalid => "invalid_output",
+            Self::Invalid | Self::TooLarge => "invalid_output",
             Self::Open { .. } => "open",
         }
     }
@@ -256,24 +264,31 @@ impl Fault {
         matches!(self, Self::Spawn | Self::Io | Self::Died | Self::Timeout)
     }
 }
+impl Fault {
+    /// 终端可以重排已有的故障分类；快照和请求历史不读取终端语言。
+    pub(super) fn render(&self, lang: aproxy_ipc::i18n::Lang) -> &'static str {
+        match self {
+            Self::Open { .. } => super::fault_text::open(lang),
+            Self::Spawn => super::fault_text::spawn(lang),
+            Self::Io => super::fault_text::io(lang),
+            Self::LocalIo => super::fault_text::local_io(lang),
+            Self::Died => super::fault_text::died(lang),
+            Self::Timeout => super::fault_text::timeout(lang),
+            Self::Protocol => super::fault_text::protocol(lang),
+            Self::Invalid | Self::TooLarge => super::fault_text::invalid(lang),
+            Self::Stages(_) => super::fault_text::stages(lang),
+        }
+    }
+}
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Open { .. } => "circuit open",
-            Self::Spawn => "could not start the program",
-            Self::Io => "worker pipe I/O failed",
-            Self::Died => "worker exited before replying",
-            Self::Timeout => "worker reply timed out",
-            Self::Protocol => "invalid protocol version, framing or sequence number",
-            Self::Invalid => "invalid worker reply",
-            Self::Stages(_) => "worker does not support the configured stages",
-        })
+        f.write_str(self.render(aproxy_ipc::i18n::Lang::En))
     }
 }
 
 /// 直到操作系统确认进程退出才释放编号与进程名额；取消往返也不能造成两个活进程同号。
 struct Slot {
-    /// 发给该进程的永久 worker_id。
+    /// 内部槽号直到进程退出才归还；一次性进程在线上统一报告 0。
     id: u32,
     /// 这个程序仍在使用的所有编号。
     used: Arc<Mutex<BTreeMap<u32, Option<u32>>>>,
@@ -290,6 +305,21 @@ impl Drop for Slot {
             wake.notify_waiters();
         }
     }
+}
+
+/// 编码之后只保留决定回信预算、补丁和管道检查的分类，不让整份 Stage 随每层等待往返的
+/// future 再占一份空间。response 分块编码的输入同样只需交出成帧的字节，不必复制元数据。
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Request,
+    Retry,
+    Response,
+    Stream,
+    Other,
+}
+struct Frame {
+    kind: FrameKind,
+    body: crate::proxy::SpooledBody,
 }
 
 /// stdin、stdout 与序号作为一组移动；读缓冲在同一进程的各帧之间保持不变。
@@ -403,18 +433,57 @@ impl Worker {
         self.reap_until(end).await;
         checked
     }
-    /// 排队与序列化不算在时限内，堵在写管道则算；调用被取消时不复用 worker。
-    async fn frame(
+    /// 取得独占的进程后才知道实际序号。排队与序列化不算在时限内，堵在写管道则算。
+    fn encode(&self, stage: Stage) -> Frame {
+        let kind = match &stage {
+            Stage::Request(_) => FrameKind::Request,
+            Stage::Retry(_) => FrameKind::Retry,
+            Stage::Response(_) => FrameKind::Response,
+            Stage::Stream(_) => FrameKind::Stream,
+            _ => FrameKind::Other,
+        };
+        let mut line = serde_json::to_vec(&Message::new(self.seq, stage))
+            .expect("protocol messages serialize");
+        line.push(b'\n');
+        Frame {
+            kind,
+            body: crate::proxy::SpooledBody::Memory(line.into()),
+        }
+    }
+    /// 大的 response 输入行也走同一套写入闸门、时限与回信检查；磁盘读取失败
+    /// 单独归因，半帧会话随 worker 丢弃，不能归池或惩罚 format 的熔断器。
+    async fn frame_body(
         &mut self,
-        stage: Stage,
+        mut body: crate::proxy::SpooledBody,
+        stream: bool,
         timeout: u64,
         admission: Option<&Admission<'_>>,
         limit: usize,
     ) -> Result<Vec<u8>, Fault> {
-        let mut line = serde_json::to_vec(&Message::new(self.seq, stage))
-            .expect("protocol messages serialize");
-        line.push(b'\n');
+        use futures_util::{StreamExt, TryStreamExt};
+        let local_error = |error: std::io::Error| {
+            tracing::warn!(error=%error,"could not read local format input frame");
+            Fault::LocalIo
+        };
+        let mut chunks = match &mut body {
+            crate::proxy::SpooledBody::Memory(bytes) => {
+                futures_util::stream::once(std::future::ready(Ok(std::mem::take(bytes)))).boxed()
+            }
+            crate::proxy::SpooledBody::Disk { .. } => {
+                body.into_stream().await.map_err(local_error)?
+            }
+        };
+        let first = chunks
+            .try_next()
+            .await
+            .map_err(local_error)?
+            .expect("serialized protocol frame is not empty");
         let io = async {
+            // 流的上一帧检查与本帧之间可能长时间没有输入；在派发前再看一次 stdout，
+            // 不把这段时间到达的未受请求的字节认作本帧回信。
+            if stream {
+                self.reusable()?;
+            }
             let stdin = self.stdin.as_mut().unwrap();
             let written = if let Some(a) = admission {
                 use tokio::io::AsyncWrite;
@@ -424,7 +493,7 @@ impl Worker {
                         return std::task::Poll::Ready(Err(a.refusal()));
                     }
                     std::pin::Pin::new(&mut *stdin)
-                        .poll_write(cx, &line)
+                        .poll_write(cx, &first)
                         .map_err(|_| Fault::Io)
                 });
                 tokio::select! {biased; f=a.revoked()=>return Err(f), result=first=>result?}
@@ -439,9 +508,12 @@ impl Worker {
                 phase.store(OPEN_WRITTEN, std::sync::atomic::Ordering::Release);
             }
             stdin
-                .write_all(&line[written..])
+                .write_all(&first[written..])
                 .await
                 .map_err(|_| Fault::Io)?;
+            while let Some(chunk) = chunks.try_next().await.map_err(local_error)? {
+                stdin.write_all(&chunk).await.map_err(|_| Fault::Io)?;
+            }
             let reply = read_reply(&mut self.stdout, limit).await?;
             if self.stdout.buffer().is_empty() {
                 Ok(reply)
@@ -485,6 +557,10 @@ impl Cooldown {
 struct Circuit {
     /// 每次状态变化单独编号；订阅的初始快照可能已包含队列中的前几项。
     revision: u64,
+    /// 已切走的代仍处理在途消息，但不能覆盖本条目发布的状态。
+    superseded: bool,
+    /// 本代由显式重启产生的时刻；初次启动没有此字段值。
+    restarted_at: Option<u64>,
     /// 当前冷却代；活跃消息在派发时记下它。
     epoch: u64,
     /// 进程级连续失败次数，合法 fail 回信也清零。
@@ -583,13 +659,15 @@ pub(crate) struct Pool {
     /// 同一池只探测一次；同时询问的调用方共享第一次握手的结果。
     startup: tokio::sync::OnceCell<Result<(), Fault>>,
     /// 因空闲正常退役的进程在后台限时等待 EOF；实例关闭时一起等完。
-    retiring: Mutex<tokio::task::JoinSet<()>>,
+    retiring: Arc<Mutex<tokio::task::JoinSet<()>>>,
     /// 首次 poll_write 与打开熔断器在同一锁内排序；从不持锁跨越 await。
     circuit: Mutex<Circuit>,
     /// 只有声明 notify 的程序才分配观察队列与独立的故障计数。
     notices: Option<Mutex<notify::Lane>>,
     /// 上报状态的配置序号和有界事件队列；不用脱敏后的名字作为身份。
     events: Option<(usize, std::sync::Weak<crate::history::History>)>,
+    /// 控制通道独占进程与队列，不占普通进程名额，也不参与熔断。
+    control: control::Lane,
     /// 最近一次成功握手的身份与能力，握手失败时不杜撰版本。
     pub(crate) negotiated: Mutex<Option<Arc<HelloReply>>>,
 }
@@ -609,11 +687,18 @@ impl Pool {
         events: Option<(usize, std::sync::Weak<crate::history::History>)>,
         body_limits: [usize; 2],
     ) -> Arc<Self> {
-        let n = if entry.process == Process::Spawn {
-            1
-        } else {
-            entry.pool_max as usize
-        };
+        let limits = body_limits.map(|n| n.saturating_mul(2).saturating_add(FRAME_OVERHEAD));
+        Self::with_limits(entry, home, secrets, events, limits)
+    }
+    /// 重启沿用已解析的帧上限；不重新读取实例配置。
+    fn with_limits(
+        entry: FormatEntry,
+        home: PathBuf,
+        secrets: Secrets,
+        events: Option<(usize, std::sync::Weak<crate::history::History>)>,
+        frame_limits: [usize; 2],
+    ) -> Arc<Self> {
+        let n = entry.pool_max as usize;
         Arc::new(Self {
             notices: entry
                 .has_stage(crate::config::file::Stage::Notify)
@@ -621,7 +706,7 @@ impl Pool {
             entry,
             home,
             secrets,
-            frame_limits: body_limits.map(|n| n.saturating_mul(2).saturating_add(FRAME_OVERHEAD)),
+            frame_limits,
             stderr_window: Arc::new(Mutex::new(LogWindow::new())),
             turns: Semaphore::new(n),
             parked: Default::default(),
@@ -634,6 +719,7 @@ impl Pool {
             startup: Default::default(),
             retiring: Default::default(),
             events,
+            control: Default::default(),
             negotiated: Mutex::new(None),
             circuit: Default::default(),
         })
@@ -645,6 +731,9 @@ impl Pool {
     }
     /// 在修改者仍持有熔断锁时取值；发到队列不等待 IPC 写出，也不锁其他进程池。
     fn transition(&self, c: &mut Circuit) {
+        if c.superseded {
+            return;
+        }
         c.revision += 1;
         if let Some((index, history)) = &self.events
             && let Some(history) = history.upgrade()
@@ -657,12 +746,17 @@ impl Pool {
         use serde_json::json;
         let breaker = c.view();
         let mut snap = json!({"name":self.secrets.replace(&self.entry.name),"process":if self.entry.process==Process::Spawn{"spawn"}else{"persistent"},"required":self.entry.required,"stages":self.entry.stages.iter().map(|s|s.as_str()).collect::<Vec<_>>(),"breaker":breaker});
+        snap["control"] = json!(false);
+        snap["restarted_at"] = json!(c.restarted_at);
         if let Some(n) = &self.notices {
             let lane = n.lock().unwrap();
             snap["notify_breaker"] = lane.breaker.view();
-            snap["notify_dropped_total"] = json!(lane.dropped);
+            snap["notify_dropped_total"] =
+                json!(lane.dropped.load(std::sync::atomic::Ordering::Relaxed));
         }
         if let Some(h) = self.negotiated.lock().unwrap().as_ref() {
+            snap["program"] = json!(self.secrets.replace(&h.name));
+            snap["control"] = json!(h.control.is_some());
             snap["protocol"] = json!(h.protocol);
             snap["version"] = json!(self.secrets.replace(&h.version));
         }
@@ -781,6 +875,19 @@ impl Pool {
         admission: Option<&Admission<'_>>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Worker, Fault> {
+        let (mut w, id) = self
+            .start_process(&self.entry.args, admission, permit)
+            .await?;
+        self.handshake(&mut w, id, admission, false).await?;
+        Ok(w)
+    }
+    /// 两种通道使用相同的命令解析、环境、管道安全与生命周期；只接受字面参数，不经过 shell。
+    async fn start_process(
+        &self,
+        args: &[String],
+        admission: Option<&Admission<'_>>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<(Worker, u32), Fault> {
         let mut stopping = self.stopping.subscribe();
         if *stopping.borrow() {
             return Err(Fault::Died);
@@ -789,7 +896,7 @@ impl Pool {
             .ok_or(Fault::Spawn)?;
         let id = {
             let mut ids = self.ids.lock().unwrap();
-            let id = (0..)
+            let id = (0..u32::MAX)
                 .find(|id| !ids.contains_key(id))
                 .expect("worker count fits u32");
             ids.insert(id, None);
@@ -803,12 +910,10 @@ impl Pool {
             capacity: capacity.clone(),
         };
         let mut command = Command::new(exe);
-        command
-            .args(&self.entry.args)
-            .envs(&self.entry.env)
-            .kill_on_drop(true);
+        command.args(args).envs(&self.entry.env).kill_on_drop(true);
         #[cfg(windows)]
         let (stdin, stdout, stderr) = {
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
             let security =
                 crate::daemon::PipeSecurity::for_current_user().map_err(|_| Fault::Spawn)?;
             let (stdin, input) = worker_pipe(&security, true)
@@ -828,15 +933,16 @@ impl Pool {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = {
+        let mut child = if let Some(a) = admission {
             let c = self.circuit.lock().unwrap();
-            if let Some(a) = admission
-                && a.epoch != c.epoch
-            {
+            if a.epoch != c.epoch {
                 return Err(a.refusal());
             }
-            command.spawn().map_err(|_| Fault::Spawn)?
-        };
+            command.spawn()
+        } else {
+            command.spawn()
+        }
+        .map_err(|_| Fault::Spawn)?;
         // 父进程不保留子端的重复句柄，否则即使 worker 正常退出也不会看到 EOF。
         drop(command);
         #[cfg(not(windows))]
@@ -879,7 +985,7 @@ impl Pool {
             drop(slot);
             drop(stopping);
         });
-        let mut w = Worker {
+        let w = Worker {
             capacity,
             exited,
             stderr_abort,
@@ -892,8 +998,7 @@ impl Pool {
             opening: None,
             idle_since: Instant::now(),
         };
-        self.handshake(&mut w, id, admission).await?;
-        Ok(w)
+        Ok((w, id))
     }
     /// 拉起和握手之间别的进程仍能令本票作废；hello 与业务帧共用首次写入的原子检查。
     async fn handshake(
@@ -901,20 +1006,32 @@ impl Pool {
         w: &mut Worker,
         id: u32,
         admission: Option<&Admission<'_>>,
+        control: bool,
     ) -> Result<(), Fault> {
-        let mut hello = Hello::new(
-            env!("CARGO_PKG_VERSION").into(),
-            self.entry.name.clone(),
-            match self.entry.process {
-                Process::Persistent => aproxy_envelope::Process::Persistent,
-                Process::Spawn => aproxy_envelope::Process::Spawn,
-            },
+        let stages: Vec<String> = if control {
+            vec!["control".into()]
+        } else {
             self.entry
                 .stages
                 .iter()
                 .map(|s| s.as_str().into())
-                .collect(),
-            id,
+                .collect()
+        };
+        let mut hello = Hello::new(
+            env!("CARGO_PKG_VERSION").into(),
+            self.entry.name.clone(),
+            match (control, self.entry.process) {
+                (true, _) | (_, Process::Persistent) => aproxy_envelope::Process::Persistent,
+                (_, Process::Spawn) => aproxy_envelope::Process::Spawn,
+            },
+            stages.clone(),
+            if control {
+                u32::MAX
+            } else if self.entry.process == Process::Spawn {
+                0
+            } else {
+                id
+            },
         );
         let [request, response] = self
             .frame_limits
@@ -927,8 +1044,9 @@ impl Pool {
         ));
         hello.features.push("decide.success".into());
         hello.overrides = OVERRIDES.iter().map(|k| (*k).into()).collect();
+        let frame = w.encode(Stage::Hello(hello));
         let line = w
-            .frame(Stage::Hello(hello), 10, admission, HELLO_BYTES)
+            .frame_body(frame.body, false, 10, admission, HELLO_BYTES)
             .await?;
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&line).map_err(|_| Fault::Invalid)?;
@@ -939,12 +1057,9 @@ impl Pool {
         if reply.v != 1 || reply.protocol != 1 || reply.seq != 0 {
             return Err(Fault::Protocol);
         }
-        let missing: Vec<_> = self
-            .entry
-            .stages
-            .iter()
-            .filter(|s| !reply.stages.iter().any(|n| n == s.as_str()))
-            .map(|s| s.as_str().into())
+        let missing: Vec<_> = stages
+            .into_iter()
+            .filter(|s| !reply.stages.contains(s))
             .collect();
         if !missing.is_empty() {
             return Err(Fault::Stages(missing));
@@ -952,7 +1067,9 @@ impl Pool {
         // 握手成功只建立会话；只有合法的业务阶段回信才清零连续失败数。
         let hello = Arc::new(reply);
         w.hello = Some(hello.clone());
-        *self.negotiated.lock().unwrap() = Some(hello);
+        if !control {
+            *self.negotiated.lock().unwrap() = Some(hello);
+        }
         w.seq = 1;
         Ok(())
     }
@@ -981,6 +1098,7 @@ impl Pool {
     }
     /// 停机开始就给空闲会话 EOF，不消耗在途请求的排空期限；随后归还的进程也直接退役。
     pub(crate) fn begin_drain(&self) {
+        self.stop_control();
         let mut idle = self.idle.lock().unwrap();
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1228,22 +1346,35 @@ impl Pool {
     ) -> Result<Reply, Fault> {
         Ok(self.turn(fresh).await?.send(stage, timeout).await?.0)
     }
-    /// 帧的首次写入与熔断按同一把锁排序；已经发出的消息读完并计数，但不会提前结束冷却。
-    async fn exchange(
+    /// 编码与交换之间不归还进程。直接返回管道往返，不再包一层持有原始消息的异步状态机。
+    fn exchange(
         &self,
         w: &mut Worker,
         stage: Stage,
         timeout: u64,
         a: Option<&Admission<'_>>,
+    ) -> impl Future<Output = Result<PreparedReply, Fault>> {
+        let frame = w.encode(stage);
+        self.exchange_with_frame(w, frame, timeout, a)
+    }
+    /// 帧的首次写入与熔断按同一把锁排序；已经发出的消息读完并计数，但不会提前结束冷却。
+    /// 普通帧与 response 的溢写帧共用回信检查，不根据发出的字节数推断回信预算。
+    async fn exchange_with_frame(
+        &self,
+        w: &mut Worker,
+        frame: Frame,
+        timeout: u64,
+        a: Option<&Admission<'_>>,
     ) -> Result<PreparedReply, Fault> {
-        let limit = match &stage {
-            Stage::Request(_) | Stage::Retry(_) => self.frame_limits[0],
-            Stage::Response(_) | Stage::Stream(_) => self.frame_limits[1],
-            _ => FRAME_OVERHEAD,
+        let limit = match frame.kind {
+            FrameKind::Request | FrameKind::Retry => self.frame_limits[0],
+            FrameKind::Response | FrameKind::Stream => self.frame_limits[1],
+            FrameKind::Other => FRAME_OVERHEAD,
         };
-        let may_choose_delivery = matches!(&stage, Stage::Request(_));
-        let request_stage = matches!(&stage, Stage::Request(_) | Stage::Retry(_));
-        let line = w.frame(stage, timeout, a, limit).await?;
+        let may_choose_delivery = matches!(frame.kind, FrameKind::Request);
+        let request_stage = matches!(frame.kind, FrameKind::Request | FrameKind::Retry);
+        let stream = matches!(frame.kind, FrameKind::Stream);
+        let line = w.frame_body(frame.body, stream, timeout, a, limit).await?;
         /// 先核对回信的版本和序列再解释补丁，以免把其他请求的回信应用到本次。
         #[derive(serde::Deserialize)]
         struct Sequence {
@@ -1442,26 +1573,62 @@ impl Turn<'_> {
         }
     }
     /// 只从写出开始计时，已取得名额后的本地正文读取也不占管道时限。
-    pub(crate) async fn send(self, stage: Stage, timeout: u64) -> Result<PreparedReply, Fault> {
-        self.send_until(stage, timeout, None).await
+    pub(crate) fn send(
+        self,
+        stage: Stage,
+        timeout: u64,
+    ) -> impl Future<Output = Result<PreparedReply, Fault>> {
+        self.send_until(stage, timeout, None)
+    }
+    /// 序号属于已借出的 worker。编码完成后才开始计管道时限；准备失败时归还
+    /// 健康进程，保留旧的正文透传语义，不用回信预算截断合法输入。
+    pub(crate) async fn send_response(
+        self,
+        message: aproxy_envelope::ResponseMessage,
+        body: &crate::proxy::SpooledBody,
+        dir: Option<&std::path::Path>,
+        timeout: u64,
+    ) -> Result<PreparedReply, Fault> {
+        let frame = match super::response::frame(self.worker.seq, message, body, dir).await {
+            Ok(body) => Frame {
+                kind: FrameKind::Response,
+                body,
+            },
+            Err(error) => {
+                tracing::warn!(error=%error,"could not prepare local format response frame");
+                self.unused().await;
+                return Err(Fault::LocalIo);
+            }
+        };
+        self.send_with_frame(frame, timeout, None).await
     }
     /// 心跳还受下一拍的硬截止点约束；只处罚已写出却未及时得到回信的会话。普通取消直接丢票。
     pub(crate) async fn send_until(
-        mut self,
+        self,
         stage: Stage,
         timeout: u64,
         deadline: Option<(Instant, &Mutex<bool>)>,
     ) -> Result<PreparedReply, Fault> {
-        let pool = self.pool;
         if deadline.is_some_and(|(d, _)| Instant::now() >= d) {
             self.unused().await;
             return Err(Fault::Timeout);
         }
+        let frame = self.worker.encode(stage);
+        self.send_with_frame(frame, timeout, deadline).await
+    }
+    /// 调用被取消时不复用 worker。序列化也可能跨过心跳截止点，仍在实际写出前优先轮询定时器。
+    async fn send_with_frame(
+        mut self,
+        frame: Frame,
+        timeout: u64,
+        deadline: Option<(Instant, &Mutex<bool>)>,
+    ) -> Result<PreparedReply, Fault> {
+        let pool = self.pool;
         self.worker.written = false;
         let mut retiring = None;
         let exchange = async {
             let reply = pool
-                .exchange(&mut self.worker, stage, timeout, Some(&self.ticket))
+                .exchange_with_frame(&mut self.worker, frame, timeout, Some(&self.ticket))
                 .await?;
             if pool.entry.process == Process::Spawn {
                 if deadline.is_some() {
@@ -1481,7 +1648,7 @@ impl Turn<'_> {
         } else {
             exchange.await
         };
-        if matches!(result, Err(Fault::Open { .. })) {
+        if matches!(result, Err(Fault::Open { .. } | Fault::LocalIo)) {
             return result;
         }
         let result = result.and_then(|r| {

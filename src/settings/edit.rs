@@ -8,6 +8,7 @@
 //!   键路径换回原值，对不上就拒绝，不去猜；
 //! - schema 比这个版本高的文件一个字节都不动。
 
+use aproxy_ipc::i18n::diagnostic::Reason;
 use std::path::Path;
 
 use aproxy_ipc::diag::{Diagnostic, Level};
@@ -98,7 +99,7 @@ pub fn apply_to_text(
         with_schema.append(map);
         *map = with_schema;
     }
-    let mut new = serde_json::to_string_pretty(&root).expect("JSON 值总能序列化");
+    let mut new = serde_json::to_string_pretty(&root).expect("JSON values must serialize");
     new.push('\n');
 
     let errors = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
@@ -149,7 +150,7 @@ fn set(root: &mut Value, path: &[KeySegment], value: Value) {
         }
         current = current
             .as_object_mut()
-            .expect("上一步保证了这里是对象")
+            .expect("the preceding step established an object")
             .entry(segment.name.clone())
             .or_insert_with(|| Value::Object(Map::new()));
     }
@@ -197,9 +198,9 @@ fn restore_placeholders(
                 key: Some(key.to_string()),
                 line: None,
                 column: None,
-                message: format!(
-                    "{key} was written back as a secret placeholder, but there is no stored value to keep there; enter the secret again"
-                ),
+                message: Reason::NoStoredSecret {
+                    key: key.to_owned(),
+                },
                 details: Map::new(),
             }])),
         };
@@ -263,6 +264,7 @@ pub fn builtin_value() -> Value {
             "download_chain": null,
             "download_proxy": null,
             "skill_auto_update": d.skill_auto_update,
+            "agent_skills": d.agent_skills,
         },
         "ui": {},
     })
@@ -409,6 +411,7 @@ mod tests {
         assert!(
             diagnostics[0]
                 .message
+                .to_string()
                 .contains("set defaults.base_url first")
         );
 

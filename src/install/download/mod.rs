@@ -11,11 +11,10 @@
 //! - 变体（desktop / headless）：每个渠道都按 [`DownloadCtx::variant`] 取对应的
 //!   产物——GitHub 资产与 binstall 地址用 `aproxy-headless-` 前缀，npm 用
 //!   `@meowo/aproxy-headless-<平台>` 包，cargo 编译加 `--no-default-features`。
-//! - 校验矩阵（信任锚）：github=sha256 强校验（release 附 .sha256）；
-//!   npm=registry integrity（sha512）强校验；url 模板=弱档（能拼出
-//!   `.sha256` 则验，否则提示「非官方镜像、未校验」后接受）；
-//!   cargo-binstall=模板 checksum（有则验）；cargo(build)=crates.io
-//!   checksum + 本地编译自证。
+//! - GitHub 要求发布资产的 `.sha256`；npm 先验 registry 的 `dist.integrity`（SHA-512），
+//!   缺失时用 `dist.shasum`（SHA-1）。URL 模板与 cargo-binstall 比对取得的 `.sha256`；
+//!   npm 两种摘要均缺失或这两个通道没有取得 sidecar 时，记录未独立校验后继续。
+//!   cargo(build) 信任 crates.io 提供的源码并本地编译；落位前仍会试跑二进制的 `--version`。
 //! - **下载代理与请求代理绝对分离**（用户定调）：`settings.download_proxy`
 //!   与 CLI --download-proxy 仅管 install 下载，config.toml 的 `proxy`
 //!   是上游请求转发。两者都未配置时 reqwest 自然回退环境变量。
@@ -23,6 +22,10 @@
 pub mod crates;
 pub mod github;
 pub mod npmpkg;
+
+#[path = "../../i18n/download.rs"]
+pub mod issue;
+use issue::Issue;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,7 +41,19 @@ pub enum Artifact {
     Skills,
 }
 
+/// 校验文件只需一行摘要与资产名，保留少量空白余量。
+const MAX_CHECKSUM: u64 = 4096;
+use super::skills::archive::MAX_ARCHIVE;
+
 impl Artifact {
+    /// 文档响应的限额不施加给二进制、二进制元数据或其容器。
+    fn budget(self, skill_limit: u64) -> u64 {
+        if self == Self::Skills {
+            skill_limit
+        } else {
+            u64::MAX
+        }
+    }
     /// GitHub Release 资产名（发布资产命名用户定调：文件名不带版本号，
     /// 版本由 release tag 承载；无界面版本加 `headless-`，用户 2026-10-11 定）。
     /// `variant` 是 desktop / headless，`cpu_suffix` 是指令集档的后缀（`-v3` 或空）。
@@ -89,28 +104,58 @@ pub enum ChainStep {
     Url { url: String },
 }
 
-// serde：受控词表映射（未知名报错并列出全部取值——settings 校验提示）
-impl<'de> Deserialize<'de> for ChainStep {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Name(String),
-            Url { url: String },
-        }
-        match Raw::deserialize(d).map_err(serde::de::Error::custom)? {
-            Raw::Name(s) => match s.as_str() {
+#[derive(Deserialize)]
+#[serde(untagged)]
+#[serde(rename = "Raw")]
+enum RawStep {
+    Name(String),
+    Url { url: String },
+}
+
+impl RawStep {
+    fn resolve(self) -> Result<ChainStep, aproxy_ipc::i18n::diagnostic::Reason> {
+        match self {
+            Self::Url { url } => Ok(ChainStep::Url { url }),
+            Self::Name(name) => match name.as_str() {
                 "github" => Ok(ChainStep::Github),
                 "npm" => Ok(ChainStep::Npm),
                 "cargo-binstall" => Ok(ChainStep::Binstall),
                 "cargo" => Ok(ChainStep::Cargo),
-                other => Err(serde::de::Error::custom(format!(
-                    "未知下载渠道 \"{other}\"（取值：github | npm | cargo-binstall | cargo，或 {{\"url\": \"模板\"}}）"
-                ))),
+                _ => {
+                    Err(aproxy_ipc::i18n::diagnostic::Reason::UnknownDownloadSource { other: name })
+                }
             },
-            Raw::Url { url } => Ok(ChainStep::Url { url }),
         }
     }
+}
+
+// serde 的错误对程序固定为英文；设置检查保留同一个有类型的原因，在终端选择语言。
+impl<'de> Deserialize<'de> for ChainStep {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        RawStep::deserialize(d)?
+            .resolve()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// 按输入顺序解析设置里的渠道；第一个错误就是公开诊断，后续步骤不掩盖它。
+pub(crate) fn settings_chain(
+    value: &serde_json::Value,
+) -> Result<Vec<ChainStep>, aproxy_ipc::i18n::diagnostic::Reason> {
+    let opaque = |e: serde_json::Error| aproxy_ipc::i18n::diagnostic::Reason::Verbatim {
+        text: e.to_string(),
+    };
+    let Some(steps) = value.as_array() else {
+        return serde_json::from_value(value.clone()).map_err(opaque);
+    };
+    steps
+        .iter()
+        .map(|v| {
+            serde_json::from_value::<RawStep>(v.clone())
+                .map_err(opaque)?
+                .resolve()
+        })
+        .collect()
 }
 
 impl Serialize for ChainStep {
@@ -222,13 +267,17 @@ pub fn check_downgrade(
     current: &semver::Version,
     allow_downgrade: bool,
 ) -> Result<semver::Version, crate::install::InstallFailure> {
-    let t = semver::Version::parse(target)
-        .map_err(|e| format!("版本号 {target} 非法（semver 解析失败: {e}）"))?;
-    super::check_floor(&t).map_err(|e| super::InstallFailure::new("install_below_floor", e))?;
+    let t = semver::Version::parse(target).map_err(|e| Issue::Semver {
+        target: target.to_string(),
+        e: e.to_string(),
+    })?;
+    super::install_floor(&t)
+        .map_err(|e| super::InstallFailure::because("install_below_floor", e.into()))?;
     if t < *current && !allow_downgrade {
-        return Err(format!(
-            "目标版本 {target} 低于当前 {current}。确认要降级请加 --allow-downgrade。"
-        )
+        return Err(Issue::Downgrade {
+            target: target.to_string(),
+            current: current.to_string(),
+        }
         .into());
     }
     Ok(t)
@@ -262,12 +311,12 @@ pub struct DownloadCtx {
     /// [`VARIANT_HEADLESS`](super::force::VARIANT_HEADLESS)。[`DownloadCtx::build`] 取正在
     /// 运行的这个二进制的变体（升级保持原变体），调用方按 `--variant` 与本机情况改写
     pub variant: &'static str,
-    /// 指令集档的资产名后缀：`-v3` 或空
+    /// 指令集档的资产名后缀：`-v3` 或空。自动选档同时看本机 CPU 和目标是否发布 v3 档
     pub cpu_suffix: &'static str,
 }
 
-/// 本机是否选 x86-64-v3 档的产物（发布的 -v3 产物以 `-C target-cpu=x86-64-v3` 构建）：
-/// CPU 支持 AVX2 就选。普通在线安装与强制安装共用这一条规则。AVX2 检测只在 x86 目标上
+/// 本机 CPU 是否优先选 x86-64-v3 档（发布的 -v3 产物以 `-C target-cpu=x86-64-v3` 构建）：
+/// 支持 AVX2 就优先。普通在线安装另按目标判断是否发布了该档，强制安装查发布清单。AVX2 检测只在 x86 目标上
 /// 可用（aarch64 等目标上 is_x86_feature_detected! 编译不过——CI unix job 曾因此全红），
 /// 其余目标恒为 false。
 pub fn prefers_x86_64_v3() -> bool {
@@ -281,14 +330,14 @@ pub fn prefers_x86_64_v3() -> bool {
     }
 }
 
-/// 发布 x86-64-v3 档产物的目标：只有 x86_64 的 Windows 与 linux-gnu（release.yml 的构建
-/// 矩阵）。别的 x86 目标（macOS x86_64、i686 Windows、musl）只有基线档，CPU 支持 AVX2 也
+/// 发布 x86-64-v3 档产物的目标：只有 x86_64 的 Windows、linux-gnu 与 macOS（release.yml 的构建
+/// 矩阵）。别的 x86 目标（i686 Windows、musl）只有基线档，CPU 支持 AVX2 也
 /// 不能去取 `-v3`：普通在线安装按名字找资产，取不到就 404、落到后面的渠道。强制安装读发布
 /// 清单，清单里没有 v3 档就自己退回基线档（`Manifest::select`），用不着这一条。
 fn publishes_v3(target: &str) -> bool {
     matches!(
         target,
-        "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu"
+        "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin"
     )
 }
 
@@ -301,12 +350,14 @@ impl DownloadCtx {
         version: &str,
         download_proxy: Option<&str>,
         cpu_override: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Issue> {
         let cpu_suffix = match cpu_override {
             Some("x86-64-v3") => "-v3",
             Some("baseline") => "",
             Some(other) => {
-                return Err(format!("未知指令集档 {other}（取值 x86-64-v3 | baseline）"));
+                return Err(Issue::Cpu {
+                    other: other.to_string(),
+                });
             }
             None if prefers_x86_64_v3() && publishes_v3(runtime_target()) => "-v3",
             None => "",
@@ -320,13 +371,12 @@ impl DownloadCtx {
         if let Some(proxy) = download_proxy {
             // 代理 URL 可能内嵌凭据（user:pass@host）——错误信息打码（计划
             // 定调：与 config --show 的 base_url 同一口径）
-            let p = reqwest::Proxy::all(proxy)
-                .map_err(|_| "下载代理 URL 非法（凭据已隐去）".to_string())?;
+            let p = reqwest::Proxy::all(proxy).map_err(|_| Issue::Proxy)?;
             builder = builder.proxy(p);
         }
         let client = builder
             .build()
-            .map_err(|e| format!("HTTP 客户端构建失败: {e}"))?;
+            .map_err(|e| Issue::Client { e: e.to_string() })?;
         Ok(Self {
             client,
             version: version.to_string(),
@@ -420,23 +470,64 @@ pub struct Fetched {
     pub source: &'static str,
 }
 
+/// crate 与 npm 除文档还带源码、包头和填充；限制整个解压流而不只限制挑中的条目。
+const MAX_SKILL_TAR: u64 = 64 << 20;
+
+/// 超出预算返回错误而非伪造 EOF（tar 在条目边界把 EOF 视为正常结束）。
+struct TarBudget<R>(std::io::Take<R>);
+impl<R: std::io::Read> std::io::Read for TarBudget<R> {
+    /// 到达预算时仅探测一个字节，以区分恰好读完与还有后续数据。
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.limit() == 0 && !buf.is_empty() && self.0.get_mut().read(&mut [0])? != 0 {
+            return Err(std::io::Error::other(
+                crate::install::skills::issue::Issue::TarLimit,
+            ));
+        }
+        self.0.read(buf)
+    }
+}
+
 /// 下载 URL 到文件（流式落盘，不整载内存）。
-pub async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result<(), String> {
+async fn download_to(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    artifact: Artifact,
+) -> Result<(), Issue> {
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("请求失败: {e}"))?;
+        .map_err(|e| Issue::Request { e: e.to_string() })?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(Issue::Http {
+            status: resp.status().to_string(),
+        });
     }
-    save_download(resp, dest).await
+    save_download(resp, dest, artifact.budget(MAX_ARCHIVE)).await
 }
 
 /// 直接把响应体写入目标，按字节而不是分块数上报进度；写盘失败不发送完成通知。
-async fn save_download(resp: reqwest::Response, dest: &Path) -> Result<(), String> {
-    let mut file =
-        std::fs::File::create(dest).map_err(|e| format!("{} 创建失败: {e}", dest.display()))?;
+async fn save_download(resp: reqwest::Response, dest: &Path, limit: u64) -> Result<(), Issue> {
+    let file = std::fs::File::create(dest).map_err(|e| Issue::Create {
+        path: dest.display().to_string(),
+        e: e.to_string(),
+    })?;
+    receive(resp, file, limit, true).await
+}
+/// 元数据与校验响应也逐块过限额，不能先整载再量长度。
+async fn response_bytes(resp: reqwest::Response, limit: u64) -> Result<Vec<u8>, Issue> {
+    let mut buf = Vec::new();
+    receive(resp, &mut buf, limit, false).await?;
+    Ok(buf)
+}
+/// 声明长度可提前拒绝，但即使没有声明也必须在写当前块之前检查累计字节。
+async fn receive(
+    resp: reqwest::Response,
+    mut file: impl std::io::Write,
+    limit: u64,
+    progress: bool,
+) -> Result<(), Issue> {
     let total = resp.content_length().or_else(|| {
         resp.headers()
             .get(reqwest::header::CONTENT_LENGTH)?
@@ -445,21 +536,33 @@ async fn save_download(resp: reqwest::Response, dest: &Path) -> Result<(), Strin
             .parse()
             .ok()
     });
+    if total.is_some_and(|n| n > limit) {
+        return Err(Issue::Limit);
+    }
     let mut bytes = 0;
     let mut last = std::time::Instant::now();
     let mut stream = resp;
-    use std::io::Write;
-    while let Some(chunk) = stream.chunk().await.map_err(|e| format!("下载中断: {e}"))? {
+    while let Some(chunk) = stream
+        .chunk()
+        .await
+        .map_err(|e| Issue::Interrupted { e: e.to_string() })?
+    {
+        if chunk.len() as u64 > limit - bytes {
+            return Err(Issue::Limit);
+        }
         file.write_all(&chunk)
-            .map_err(|e| format!("写入失败: {e}"))?;
+            .map_err(|e| Issue::Write { e: e.to_string() })?;
         bytes += chunk.len() as u64;
-        if last.elapsed() >= std::time::Duration::from_millis(100) {
+        if progress && last.elapsed() >= std::time::Duration::from_millis(100) {
             let _ = super::state::OBSERVER.try_with(|o| (o.progress)(bytes, total));
             last = std::time::Instant::now();
         }
     }
-    file.flush().map_err(|e| format!("flush 失败: {e}"))?;
-    let _ = super::state::OBSERVER.try_with(|o| (o.progress)(bytes, total));
+    file.flush()
+        .map_err(|e| Issue::Flush { e: e.to_string() })?;
+    if progress {
+        let _ = super::state::OBSERVER.try_with(|o| (o.progress)(bytes, total));
+    }
     Ok(())
 }
 
@@ -523,7 +626,7 @@ pub async fn fetch_artifact(
     artifact: Artifact,
     dest_dir: &Path,
 ) -> Result<Fetched, super::InstallFailure> {
-    crate::fsx::create_dir_all(dest_dir).map_err(|e| format!("下载目录创建失败: {e}"))?;
+    crate::fsx::create_dir_all(dest_dir).map_err(|e| Issue::Directory { e: e.to_string() })?;
     let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
     let mut errors = Vec::new();
     let mut missing_only = !chain.is_empty();
@@ -541,9 +644,7 @@ pub async fn fetch_artifact(
             let r = match step {
                 ChainStep::Github => github::fetch(ctx, artifact, &dest).await,
                 ChainStep::Npm => npmpkg::fetch(ctx, artifact, &dest).await,
-                ChainStep::Binstall => crates::fetch(ctx, artifact, &dest)
-                    .await
-                    .map_err(Into::into),
+                ChainStep::Binstall => crates::fetch(ctx, artifact, &dest).await,
                 ChainStep::Cargo => crates::fetch_build(ctx, artifact, &dest)
                     .await
                     .map_err(Into::into),
@@ -555,7 +656,8 @@ pub async fn fetch_artifact(
                     // unix 下载产物必须补可执行位（GitHub 裸下载不带 755，
                     // 缺位会让后续 --version 自证直接 Permission denied）
                     let final_dest = dest_dir.join(&asset);
-                    std::fs::rename(&dest, &final_dest).map_err(|e| format!("落位失败: {e}"))?;
+                    std::fs::rename(&dest, &final_dest)
+                        .map_err(|e| Issue::Publish { e: e.to_string() })?;
                     crate::install::staging::ensure_executable(&final_dest);
                     return Ok(Fetched {
                         path: final_dest,
@@ -567,7 +669,7 @@ pub async fn fetch_artifact(
                     missing_only &= e.code == "install_version_not_found";
                     checksum |= e.code == "install_checksum_mismatch";
                     if attempt == 2 {
-                        errors.push(format!("[{}] {e}", step.name()));
+                        errors.push((step.name().to_owned(), e.into_cause()));
                         break;
                     }
                 }
@@ -582,18 +684,24 @@ pub async fn fetch_artifact(
     } else {
         "install_download_failed"
     };
-    Err(super::InstallFailure::new(
-        code,
-        format!(
-            "下载链条全失败（asset {asset}）:\n  {}",
-            errors.join("\n  ")
-        ),
-    ))
+    let mut cause = super::reason::Cause::Sources {
+        asset,
+        failures: errors,
+    };
+    // 记下可重译的原因之前去掉整个地址：URL 的 userinfo、路径或查询都可能含凭据。
+    cause.scrub_download_urls(&scrub_url);
+    Err(super::InstallFailure::because(code, cause))
 }
 
-/// url 模板通道：填充模板下载产物；能拼出 `<产物url>.sha256` 则强校验，
-/// 否则弱档接受（调用方由 sha256 是否为占位可知——此处直接在无校验文件时
-/// 计算实际 sha256 并如实返回，信任锚 = 用户自己选择的源）。
+fn scrub_url(value: &mut String) {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)[a-z][a-z0-9+.\-]*://\S+").unwrap());
+    if let std::borrow::Cow::Owned(s) = URL.replace_all(value, "[URL redacted]") {
+        *value = s;
+    }
+}
+
+/// URL 模板通道下载产物，有校验文件时比对；否则记录未独立校验。
 async fn fetch_url_template(
     ctx: &DownloadCtx,
     template: &str,
@@ -601,10 +709,24 @@ async fn fetch_url_template(
     dest: &Path,
 ) -> Result<Fetched, super::InstallFailure> {
     let url = ctx.fill_template(template, artifact);
-    download_to(&ctx.client, &url, dest).await?;
-    // 弱档校验尝试：<url>.sha256 拼得出且下载成功 → 比对
-    let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
-    let sum = crate::install::staging::sha256_hex(dest)?;
+    download_to(&ctx.client, &url, dest, artifact).await?;
+    let sum = optional_sha256(ctx, &url, artifact, dest, "url").await?;
+    Ok(Fetched {
+        path: dest.to_path_buf(),
+        sha256: sum,
+        source: "url",
+    })
+}
+
+/// URL 模板与 binstall 的校验文件都不是所有发布都提供；缺失可以继续，不匹配不行。
+async fn optional_sha256(
+    ctx: &DownloadCtx,
+    url: &str,
+    artifact: Artifact,
+    dest: &Path,
+    source: &str,
+) -> Result<String, super::InstallFailure> {
+    let sum = crate::install::staging::hash_for_install(dest)?;
     match ctx
         .client
         .get(format!("{url}.sha256"))
@@ -614,7 +736,8 @@ async fn fetch_url_template(
         .filter(|r| r.status().is_success())
     {
         Some(resp) => {
-            let expected = resp.text().await.unwrap_or_default();
+            let body = response_bytes(resp, artifact.budget(MAX_CHECKSUM)).await?;
+            let expected = String::from_utf8_lossy(&body);
             let expected = expected
                 .split_whitespace()
                 .next()
@@ -622,21 +745,30 @@ async fn fetch_url_template(
                 .to_lowercase();
             if expected != sum {
                 let _ = std::fs::remove_file(dest);
-                return Err(super::InstallFailure::new(
+                return Err(super::InstallFailure::because(
                     "install_checksum_mismatch",
-                    format!("sha256 不匹配（期望 {expected}，实际 {sum}）"),
+                    Issue::Checksum {
+                        expected: expected.to_string(),
+                        actual: sum.to_string(),
+                    }
+                    .into(),
                 ));
             }
         }
-        None => {
-            tracing::warn!(asset, "来源为非官方镜像（url 模板），产物未经独立校验");
-        }
+        None => warn_unverified(ctx, artifact, source),
     }
-    Ok(Fetched {
-        path: dest.to_path_buf(),
-        sha256: sum,
-        source: "url",
-    })
+    Ok(sum)
+}
+
+/// URL 模板、cargo-binstall 取不到 `.sha256`，或 npm 的元数据两种摘要都没有时调用：产物照装，
+/// 但没有一份独立于下载内容本身的摘要可比，日志如实说明来源（`source` 取渠道名）。
+fn warn_unverified(ctx: &DownloadCtx, artifact: Artifact, source: &str) {
+    let asset = artifact.asset_name(ctx.target, ctx.variant, ctx.cpu_suffix);
+    tracing::warn!(
+        asset,
+        source,
+        "the download source published no checksum for this artifact; it was installed without independent verification"
+    );
 }
 
 #[cfg(test)]
@@ -686,6 +818,14 @@ mod tests {
         assert_eq!(
             Artifact::Binary.asset_name("x86_64-unknown-linux-gnu", "desktop", "-v3"),
             "aproxy-x86_64-unknown-linux-gnu-v3"
+        );
+        assert_eq!(
+            Artifact::Binary.asset_name("x86_64-apple-darwin", "desktop", "-v3"),
+            "aproxy-x86_64-apple-darwin-v3"
+        );
+        assert_eq!(
+            Artifact::Binary.asset_name("x86_64-apple-darwin", "headless", "-v3"),
+            "aproxy-headless-x86_64-apple-darwin-v3"
         );
         assert_eq!(
             Artifact::Binary.asset_name("aarch64-apple-darwin", "headless", ""),
@@ -764,7 +904,8 @@ mod tests {
             version: "0.2.0".into(),
             target,
             variant,
-            cpu_suffix: "-v3",
+            // 固定 CPU 偏好为 v3，不让测试机的指令集决定期望的资产名。
+            cpu_suffix: if publishes_v3(target) { "-v3" } else { "" },
         };
         let names = |attempts: Vec<DownloadCtx>| {
             attempts
@@ -794,22 +935,38 @@ mod tests {
                 ]
             );
         }
-        let windows = "x86_64-pc-windows-msvc";
-        assert_eq!(
-            names(ctx(windows, VARIANT_DESKTOP).attempts(false)),
-            [
+        for (target, desktop, headless) in [
+            (
+                "x86_64-pc-windows-msvc",
                 "aproxy-x86_64-pc-windows-msvc-v3.exe",
                 "aproxy-headless-x86_64-pc-windows-msvc-v3.exe",
-            ]
-        );
-        assert_eq!(
-            names(ctx(windows, VARIANT_DESKTOP).attempts(true)),
-            ["aproxy-x86_64-pc-windows-msvc-v3.exe"]
-        );
-        assert_eq!(
-            names(ctx(windows, VARIANT_HEADLESS).attempts(false)),
-            ["aproxy-headless-x86_64-pc-windows-msvc-v3.exe"]
-        );
+            ),
+            (
+                "x86_64-apple-darwin",
+                "aproxy-x86_64-apple-darwin-v3",
+                "aproxy-headless-x86_64-apple-darwin-v3",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "aproxy-aarch64-apple-darwin",
+                "aproxy-headless-aarch64-apple-darwin",
+            ),
+        ] {
+            assert_eq!(
+                names(ctx(target, VARIANT_DESKTOP).attempts(false)),
+                [desktop, headless]
+            );
+            assert_eq!(
+                names(ctx(target, VARIANT_DESKTOP).attempts(true)),
+                [desktop]
+            );
+            for explicit in [false, true] {
+                assert_eq!(
+                    names(ctx(target, VARIANT_HEADLESS).attempts(explicit)),
+                    [headless]
+                );
+            }
+        }
     }
 
     /// 只有发布了 v3 档的目标才会按 CPU 选 `-v3`
@@ -817,8 +974,9 @@ mod tests {
     fn v3_is_only_picked_where_it_is_published() {
         assert!(publishes_v3("x86_64-pc-windows-msvc"));
         assert!(publishes_v3("x86_64-unknown-linux-gnu"));
+        assert!(publishes_v3("x86_64-apple-darwin"));
         for target in [
-            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
             "i686-pc-windows-msvc",
             "x86_64-unknown-linux-musl",
             "aarch64-unknown-linux-gnu",
@@ -890,6 +1048,26 @@ mod tests {
         );
     }
 
+    /// 超出的分块不能先写到目标；有长度头时连第一块也不用接收。
+    #[tokio::test]
+    async fn download_budget_precedes_write() {
+        for declared in [false, true] {
+            let mut response = http::Response::builder();
+            if declared {
+                response = response.header("content-length", 4);
+            }
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
+                [b"ab", b"cd"].map(|b| Ok::<_, std::io::Error>(bytes::Bytes::from_static(b))),
+            ));
+            let mut out = Vec::new();
+            let err = receive(response.body(body).unwrap().into(), &mut out, 3, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Issue::Limit));
+            assert_eq!(out, if declared { &b""[..] } else { b"ab" });
+        }
+        assert_eq!(Artifact::Binary.budget(MAX_ARCHIVE), u64::MAX);
+    }
     /// 内存中的 HTTP 响应与真实响应走同一个落盘循环；不连网也能核对最后的字节数。
     #[tokio::test]
     async fn completed_download_reports_bytes_with_or_without_a_total() {
@@ -915,12 +1093,47 @@ mod tests {
             SAMPLE
                 .scope(std::cell::Cell::new(None), async {
                     OBSERVER
-                        .scope(observer, save_download(resp, &dir.path().join("asset")))
+                        .scope(observer, save_download(resp, &dir.path().join("asset"), 3))
                         .await
                         .unwrap();
                     assert_eq!(SAMPLE.with(|s| s.get()), Some((3, total)));
                 })
                 .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_download_failure_redacts_urls_in_messages_and_state() {
+        use crate::install::state::{self, InstallSource, InstallState};
+        let ctx = DownloadCtx {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            version: "0.2.0".into(),
+            target: runtime_target(),
+            variant: crate::install::force::VARIANT_HEADLESS,
+            cpu_suffix: "",
+        };
+        let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = bound.local_addr().unwrap();
+        drop(bound);
+        let secret = "fixture_private_query_token";
+        let chain = [ChainStep::Url {
+            url: format!("http://{addr}/{{asset}}?key={secret}"),
+        }];
+        let home = tempfile::tempdir().unwrap();
+        let error = fetch_artifact(&ctx, &chain, Artifact::Binary, home.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "install_download_failed");
+        let mut install = state::create_new_in(
+            home.path(),
+            InstallState::new_marking("0.2.0", InstallSource::Url),
+        )
+        .unwrap();
+        state::fail_in(home.path(), &mut install, &error);
+        let state = std::fs::read_to_string(state::state_path_in(home.path())).unwrap();
+        for msg in [error.message, state] {
+            assert!(!msg.contains(secret), "{msg}");
+            assert!(msg.contains("[URL redacted]"), "{msg}");
         }
     }
 
@@ -947,9 +1160,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "install_download_failed");
-        assert!(
-            err.message.contains("全失败") && err.message.contains("[url]"),
-            "{err}"
+        let super::super::reason::Cause::Sources { failures, .. } = err.into_cause() else {
+            panic!("expected source failures")
+        };
+        assert_eq!(
+            failures
+                .iter()
+                .map(|(source, _)| source.as_str())
+                .collect::<Vec<_>>(),
+            ["url", "url"]
         );
     }
 }

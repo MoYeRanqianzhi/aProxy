@@ -6,24 +6,28 @@
 //! 逐个重启、把结果说给用户。`restart all` 逐实例处理，失败的跳过、其余照常重启，最后汇总：
 //! 结局是 `restarted`、`failed` 之一，有成有败时退出码 5。
 
+#[path = "../i18n/restart.rs"]
+mod restart_text;
+use super::stop::text as stop_text;
 use aproxy::daemon::{self, InstanceRecord};
 use aproxy::ops::restart::{PrecheckError, RestartFailure, restart_instance};
 use aproxy::ops::stop::{StopFailure, StopMode};
 use aproxy::ops::target::{self, Empty, SelectError};
+use aproxy_ipc::i18n::{Lang, current};
 use serde_json::json;
 
 use super::stop::{
-    ambiguous, fail_unresponsive_skipped, require_idle_for_threshold, stop_failure, stopped_line,
+    ambiguous, fail_skipped, require_idle_for_threshold, stop_failure, stopped_line,
     unknown_target, unresponsive,
 };
 use super::{Failure, Results, port_value, say};
 
 /// 目标没在运行：restart 不启动它，`target_not_running`（4）。`target` 为 None 表示命令行上
 /// 没写目标。
-fn not_running(target: Option<&str>, message: String) -> Failure {
-    Failure::new(
+fn not_running(target: Option<&str>, message: impl Fn(Lang) -> String) -> Failure {
+    Failure::rendered(
         "target_not_running",
-        format!("{message}\nrestart 只重启运行中的实例，不启动新实例；要启动用 aproxy start"),
+        |lang| restart_text::not_running(lang, &message(lang)),
         json!({"target": target}),
     )
 }
@@ -33,89 +37,136 @@ pub(crate) async fn handle_restart_cmd(
     target: Option<String>,
     threshold: Option<u64>,
     force: bool,
+    formats: Vec<String>,
+    launch: aproxy::spec::Launch,
     json: bool,
-) {
-    require_idle_for_threshold("restart", target.as_deref(), threshold, json);
+) -> u8 {
+    let format_op = if formats.is_empty() {
+        None
+    } else {
+        if force || threshold.is_some() {
+            return Failure::rendered(
+                "usage",
+                |l| restart_text::format_flags(l).to_owned(),
+                json!({"reason":"format_selection"}),
+            )
+            .report(json);
+        }
+        let all = formats.iter().any(|n| n == "all");
+        if (all && formats.len() != 1)
+            || formats
+                .iter()
+                .any(|n| n.is_empty() || n.len() > 64 || n.chars().any(char::is_control))
+        {
+            return Failure::rendered(
+                "usage",
+                |l| restart_text::format_selection(l).to_owned(),
+                json!({"reason":"format_selection"}),
+            )
+            .report(json);
+        }
+        Some(daemon::FormatOp::Restart {
+            names: (!all).then_some(formats),
+        })
+    };
+    if let Err(f) = require_idle_for_threshold("restart", target.as_deref(), threshold) {
+        return f.report(json);
+    }
     let mode = StopMode::from_force(force);
     let mut results = Results::new(target.as_deref());
     let selection = match target::select(target.as_deref(), threshold, force).await {
         Ok(selection) => selection,
-        Err(SelectError::UnknownTarget { target }) => unknown_target(&target).exit(json),
-        Err(SelectError::Ambiguous { ports }) => ambiguous("restart", &ports).exit(json),
+        Err(SelectError::UnknownTarget { target }) => return unknown_target(&target).report(json),
+        Err(SelectError::Ambiguous { ports }) => return ambiguous("restart", &ports).report(json),
         Err(SelectError::NotRunning {
             target,
             config_path,
-        }) => not_running(
-            Some(&target),
-            format!(
-                "别名 {target}（配置 {}）当前未在运行。",
-                config_path.display()
-            ),
-        )
-        .exit(json),
-        Err(SelectError::NothingOnPort { port }) => not_running(
-            Some(&port),
-            format!("端口 {port} 上没有运行中的 aProxy 实例。"),
-        )
-        .exit(json),
+        }) => {
+            return not_running(Some(&target), |lang| {
+                stop_text::no_alias(lang, &target, config_path.display())
+            })
+            .report(json);
+        }
+        Err(SelectError::NothingOnPort { port }) => {
+            return not_running(Some(&port), |lang| restart_text::no_port(lang, &port))
+                .report(json);
+        }
+        Err(SelectError::Incompatible { port, reason }) => {
+            let failure = super::incompatible_instance(&port, &reason);
+            eprintln!("{}", failure.terminal());
+            results.failed(&port, "failed", &failure);
+            return results.finish(json);
+        }
         Err(SelectError::Unresponsive { target, port, pid }) => {
             let failure = unresponsive(target.as_deref(), &port, pid);
-            eprintln!("{}", failure.message);
+            eprintln!("{}", failure.terminal());
             results.failed(&port, "failed", &failure);
-            results.finish(json)
+            return results.finish(json);
         }
     };
-    fail_unresponsive_skipped(&selection, &mut results);
+    fail_skipped(&selection, &mut results);
     match selection.empty {
         // 没写目标却一个运行中的实例都没有：要重启的那个实例不存在
         Some(Empty::NoneRunning)
             if target.is_none() && selection.unresponsive_skipped.is_empty() =>
         {
-            not_running(None, "没有运行中的 aProxy 实例。".to_string()).exit(json)
+            return not_running(None, |lang| super::status::text::none(lang).to_owned())
+                .report(json);
         }
         // all：没有运行中的实例就是没有要重启的，无事可做
         Some(Empty::NoneRunning) if selection.unresponsive_skipped.is_empty() => {
-            say(json, "没有运行中的 aProxy 实例。")
+            say(json, super::status::text::none(current()))
         }
         Some(Empty::NoneIdle { idle_secs }) => {
-            say(json, format!("没有闲置超过 {idle_secs} 秒的实例。"))
+            say(json, stop_text::none_idle(current(), idle_secs))
         }
         _ => {}
     }
-    let exe = std::env::current_exe().expect("无法定位自身可执行文件");
+    if let Some(op) = format_op {
+        for info in &selection.instances {
+            restart_formats(info, &op, &mut results, json).await;
+        }
+        say(json, restart_text::format_config(current()));
+        return results.finish(json);
+    }
+    let exe = std::env::current_exe().expect("cannot locate the current executable");
     // 多实例时最后再汇总一遍：逐条失败信息可能已被后续实例的输出冲散
     let mut failed: Vec<(String, &'static str)> = Vec::new();
     for info in &selection.instances {
         let port = daemon::port_of(&info.listen_addr).to_string();
-        match restart_instance(info, mode, &exe).await {
+        match restart_instance(info, mode, &exe, &launch).await {
             Ok(done) => {
                 say(json, stopped_line(info, done.stopped));
                 // 这一项的端口是新实例实际监听的：配置改了端口时它与旧实例的不同
                 let new_port = daemon::port_of(&done.live.instance.listen_addr);
                 say(
                     json,
-                    format!(
-                        "已重启（端口 {new_port}）\n  pid: {}（旧 pid {}）\n  监听: http://{}",
-                        done.live.instance.pid, done.old_pid, done.live.instance.listen_addr
+                    restart_text::done(
+                        current(),
+                        new_port,
+                        done.live.instance.pid,
+                        done.old_pid,
+                        &done.live.instance.listen_addr,
                     ),
                 );
                 results.ok(new_port, "restarted", None);
             }
             Err(failure) => {
                 let state = match &failure {
-                    RestartFailure::Starting => {
-                        "Instance is still starting; no restart was attempted."
-                    }
-                    RestartFailure::Unsupported => "没有可用来重新拉起它的记录，旧实例保持运行",
-                    RestartFailure::Precheck(_) => "预检未通过，旧实例保持运行",
+                    RestartFailure::Starting => restart_text::starting_state(current()),
+                    RestartFailure::Unsupported => restart_text::unsupported_state(current()),
+                    RestartFailure::Precheck(_) => restart_text::precheck_state(current()),
                     RestartFailure::Stop(StopFailure::GenerationChanged) => {
-                        "The current instance was not stopped."
+                        restart_text::changed_state(current())
                     }
-                    RestartFailure::Stop(_) => "停止未确认，未启动新实例",
-                    RestartFailure::Start { .. } => "旧实例已停止、新实例未就绪，服务已中断",
+                    RestartFailure::Stop(_) => restart_text::stop_state(current()),
+                    RestartFailure::UnconfirmedReplacement => {
+                        restart_text::unconfirmed_state(current())
+                    }
+                    RestartFailure::Start { .. } => restart_text::start_state(current()),
                 };
                 let failure = restart_failure(info, &port, failure, json);
-                eprintln!("{}", failure.message);
+                eprintln!("{}", failure.terminal());
                 results.failed(&port, "failed", &failure);
                 failed.push((port, state));
             }
@@ -123,15 +174,110 @@ pub(crate) async fn handle_restart_cmd(
     }
     if !failed.is_empty() && selection.instances.len() > 1 {
         eprintln!(
-            "\n{} 个实例中有 {} 个重启失败（已跳过，其余照常重启）：",
-            selection.instances.len(),
-            failed.len()
+            "{}",
+            restart_text::failed_count(current(), selection.instances.len(), failed.len())
         );
         for (port, state) in &failed {
-            eprintln!("  端口 {port}：{state}");
+            eprintln!("{}", restart_text::state(current(), port, state));
         }
     }
     results.finish(json)
+}
+
+/// 只在已核验身份的连接上操作，失败没有退回到重启实例的路径。计数与输出项都是逐条目。
+async fn restart_formats(
+    info: &InstanceRecord,
+    op: &daemon::FormatOp,
+    results: &mut Results,
+    json: bool,
+) {
+    use aproxy_ipc::{
+        client::{IpcError, RunIdentity, TransportIssue, format_for_run_in},
+        wire::{RestartOutcome, RestartReport},
+    };
+    let port = daemon::port_of(&info.listen_addr);
+    let expected = RunIdentity {
+        pid: info.pid,
+        instance_id: info.instance_id.clone(),
+    };
+    let report = format_for_run_in(&daemon::run_dir(), port, &expected, op)
+        .await
+        .and_then(|v| {
+            serde_json::from_value::<RestartReport>(v).map_err(|e| {
+                IpcError::Protocol(TransportIssue::ReplyFormat {
+                    error: e.to_string(),
+                })
+            })
+        });
+    match report {
+        Ok(report) => {
+            let safe = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+            for entry in report.entries {
+                let mut item = match &entry {
+                    RestartOutcome::Restarted {
+                        name,
+                        program,
+                        version,
+                    } => {
+                        say(
+                            json,
+                            restart_text::format_done(
+                                current(),
+                                port,
+                                &safe(name),
+                                &safe(program.as_deref().unwrap_or("")),
+                                &safe(version.as_deref().unwrap_or("")),
+                            ),
+                        );
+                        results.ok += 1;
+                        results.item(port, "restarted")
+                    }
+                    RestartOutcome::HandshakeFailed { name, reason } => {
+                        eprintln!(
+                            "{}",
+                            restart_text::format_failed(
+                                current(),
+                                port,
+                                &safe(name),
+                                &safe(reason)
+                            )
+                        );
+                        results.failed.push(aproxy_ipc::code::EXIT_FAILED);
+                        results.item(port, "handshake-failed")
+                    }
+                };
+                item.extend(
+                    serde_json::to_value(entry)
+                        .unwrap()
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                item.insert("configReloaded".into(), report.config_reloaded.into());
+                results.items.push(item.into());
+            }
+        }
+        Err(e) => {
+            let reason = match &e {
+                IpcError::Remote { code, .. } => code.as_str(),
+                IpcError::RunChanged => "run_changed",
+                _ => "ipc",
+            };
+            let failure = Failure::rendered(
+                "format_restart_failed",
+                |l| {
+                    if reason == "unknown_op" {
+                        restart_text::format_unsupported(l, port)
+                    } else {
+                        restart_text::format_refused(l, port, &e.render(l))
+                    }
+                },
+                json!({"port":port_value(port),"reason":reason}),
+            );
+            eprintln!("{}", failure.terminal());
+            results.failed(port, "failed", &failure);
+        }
+    }
 }
 
 /// 一个实例没能重启：失败所处的阶段决定码与说明。旧实例已经停下的那一种，先说它是怎样停下的
@@ -143,35 +289,26 @@ fn restart_failure(
     json: bool,
 ) -> Failure {
     match failure {
-        RestartFailure::Starting => Failure::new(
+        RestartFailure::Starting => Failure::rendered(
             "command_failed",
-            format!("Instance on port {port} is still starting; retry after it begins serving."),
+            |lang| restart_text::starting(lang, port),
             json!({}),
         ),
-        RestartFailure::Unsupported => Failure::new(
+        RestartFailure::Unsupported => Failure::rendered(
             "restart_unsupported",
-            format!(
-                "端口 {port} 未重启：这个实例没有可用来重新拉起它的记录（前台运行的实例要在它自己的终端里重启），旧实例保持运行。"
-            ),
+            |lang| restart_text::unsupported(lang, port),
             json!({"port": port_value(port)}),
         ),
-        RestartFailure::Precheck(reason) => {
-            let mut failure = precheck_failure(port, reason);
-            failure.message = format!(
-                "端口 {port} 未重启：预检未通过，旧实例保持运行。\n{}",
-                failure.message
-            );
-            failure
-        }
+        RestartFailure::Precheck(reason) => precheck_failure(port, reason)
+            .context(|lang, cause| restart_text::precheck(lang, port, cause)),
         RestartFailure::Stop(stop @ StopFailure::GenerationChanged) => stop_failure(info, &stop),
-        RestartFailure::Stop(stop) => {
-            let mut failure = stop_failure(info, &stop);
-            failure.message = format!(
-                "{}\n端口 {port} 停止未确认，重启中止（未启动新实例，以免与旧实例争抢端口）。",
-                failure.message
-            );
-            failure
-        }
+        RestartFailure::Stop(stop) => stop_failure(info, &stop)
+            .context(|lang, cause| restart_text::stop_failed(lang, port, cause)),
+        RestartFailure::UnconfirmedReplacement => Failure::rendered(
+            "command_failed",
+            |lang| restart_text::unconfirmed(lang, port),
+            json!({"port": port_value(port), "reason": "generation_changed"}),
+        ),
         RestartFailure::Start {
             stopped,
             error,
@@ -179,13 +316,14 @@ fn restart_failure(
         } => {
             say(json, stopped_line(info, stopped));
             // 期望状态记录还在：看护者会继续按它重拉，用户排除原因后也可以自己执行 restore
-            let mut message = format!(
-                "端口 {port} 重启失败（旧实例已停止，该端口服务已中断）：{error}{}\n修正上述问题后执行 aproxy restore 恢复服务（看护者开着的话也会自动重试）。",
-                error.startup_log().map(|l| l.excerpt()).unwrap_or_default(),
-            );
-            if let Some(path) = config_path {
-                message.push_str(&format!("\n  配置: {}", path.display()));
-            }
+            let message = |lang| {
+                let mut message =
+                    restart_text::failed(lang, port, &error.render(lang), &error.excerpt(lang));
+                if let Some(path) = &config_path {
+                    message.push_str(&restart_text::config(lang, path.display()));
+                }
+                message
+            };
             super::spawn_failure(&error, message)
         }
     }
@@ -196,20 +334,20 @@ fn restart_failure(
 /// `port_in_use` 或 `start_failed`（1）。
 fn precheck_failure(port: &str, reason: PrecheckError) -> Failure {
     match reason {
-        PrecheckError::RecordUnreadable { reason } => Failure::new(
+        PrecheckError::RecordUnreadable { reason } => Failure::rendered(
             "restart_unsupported",
-            format!("这个实例的期望状态记录读不懂：{reason}"),
+            |lang| restart_text::unreadable(lang, &reason.diagnostic().render(lang)),
             json!({"port": port_value(port)}),
         ),
-        PrecheckError::ConfigMissing { path } => Failure::new(
+        PrecheckError::ConfigMissing { path } => Failure::rendered(
             "target_not_found",
-            format!("配置文件已不存在（{}）", path.display()),
+            |lang| restart_text::missing(lang, path.display()),
             json!({"target": path.display().to_string()}),
         ),
         PrecheckError::Config(error) => super::start::config_failure(&error),
-        PrecheckError::PortTaken { port, pid } => Failure::new(
+        PrecheckError::PortTaken { port, pid } => Failure::rendered(
             "port_in_use",
-            format!("新配置的监听端口 {port} 上已有 aProxy 实例（pid {pid}）在运行"),
+            |lang| restart_text::taken(lang, pid, &port),
             json!({"port": port_value(&port), "owner": "aproxy"}),
         ),
         PrecheckError::Bind { listen_addr, error } => super::bind_failure(&listen_addr, &error),

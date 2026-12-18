@@ -11,18 +11,20 @@
 - [protect-production-instances](memory/2026-09-07-protect-production-instances.md) — 铁律+教训：绝不 stop 用户生产实例（stop default 曾命中 12345 并实际停掉（已即时恢复））；破坏性测试前备好即时恢复 [[protect-production-instances]] [[daemon-model]]
 - [panic-abort-outlook](memory/2026-09-07-panic-abort-outlook.md) — abort 展望（遥遥无期）：实测省 32% 体积（4.06→2.77MB），待代码足够安全成熟且需更多优势时才考虑，须配看门狗 [[panic-abort-outlook]] [[daemon-model]]
 - [release-engineering](memory/2026-09-07-release-engineering.md) — 发布工程铁则：正式发布起 GitHub 必构建指令集多版本（baseline + x86-64-v3），必然项非展望 [[release-engineering]] [[daemon-model]]
-- [aproxy-cli-skill-versioning](memory/2026-09-07-aproxy-cli-skill-versioning.md) — aproxy-cli skill（.claude/skills/）版本化策略：latest 直改小版本、大版本才留存 references/<版本>/ 每版一 compatibility（alpha→0.1.0 经用户同意不留存，0.1→0.2 按 D-9 也不留存）；CLI/配置/行为变更必须同步更新 skill [[aproxy-cli-skill-versioning]]
+- [skill-version-folders](memory/skill-version-folders.md) — **每次修改 skill 必看**：按版本号分文件夹（latest 放最新，不兼容的旧线存档成如 0.1.x/ 的文件夹，名字看得出兼容范围），兼容就接着改，不兼容先存档；优先在原文上改，不整份重写 [[skill-version-folders]]
+- [aproxy-cli-skill-versioning](memory/2026-09-07-aproxy-cli-skill-versioning.md) — skill 放在仓库 .agents/skills，安装时往 ~/.agents 与 ~/.claude 放极简指路 skill；现有版本文件夹；改行为必须同步更新 skill [[aproxy-cli-skill-versioning]]
 - [unix-first-test](memory/2026-09-10-unix-first-test.md) — unix 分支首次实机（Ubuntu）：看门狗曾整体失效+extern 符号名两处 P0 已修；mock Content-Length 错标教训；APROXY_RUN_DIR 平台语义待决策 [[daemon-model]] [[review-findings]]
 - [unix-stress-review](memory/2026-09-10-unix-stress-review.md) — 压力实测审查全记录：S1-S6 修复+独立复验+R1/R2 关闭（75afe6b）+纯净性核查（功能稿完整封装于 stash@{0}，HEAD 零残留，双平台复验全绿 p7 7/7）；分支可合并；并行 cargo 竞争假编译错误教训 [[unix-first-test]] [[identity-no-name]] [[daemon-model]]
 - [identity-no-name](memory/2026-09-10-identity-no-name.md) — 用户定调：进程身份判定严禁依赖二进制名称（严重谬误）；2026-10-04 已实施 pid + 进程创建时间（`src/process.rs` 的 `record_identity`），改身份、收养、处决逻辑前回想 [[unix-stress-review]] [[criticism-not-authorization]]
 - [criticism-not-authorization](memory/2026-09-10-criticism-not-authorization.md) — 教训：用户批评 ≠ 实施授权，先对齐修正方案再动手；平台共享语义重构不塞进单平台修复分支；方向稿 stash 留档规范 [[identity-no-name]]
 - [trusted-publishing-p0](memory/2026-09-11-trusted-publishing-p0.md) — 渠道 P0 落地：npm(@meowo 10 包)/crates.io/binstall 全自动 OIDC 发布（tag 即发）；关键坑：npm GAT IP 白名单杀 CI token 路径、npm TP 绑定强制人类 2FA 而 crates.io 有 API、cargo include 前导 / 锚定；2026-10-11 headless 10 个 npm 包种子发布，npm trust 只能所有者 2FA（GAT 403）；crates.io 新包种子发布：aproxy-desktop #25198（10-13）、aproxy-ipc #33128（11-11） [[daemon-model]]
 - [安全铁则：绝不按名杀 aproxy.exe](memory/2026-09-11-never-kill-aproxy-by-name.md) — 2026-09-11 实际事故：记忆 pid 过期+会话经 aproxy 代理，批量杀=断用户会话；测试守护只走 APROXY_HOME+stop <端口>
-- [install 实测深坑集](memory/2026-09-11-install-pitfalls.md) — tokio runtime drop 等无限任务须硬退/IPC 消失≠进程终止（退出码判死）/spawn_detached 只继承父 env（库层测试须 set_var）/测试端口 bind 试探+两段等待; a valid IPC reply does not make an instance restartable
+- [install 实测深坑集](memory/2026-09-11-install-pitfalls.md) — tokio runtime drop 等无限任务须硬退/IPC disappearance is not termination (Windows: signalled handle, not exit code)/spawn_detached 只继承父 env（库层测试须 set_var）/测试端口 bind 试探+两段等待; a valid IPC reply does not make an instance restartable
 - [CI unix 编译盲区](memory/2026-09-11-ci-unix-blindspot.md) — 918ea33 的 unix job 红着没人看就报了收尾；push 后必须 gh run list 确认 CI 绿；unix-only 改动本地无法编译验证时交 WSL/CI 裁决；现行 windows/ubuntu 为门禁、macos 已知红；2026-10-06 复发四坑（平台门控调用方致 unix 死代码、启动顺序致 run 目录未建、errno 假设、unix 测试里 Child 未 wait 触发 zombie_processes），改 unix 路径后先等 ubuntu 结论再叠加；2026-10-12 起推送前可在本机用 clang + 三个 C 头文件桩交叉 check/clippy Linux 目标
 - [install 在线深度实测](memory/2026-09-12-install-online-deep-test.md) — WSL 3 轮 16 场景全 PASS；挖出在线主路径状态机缺口/skill 下载目录自毁/产物缺 755/版本回写缺失；musl 回退 + npm latest 兜底；测试 tag 发布全坑集
 - [release 版本对齐](memory/2026-09-12-release-version-alignment.md) — build+publish 双 job 对齐 tag 版本（python 显式 utf-8 + \r?\n + --allow-dirty）；alpha.10/11 被 t 标签抢注正式版顺延 alpha.12；测试 tag 一次性（失败必须 bump tN）；tN 被选版排除但仍会把 npm next 移到测试构建，演练建议改用 rc.N
-- [macOS 支持必须完成](memory/2026-09-12-macos-support-required.md) — 用户 2026-09-12 定调：后续协作者在 macOS 真机实现（2026-10-04：0.1.0 不处理 macOS，无测试机）；现状看护者/install 在 macOS 坏（/dev/shm 与 /proc 皆为 Linux 专用，is_aproxy_process 对活进程误判 false）；含逐行影响面、libproc 实现方向与验收标准
+- [macOS release requirement](memory/2026-09-12-macos-support-required.md) -- The 0.2.0 decision, macOS CI failures block merges and releases (2026-11-26), original limitations and acceptance criteria; see W8 progress.
+- [Darwin exit evidence](memory/darwin-exit-evidence.md) -- How to distinguish a live child, an unreaped zombie and a reused PID without changing the ledger.
 - [install 三平台实测记录](memory/2026-09-11-install-three-platform-e2e.md) — Windows/Ubuntu/WSL 全量+e2e 全绿；挖出 5 个真 bug（unix 编译面×2、平台硬编码测试、库层 IPC 环境泄漏、有实例 swapping 续作状态机拒绝）；WSL TUN 劫持 TLS 的绕法与 e2e 脚本坑集
 - [仅转发模式](memory/2026-09-14-forward-only.md) — forward_only（alpha.12）：放弃重试/缓冲/心跳换真流式直通（可信上游的显式取舍），config.toml + settings.json 分层；分支点/流式/透传与「不得 unwrap」消费点约束 [[forward-only]] [[alias-settings]] [[disconnect-billing-protection]]
 - [压缩体检查盲区](memory/2026-09-14-compressed-body-inspection.md) — 用户实测：Cloudflare 的 brotli 404 页在日志里只剩 hex；根因是检查路径跑在压缩字节上，连带 is_error_body / is_stream_error_body 静默失效（200+error JSON 不重试）；修法=检查解一份副本、转发不解码；mock 不压缩是 220 项全绿仍漏掉此 bug 的原因；附测试守护泄漏锁 exe 的现场 [[log-mojibake]] [[ci-unix-blindspot]]
@@ -36,8 +38,25 @@
 - [Codex 流空闲超时](memory/2026-10-04-codex-stream-idle-timeout.md) — Codex 按 SSE 事件计 300s 空闲（eventsource-stream 丢弃注释，aProxy 心跳续不了命），超时重连 5 次后失败；provider 须设 stream_idle_timeout_ms=86400000（源码 + 正反黑盒实测）[[claude-code-stream-watchdogs]]
 - [Gemini CLI 与保活](memory/2026-10-04-gemini-cli-sse-parsing.md) — Gemini 流请求不触发保活（默认可用但受写死的 300s 响应头超时限制）；注释心跳会触发 @google/genai 1.30.0 解析 bug 吞掉整段响应，空行前缀无害（真实客户端实测）[[codex-stream-idle-timeout]]
 - [agent 客户端流超时调研](memory/2026-10-04-agent-client-timeouts-survey.md) — 判断法（字节级续得住、事件级续不住）+ Qwen Code / dsh / pi / OpenCode / Aider / Cline / Roo / Kimi 的源码依据与核实程度 [[codex-stream-idle-timeout]] [[gemini-cli-sse-parsing]]
-- [0.2.0 定调](memory/2026-10-11-0.2.0-direction.md) — 用户 2026-10-11：去掉全部兼容（含 0.1.0 原地升级）、前瞻稳定优先、给人看的 i18n 给 agent 的固定英文、注释文档仍中文、Tauri 编进本体默认启用（另出无 UI 版）、Mica 默认关、新增 aproxy skill 命令 [[ipc-v1-upgrade-contract]]
+- [0.2.0 定调](memory/2026-10-11-0.2.0-direction.md) — 用户 2026-10-11：去掉全部兼容（含 0.1.0 原地升级）、前瞻稳定优先、给人看的 i18n 给 agent 的固定英文、注释文档仍中文、Tauri 编进本体默认启用（另出无 UI 版）、Mica 默认关、新增 aproxy skill 命令；默认无条件无限重试，等与停只由 format 决定，本体不自行放弃、不本地应答、不读 Retry-After [[ipc-v1-upgrade-contract]]
 - [桌面界面风格](memory/2026-10-11-ui-design-style.md) — 用户要求：新颖、略高对比、鲜艳不刺眼、柔和圆润可爱、有动效；先浏览器原型审风格，通过后再接入与做日志性能 [[0.2.0-direction]]
 - [IPC v1 与升级契约](memory/2026-10-06-ipc-v1-upgrade-contract.md) — 跨版本永久接口清单（.pid/.restore/claim/install.state 词表/socket 路径/CLI 含 --handover-from）、早交接由目标版本驱动；0.1.x 兼容层已于 W1 删除，0.1.0 的安装器在交换前失败 [[install-pitfalls]] [[ci-unix-blindspot]]; why the JSON waiter needs the terminal state after cleanup
 - [0.2.0 的配置与设置形状](memory/2026-11-17-config-settings-shape.md) — config.toml、settings.json 的新键、严格解析、分层与写回在哪实现；旧记忆里的 0.1.x 键名按它换；运行时字段名没改；凭据随目标继承 [[config-settings-shape-0-2-0]]
 - [请求历史](memory/2026-11-19-request-history.md) — 体为什么拷贝而不零拷贝、量出来的四处开销（1 MiB 缓冲的释放、多开一次文件、锁里释放、事件逐个写）、几个百分点的差别怎么量 [[request-history]]
+- [Windows login restore carrier](memory/desktop-login-carrier.md) -- Why the per-home Run command uses the headless system console host and how to remeasure it.
+- [CLI language and stored evidence](memory/cli-language-evidence.md) -- When a later reader can localize a recorded failure, and when the original evidence must survive.
+- [Desktop extension trust](memory/desktop-extension-trust.md) -- 扩展包与主题包不做沙箱与授权，只在安装前逐条弹窗讲清风险（用户 2026-11-23 裁定）。
+- [Security contributions](memory/security-contributions.md) -- 给审查 skill 补危险信号：只增不减、先查重，PR 披露发现来源与 AI 参与程度；默认 PR 模板对所有 PR 问简版披露（用户 2026-11-23）。
+- [Desktop package origins and provenance](memory/desktop-package-origins.md) -- 包资源的地址要保留层级、style-src 不能带 nonce；仓库事实只有在原始 ZIP 的摘要对上 release asset 时才描述这个包。
+- [Format process generations](memory/format-process-generations.md) -- 单独重启 format 时，哪些状态要跨代保留、哪些不能，旧的流式响应怎样收尾。
+- [Desktop window chrome](memory/desktop-window-chrome.md) -- 三个平台都用自定义标题栏（Linux 自己画窗口按钮），页面不许出现横向滚动条、滚动条跟界面同风格，渲染对不对只认截图（用户 2026-11-24/25）。
+- [Desktop screenshots](memory/desktop-screenshots.md) -- 截图全自动：main 上的工作流截三平台、强推 screenshots 分支，README 直接引用该分支的图（main 不存图）；用演示数据、Windows 11、不许缩放。
+- [README voice](memory/readme-voice.md) -- 改 README 前看：首屏依次是纯粹、高性能、不失败；典故要留；性能只写 benchmark 的实测数字，不写过头。
+- [Legacy migration validation](memory/migration-validation-boundary.md) -- Why identifying a legacy file, inventorying its paths and certifying a rewrite use different readers.
+- [Parallel Codex tasks](memory/parallel-codex-tasks.md) -- 用户允许没有冲突的任务并行：各用独立 worktree、分支与 CARGO_TARGET_DIR；改同一批文件的仍排队（2026-11-26）。
+- [Launch provenance](memory/launch-provenance.md) -- Why one-start evidence belongs outside the spec even when an older binary receives it.
+- [Desktop card display context](memory/desktop-card-display-context.md) -- Why source-redacted run text still needs a matching desktop survey.
+- [Request poll stack](memory/request-poll-stack.md) -- Distinguish a Windows instance stack overflow during response delivery from a startup or clock race.
+- [Windows DACL query](memory/windows-dacl-query.md) -- Windows Server 2025 上 DACL 与属主、标签等放进同一次查询会清掉 ACE 的继承标志（ID）；DACL 必须单独查询、同口径比较
+- [mio named pipe double free](memory/windows-named-pipe-mio-double-free.md) -- Windows 上命令以 0xC0000374 无声退出：mio <= 1.2.3 的命名管道在读写刚提交就失败时多释放一次；锁在 1.2.4 以上，再出现按新问题查
+- [CI Windows crash dumps](memory/ci-windows-crash-dumps.md) -- Actions 的 Windows shell 自带 SEM_NOGPFAULTERRORBOX，测试拉起的进程崩溃不交给 WER；ci.yml 在测试步骤的同一个 pwsh 里先清掉它，转储才留得下

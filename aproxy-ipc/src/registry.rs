@@ -1,6 +1,7 @@
 //! Home-scoped registry records and liveness probes. No function writes a record,
-//! removes a stale entry or terminates a process. Disk types describe the private
-//! launch format as well; they must not be used as UI DTOs.
+//! removes a stale entry or terminates a process. Discovery exposes only the restore configuration path,
+//! never launch overrides or the captured environment.
+use crate::i18n::diagnostic::Reason;
 use crate::{
     client::ipc_ping_in,
     wire::{InstanceRecord, InstanceStatus},
@@ -65,7 +66,7 @@ pub fn registry_instances_in(run_dir: &std::path::Path) -> Vec<InstanceRecord> {
         {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(entry.path())
+        if let Ok(content) = record_text(&entry.path())
             && let Some(info) = parse_instance_file(&content)
         {
             out.push(info);
@@ -87,7 +88,7 @@ pub fn registry_pids_in(run_dir: &std::path::Path) -> Vec<u32> {
 
 /// 读取单个端口的注册表记录（只读，不探活；不存在/读不懂 → None）。
 pub fn read_instance_file_in(run_dir: &std::path::Path, port: &str) -> Option<InstanceRecord> {
-    let content = std::fs::read_to_string(instance_file_path_in(run_dir, port)).ok()?;
+    let content = record_text(&instance_file_path_in(run_dir, port)).ok()?;
     parse_instance_file(&content)
 }
 
@@ -100,7 +101,10 @@ pub fn live_record_in(run_dir: &Path, port: &str) -> Option<InstanceRecord> {
 
 /// 一个端口上有没有本 home 的实例进程：应答控制通道的，或不应答但进程经核验仍在的。
 pub async fn port_has_instance_in(run_dir: &Path, port: &str) -> bool {
-    ipc_ping_in(run_dir, port).await.is_ok() || live_record_in(run_dir, port).is_some()
+    match ipc_ping_in(run_dir, port).await {
+        Ok(_) => true,
+        Err(e) => e.incompatible_ping_reason().is_some() || live_record_in(run_dir, port).is_some(),
+    }
 }
 
 /// 实例记录的文件名后缀：文件是 `<端口>.instance.json`。
@@ -119,6 +123,9 @@ pub struct InstanceSurvey {
     /// 取自注册表记录（启动时刻的快照）。aproxy 无法经 IPC 优雅停止它们，只能
     /// `stop --force`（终止前同样核验身份）
     pub unresponsive: Vec<InstanceRecord>,
+    /// A ping answered but could not be trusted. An identity-verified disk record may also
+    /// occur in `unresponsive` for inventory; it is not authority to act on this endpoint.
+    pub incompatible: BTreeMap<String, (InstanceRecord, String)>,
 }
 
 /// Return only responsive records from the supplied registry.
@@ -134,10 +141,12 @@ pub async fn list_instances_in(dir: &std::path::Path) -> Vec<InstanceStatus> {
 pub async fn survey_instances_in(dir: &std::path::Path) -> InstanceSurvey {
     let mut out = Vec::new();
     let mut unresponsive = Vec::new();
+    let mut incompatible = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return InstanceSurvey {
             responsive: out,
             unresponsive,
+            incompatible,
         };
     };
     for entry in entries.flatten() {
@@ -148,7 +157,7 @@ pub async fn survey_instances_in(dir: &std::path::Path) -> InstanceSurvey {
         {
             continue;
         }
-        let info = std::fs::read_to_string(entry.path())
+        let info = record_text(&entry.path())
             .ok()
             .and_then(|c| parse_instance_file(&c));
         // 读不懂的记录（损坏，或更新的版本写的）定位不了端口，跳过
@@ -171,7 +180,10 @@ pub async fn survey_instances_in(dir: &std::path::Path) -> InstanceSurvey {
                     unresponsive.push(info);
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                if let Some(reason) = error.incompatible_ping_reason() {
+                    incompatible.insert(port, (info.clone(), reason));
+                }
                 if record_identity(info.pid, &info.start) == RecordIdentity::Alive {
                     unresponsive.push(info);
                 }
@@ -183,6 +195,7 @@ pub async fn survey_instances_in(dir: &std::path::Path) -> InstanceSurvey {
     InstanceSurvey {
         responsive: out,
         unresponsive,
+        incompatible,
     }
 }
 
@@ -206,7 +219,7 @@ pub fn registry_find_pid_in(dir: &std::path::Path, pid: u32) -> Option<InstanceR
         {
             return None;
         }
-        std::fs::read_to_string(entry.path())
+        record_text(&entry.path())
             .ok()
             .and_then(|c| parse_instance_file(&c))
             .filter(|info| info.pid == pid)
@@ -243,7 +256,7 @@ pub enum RecordIdentity {
 
 /// 核验记录身份：`recorded_start` 为记录登记的启动标记。
 /// 「已退出但进程对象仍在」（unix zombie、Windows 被句柄维持的已退出对象）
-/// 一律算 Gone——它们的标记仍算得出且与登记一致，但进程已死，不能计入
+/// 一律算 Gone——即便标记仍算得出且与登记一致，进程也已死，不能计入
 /// 选举的存活集合，也不该被收养或处决。
 ///
 /// 空的登记值不是可比对的锚点（平台算不出标记时登记的就是空串）：这样的
@@ -278,36 +291,39 @@ pub fn process_exited(pid: u32) -> Option<bool> {
     process_platform::process_exited(pid)
 }
 
+#[cfg(target_os = "macos")]
+pub use process_platform::process_start_time;
+
 mod process_platform {
     #[cfg(windows)]
-    /// 进程是否已退出：OpenProcess + GetExitCodeProcess。退出后即使进程
-    /// 对象被其他句柄（Rust Child 等）维持，退出码也已确定——终止确认的
+    /// 进程是否已退出：用零超时等待进程句柄，不把合法退出码 259 当成存活。即使进程
+    /// 对象被其他句柄（Rust Child 等）维持，是否已发信号也已确定——终止确认的
     /// 唯一可靠判据（start_time 查询在对象被引用期间会误报存活）。
-    /// OpenProcess 失败（对象已彻底回收）= 已退出 → Some(true)。
+    /// 只有无此 pid 才算退出；权限等其它错误不是死亡证据。
     pub fn process_exited(pid: u32) -> Option<bool> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         };
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if handle == 0 {
-                return Some(true);
+                let error = std::io::Error::last_os_error();
+                return (error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32))
+                .then_some(true);
             }
-            let mut code: u32 = 0;
-            let ok = GetExitCodeProcess(handle, &mut code);
+            let wait = WaitForSingleObject(handle, 0);
             let _ = CloseHandle(handle);
-            if ok == 0 {
-                return None;
+            match wait {
+                windows_sys::Win32::Foundation::WAIT_OBJECT_0 => Some(true),
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT => Some(false),
+                _ => None,
             }
-            // STILL_ACTIVE(259) = 未退出；注意退出码恰为 259 的进程无法区分
-            // （Windows 文档明示的固有局限）——本仓库进程不用 259 作退出码
-            Some(code != 259)
         }
     }
     /// 进程是否已退出：/proc/<pid>/stat 的进程态——'Z'（zombie，已退出未
-    /// 收割）与文件不存在（已收割）都算已退出。macOS 无 /proc 回退
-    /// kill(pid,0)：ESRCH = 已退出；EPERM = 活着（权限拒绝但存在）。
+    /// 收割）与文件不存在（已收割）都算已退出。
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn process_exited(pid: u32) -> Option<bool> {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -322,38 +338,57 @@ mod process_platform {
         }
     }
 
-    /// macOS 没有 procfs；信号 0 只查询正 pid 的存在性。这里只认 ESRCH 为已退出，
-    /// EPERM 说明进程仍在；未收割的僵尸要等父进程收割之后才能观察到退出。
+    /// PROC_PIDTBSDINFO 的非零参数让内核也查未收割的进程；否则僵尸与不存在的 pid
+    /// 都返回 ESRCH。只接受完整结构，权限不足等失败不是进程已结束的证据。
     #[cfg(target_os = "macos")]
-    pub fn process_exited(pid: u32) -> Option<bool> {
-        let pid = i32::try_from(pid).ok().filter(|p| *p > 0)?;
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return Some(false);
+    fn bsd_info(pid: u32) -> std::io::Result<libc::proc_bsdinfo> {
+        use std::io::Error;
+        let pid = i32::try_from(pid).map_err(|_| Error::from_raw_os_error(libc::ESRCH))?;
+        if pid == 0 {
+            return Err(Error::from_raw_os_error(libc::EINVAL));
         }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::ESRCH) => Some(true),
-            Some(libc::EPERM) => Some(false),
-            _ => None,
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: PROC_PIDTBSDINFO 的输出布局就是 proc_bsdinfo；指针按该结构对齐，
+        // 指向的独占可写空间恰有 size 字节，调用期间一直有效。
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                1,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written == size {
+            // SAFETY: 该 flavor 成功写满一个完整结构才初始化了所有字段，短写不能读取。
+            Ok(unsafe { info.assume_init() })
+        } else if written <= 0 {
+            Err(Error::last_os_error())
+        } else {
+            Err(Error::from(std::io::ErrorKind::UnexpectedEof))
         }
     }
-}
 
-/// 启动时在命令行上给的覆盖，优先于文件。
-///
-/// 它也是拉起规格（[`InstanceSpec`]）里 `overrides` 的落盘形式：字段名就是
-/// config.toml 的键，只写出给过的那些。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Overrides {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listen_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_file: Option<String>,
+    /// macOS 在世进程的创建时刻，以 Unix 纪元以来的微秒表示。与台账 `m:秒.微秒`
+    /// 取自同一对内核字段；小数点后是不补零的整数，不能按十进制小数解析。
+    /// 进程已退出、系统不允许查询（例如跨用户）时都没有可核验的数字锚点。
+    #[cfg(target_os = "macos")]
+    pub fn process_start_time(pid: u32) -> Option<u64> {
+        let info = bsd_info(pid).ok()?;
+        (info.pbi_status != libc::SZOMB)
+            .then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+
+    /// macOS 在父进程 wait 之前也按进程态判死；只有 ESRCH 能证明 pid 已不在。
+    #[cfg(target_os = "macos")]
+    pub fn process_exited(pid: u32) -> Option<bool> {
+        match bsd_info(pid) {
+            Ok(info) => Some(info.pbi_status == libc::SZOMB),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Some(true),
+            Err(_) => None,
+        }
+    }
 }
 
 /// 本版本写出、也是本版本能读的最高记录格式版本。
@@ -361,38 +396,6 @@ pub const SCHEMA: u32 = 1;
 
 /// 期望状态记录的文件名后缀：`<端口>.restore.json`。
 pub const RESTORE_SUFFIX: &str = ".restore.json";
-/// 拉起规格。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct InstanceSpec {
-    pub schema: u32,
-    /// 配置文件的绝对路径。null = 没有配置文件，只靠覆盖参数与 settings.json 的全局默认
-    /// 启动；对这样的规格不做「配置文件还在不在」的检查
-    pub config_path: Option<String>,
-    /// 启动时在命令行上给过的覆盖，键就是 config.toml 的键
-    #[serde(default)]
-    pub overrides: Overrides,
-    /// 配置解析出的端口为 0（由系统分配）的实例，第一次启动后实际拿到的端口。再次拉起时，
-    /// 配置解析出的端口仍是 0 才用它：客户端配的是这个端口，恢复要回到同一个端口；配置
-    /// 已经改成固定端口时以配置为准。它不放进 `overrides`，因为覆盖的优先级高于配置，放在
-    /// 那里用户以后改的端口永远不生效
-    #[serde(default)]
-    pub pinned_port: Option<u16>,
-    /// 启动者环境里的代理变量与 `PATH`：null 表示启动者没设，拉起时在子进程里删掉它。
-    /// 重拉出来的实例因此走同一条网络路径，也找得到同一批 format 程序
-    #[serde(default)]
-    pub env: BTreeMap<String, Option<String>>,
-    /// 实例的日志文件。新启动时由拉起方生成随机名，restart、restore、看护者重拉都续写
-    /// 同一个文件。配置里写了 `log_file` 时实例用配置的路径，这个值只是没写时的去处
-    pub log_path: String,
-}
-
-impl InstanceSpec {
-    /// 配置文件路径；没有配置文件的规格返回 None。
-    pub fn config_file(&self) -> Option<PathBuf> {
-        self.config_path.as_deref().map(PathBuf::from)
-    }
-}
-
 /// 一条记录读不懂的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
@@ -406,12 +409,17 @@ pub enum Unreadable {
 
 impl std::fmt::Display for Unreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.diagnostic().fmt(f)
+    }
+}
+
+impl Unreadable {
+    /// 保留读记录失败的种类，使终端不必从英文说明猜测原因。
+    pub fn diagnostic(&self) -> Reason {
         match self {
-            Self::Io(e) => write!(f, "cannot read: {e}"),
-            Self::Parse(e) => write!(f, "not a valid record: {e}"),
-            Self::SchemaTooNew(schema) => {
-                write!(f, "written by a newer aproxy (schema {schema})")
-            }
+            Self::Io(e) => Reason::RecordRead { error: e.clone() },
+            Self::Parse(e) => Reason::RecordParse { error: e.clone() },
+            Self::SchemaTooNew(schema) => Reason::RecordSchema { schema: *schema },
         }
     }
 }
@@ -433,22 +441,116 @@ pub fn parse_record<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|e| Unreadable::Parse(e.to_string()))
 }
 
+// Validate the opened handle, not just the directory entry: a FIFO swapped
+// in between lookup and open must not block the discovery worker either.
+fn record_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    if !path.symlink_metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular record file"));
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular record file"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(unix)]
+#[test]
+fn non_regular_record_is_an_io_error_not_bad_json() {
+    assert!(matches!(
+        read_record::<InstanceFile>(Path::new("/dev/null"), 1),
+        Err(Unreadable::Io(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn simple_registry_readers_also_reject_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ordinary = dir.path().join("payload");
+    let record = serde_json::json!({"schema":1,"pid":71,"start":"s","instance_id":"r","version":"v","listen_addr":"127.0.0.1:80","base_url":"","started_at":1,"foreground":true});
+    std::fs::write(&ordinary, record.to_string()).unwrap();
+    std::os::unix::fs::symlink(&ordinary, instance_file_path_in(dir.path(), "80")).unwrap();
+    assert!(read_instance_file_in(dir.path(), "80").is_none());
+    assert!(registry_instances_in(dir.path()).is_empty());
+    assert!(registry_find_pid_in(dir.path(), 71).is_none());
+}
+
 /// 读一条带 `schema` 的记录文件，见 [`parse_record`]。
 pub fn read_record<T: serde::de::DeserializeOwned>(
     path: &Path,
     newest: u32,
 ) -> Result<T, Unreadable> {
-    let text = std::fs::read_to_string(path).map_err(|e| Unreadable::Io(e.to_string()))?;
+    let text = record_text(path).map_err(|e| Unreadable::Io(e.to_string()))?;
     parse_record(&text, newest)
 }
 
-/// 期望状态记录的落盘形式。
-#[derive(Serialize, Deserialize)]
-pub struct RestoreRecord {
-    pub schema: u32,
-    pub spec: InstanceSpec,
-    /// 写下的时刻（Unix 毫秒）
-    pub written_at: u64,
+/// Read-only evidence of a pending restore. Private launch settings are not
+/// returned, even when a file contains environment or command-line credentials.
+/// ```compile_fail
+/// use aproxy_ipc::registry::{RestoreRecord, InstanceSpec, Overrides};
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestorePresence {
+    /// Configuration to check for existence, if the launch had one.
+    pub config_path: Option<PathBuf>,
+}
+
+/// Read the canonical restore record, validating known fields but projecting only
+/// discovery data. Unknown additive fields have no bearing on restoration.
+pub fn read_restore_presence_in(
+    dir: &Path,
+    port: u16,
+) -> Result<Option<RestorePresence>, Unreadable> {
+    #[derive(Deserialize)]
+    struct Header {
+        spec: Spec,
+        #[serde(rename = "written_at")]
+        _written: u64,
+    }
+    #[derive(Deserialize)]
+    struct Spec {
+        #[serde(rename = "schema")]
+        _schema: u32,
+        config_path: Option<String>,
+        #[serde(rename = "log_path")]
+        _log: String,
+        #[serde(rename = "pinned_port")]
+        _port: Option<u16>,
+        #[serde(default, rename = "env")]
+        _env: BTreeMap<String, Option<String>>,
+        #[serde(default)]
+        overrides: serde_json::Map<String, serde_json::Value>,
+    }
+    let Some(header): Option<Header> =
+        read_optional_record(&restore_path_in(dir, &port.to_string()), SCHEMA)?
+    else {
+        return Ok(None);
+    };
+    for name in ["base_url", "listen_addr", "proxy", "api_key", "log_file"] {
+        if header
+            .spec
+            .overrides
+            .get(name)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(Unreadable::Parse("invalid restore override".into()));
+        }
+    }
+    Ok(Some(RestorePresence {
+        config_path: header.spec.config_path.map(PathBuf::from),
+    }))
 }
 
 /// 期望状态记录的路径：`<run_dir>/<端口>.restore.json`。
@@ -483,6 +585,17 @@ pub struct RestartEvent {
     pub ok: bool,
 }
 
+/// 退避队列的跨进程快照。进程内用单调时钟等候，只有交接用 Unix 毫秒。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingRetryRecord {
+    pub port: u16,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    pub failures: u32,
+    pub retry_at: u64,
+}
+
 /// 看护者记录（`run/watchdog.json`，一行 JSON）：谁在任、多久扫一次、最近一次扫描在什么
 /// 时候、最近重拉过谁。在任的看护者每个步进周期整份重写它；别的进程据此判断有没有看护者
 /// 在任（见 `watchdog_in_effect_in`），status 与界面据此展示。
@@ -506,6 +619,9 @@ pub struct WatchdogRecord {
     /// 最近 [`RESTARTS_KEPT`] 次重拉，旧的在前
     #[serde(default)]
     pub restarts: Vec<RestartEvent>,
+    /// 只在队列非空时写出，旧记录未携带队列时按空处理。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_retries: Vec<PendingRetryRecord>,
 }
 
 impl WatchdogRecord {
@@ -522,6 +638,7 @@ impl WatchdogRecord {
             created_at: now,
             last_scan_at: now,
             restarts: Vec::new(),
+            pending_retries: Vec::new(),
         }
     }
 
@@ -559,7 +676,7 @@ pub fn read_optional_record<T: serde::de::DeserializeOwned>(
     schema: u32,
 ) -> Result<Option<T>, Unreadable> {
     // 只有路径不存在才表示没有恢复义务；权限等错误不能把尚在的记录变成空。
-    let text = match std::fs::read_to_string(path) {
+    let text = match record_text(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Unreadable::Io(e.to_string())),

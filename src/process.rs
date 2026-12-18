@@ -4,13 +4,41 @@
 //! 身份有两种锚点，都只用于相等比较：
 //! - **启动标记**（字符串，见 [`aproxy_ipc::ledger::start_marker`]）：实例记录、看护者记录
 //!   与台账里登记的都是它，[`record_identity`] 与 [`terminate_marked_process`] 按它核验；
-//! - **创建时间**（数字；Windows 为 FILETIME，unix 为 /proc/<pid>/stat 的 starttime）：只给
+//! - **创建时间**（数字；Windows 为 FILETIME，Linux 为开机滴答，macOS 为 Unix 纪元以来的微秒）：只给
 //!   「刚拉起、还没写下任何记录的子进程」与安装状态用。
 
 pub use aproxy_ipc::registry::{RecordIdentity, process_exited, record_identity};
 use std::path::PathBuf;
 
-/// 查询进程创建时间（FILETIME/滴答）；进程不存在返回 None。
+#[path = "i18n/process.rs"]
+mod text;
+use aproxy_ipc::i18n::Lang;
+
+/// 拒绝或未能按标记终止进程。台账提供的原始系统证据保留在原因中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminationError {
+    /// 缺少身份锚点，不能安全终止。
+    Unmarked(u32),
+    /// 记录的进程已退出或 PID 已复用。
+    Gone(u32),
+    /// 经过核验，属主不是当前用户。
+    Other(u32, String),
+    /// 系统未能结束进程。
+    Failed(u32, String),
+}
+impl TerminationError {
+    /// 按接收方语言说明同一项身份核验或系统错误。
+    pub fn render(&self, lang: Lang) -> String {
+        match self {
+            Self::Unmarked(pid) => text::unmarked(lang, *pid),
+            Self::Gone(pid) => text::gone(lang, *pid),
+            Self::Other(pid, owner) => text::other(lang, *pid, owner),
+            Self::Failed(pid, why) => text::failed(lang, *pid, why),
+        }
+    }
+}
+
+/// 查询进程创建时间（单位见模块说明）；进程不存在或无权限查询时返回 None。
 /// 供 spawn 前登记与收养时建立身份基线。
 pub fn process_start_time(pid: u32) -> Option<u64> {
     imp_process::process_start_time(pid)
@@ -32,12 +60,10 @@ pub fn process_image_path(pid: u32) -> Option<PathBuf> {
 ///
 /// 空的 `expected_start` 不是可比对的锚点，直接拒绝。不符、已退出、结束失败均返回 Err
 /// （信息已含原因）——宁可漏杀不误杀。阻塞调用。
-pub fn terminate_marked_process(pid: u32, expected_start: &str) -> Result<(), String> {
+pub fn terminate_marked_process(pid: u32, expected_start: &str) -> Result<(), TerminationError> {
     use aproxy_ipc::ledger;
     if expected_start.is_empty() {
-        return Err(format!(
-            "pid {pid} 没有登记启动标记，无法核验身份，拒绝终止以防误杀"
-        ));
+        return Err(TerminationError::Unmarked(pid));
     }
     let entry = ledger::LedgerEntry {
         ledger: ledger::LEDGER_FORMAT,
@@ -52,13 +78,9 @@ pub fn terminate_marked_process(pid: u32, expected_start: &str) -> Result<(), St
     };
     match ledger::terminate(&entry, std::time::Duration::from_secs(5)) {
         ledger::Termination::Terminated => Ok(()),
-        ledger::Termination::AlreadyGone => Err(format!(
-            "pid {pid} 已不是记录里的那个进程（已退出，或 pid 已被复用），未终止"
-        )),
-        ledger::Termination::NotOwned(owner) => {
-            Err(format!("pid {pid} 属于别的用户（{owner}），未终止"))
-        }
-        ledger::Termination::Failed(why) => Err(format!("终止 pid {pid} 失败（{why}）")),
+        ledger::Termination::AlreadyGone => Err(TerminationError::Gone(pid)),
+        ledger::Termination::NotOwned(owner) => Err(TerminationError::Other(pid, owner)),
+        ledger::Termination::Failed(why) => Err(TerminationError::Failed(pid, why)),
     }
 }
 
@@ -70,35 +92,52 @@ pub fn terminate_marked_process(pid: u32, expected_start: &str) -> Result<(), St
 /// - Windows：在**同一个进程句柄**上先 GetProcessTimes 核验、后
 ///   TerminateProcess。句柄打开后即钉住该进程对象（其 pid 在句柄关闭前不会
 ///   被复用），核验与终止之间不存在 pid 复用窗口。
-/// - unix：读 /proc/<pid>/stat 的 starttime 核验后 kill(pid, SIGKILL)。核验与
-///   kill 之间仍有理论窗口（无 pidfd 时的平台固有边界），需要进程恰在这
-///   微秒级窗口内退出、且 pid 恰被回收再分配才会误中。
+/// - unix：按数字 pid 发信号。macOS 上最后一次读创建时间与 kill 不是同一个系统调用；
+///   若不是自己仍持有的未收割子进程，两者之间退出、收割并复用 pid 的窗口无法消除。
 ///
 /// `expected_start == 0` 不是可比对的锚点，直接拒绝。不符/已退出/终止失败
 /// 均返回 Err（信息已含原因）——宁可漏杀不误杀。
 pub fn terminate_verified_process(pid: u32, expected_start: u64) -> Result<(), String> {
     if expected_start == 0 {
         return Err(format!(
-            "pid {pid} 没有登记进程创建时间，无法核验身份，拒绝终止以防误杀"
+            "pid {pid} has no recorded creation time; refusing termination because its identity cannot be verified"
         ));
     }
     imp::terminate_verified(pid, expected_start)
 }
 
 // 看护者等待实例死亡用的同步句柄（Windows 为进程句柄；unix 上句柄值就是 pid，等待退化为每秒探活）
-pub(crate) use imp::{close_handle, open_sync_handle, terminate_handle, wait_blocking};
+pub(crate) use imp::{
+    close_handle, handle_exit_code, open_sync_handle, terminate_handle, wait_blocking,
+};
 
 #[cfg(windows)]
 mod imp {
     /// 打开进程的 SYNCHRONIZE|TERMINATE 句柄（死亡等待/挂死终止共用）
     pub fn open_sync_handle(pid: u32) -> Option<isize> {
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
         unsafe {
-            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+            let rights = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+            let mut h = OpenProcess(rights | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            // 查退出码只是补充说明；不能因此放弃原本有权限看护的实例。
+            if h == 0 {
+                h = OpenProcess(rights, 0, pid);
+            }
             if h == 0 { None } else { Some(h) }
         }
+    }
+
+    /// 只在原句柄上读退出码；缺少查询权限或进程尚未退出时不猜。
+    pub fn handle_exit_code(handle: isize) -> Option<u32> {
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        let mut code = 0;
+        (handle != 0
+            && unsafe {
+                WaitForSingleObject(handle, 0) == 0 && GetExitCodeProcess(handle, &mut code) != 0
+            })
+        .then_some(code)
     }
 
     /// 阻塞等待进程死亡（内核对象 signaled）。仅在 spawn_blocking 中调用。
@@ -144,19 +183,22 @@ mod imp {
                 pid,
             );
             if h == 0 {
-                return Err(format!("无法打开 pid {pid}（进程可能已退出）"));
+                return Err(format!(
+                    "cannot open pid {pid} (the process may have exited)"
+                ));
             }
             let mut code: u32 = 0;
             let result = if super::imp_process::handle_start_time(h) != Some(expected_start) {
                 Err(format!(
-                    "pid {pid} 的进程创建时间与登记不符（pid 已被复用），拒绝终止以防误杀"
+                    "the creation time of pid {pid} differs from the record; refusing to terminate a reused pid"
                 ))
             } else if GetExitCodeProcess(h, &mut code) != 0 && code != 259 {
-                Err(format!("pid {pid} 已退出"))
+                Err(format!("pid {pid} has exited"))
             } else if TerminateProcess(h, 1) == 0 {
-                Err(format!(
-                    "终止 pid {pid} 失败（{}）",
-                    std::io::Error::last_os_error()
+                Err(super::text::failed(
+                    super::Lang::En,
+                    pid,
+                    &std::io::Error::last_os_error().to_string(),
                 ))
             } else {
                 Ok(())
@@ -175,6 +217,11 @@ mod imp {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
+    /// 收养的进程不一定是自己的子进程；探活消失没有给出退出状态。
+    pub fn handle_exit_code(_handle: isize) -> Option<u32> {
+        None
+    }
+
     /// unix 无可等待的进程句柄对象：句柄值直接存 pid，死亡等待退化为轮询。
     /// 存 pid 而非 0 的意义：0 会被 adopt_scan 视作「句柄缺失」反复补挂。
     pub fn open_sync_handle(pid: u32) -> Option<isize> {
@@ -186,7 +233,7 @@ mod imp {
     ///
     /// 不能只用 kill(pid,0)：它对 zombie（已死未收割）也返回成功——守护的
     /// 父进程（start/测试/看护者自己）不 wait 之前死亡事件永远不触发。
-    /// 须读 /proc 的进程态排除 Z。无 /proc 的平台（macOS）回退 kill(pid,0)。
+    /// Linux 从 procfs、macOS 从 libproc 读取进程态，无需自己是它的父进程。
     pub fn wait_blocking(handle: isize) {
         let pid = handle as i32;
         loop {
@@ -197,11 +244,14 @@ mod imp {
         }
     }
 
-    /// 死亡等待的存在性探测：/proc 可用（Linux）时 zombie 视为死亡；
-    /// 无 /proc（macOS）回退 kill(pid,0)（EPERM 视为存活，其余错误为死亡）。
-    /// 已知退化：回退分支对 zombie 失效——kill(pid,0) 对已死未收割的进程
-    /// 也返回成功，死亡事件会延迟到 health_scan 兜底。macOS 属未实测平台，
-    /// 接受此退化；若未来需要，可改 waitid(WNOHANG) 或进程状态查询。
+    /// 无法读取进程态时继续等，权限不足不是触发重拉的依据。
+    #[cfg(target_os = "macos")]
+    fn process_alive_for_wait(pid: i32) -> bool {
+        super::process_exited(pid as u32) != Some(true)
+    }
+
+    /// procfs 可读时排除僵尸，否则用信号 0 查询存在性（EPERM 也说明进程存在）。
+    #[cfg(not(target_os = "macos"))]
     fn process_alive_for_wait(pid: i32) -> bool {
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             // stat 形如 "pid (comm) S ..."，comm 可含空格/括号，取 ')' 之后首字段
@@ -215,7 +265,7 @@ mod imp {
         if r == 0 {
             return true;
         }
-        std::io::Error::last_os_error().raw_os_error() == Some(1)
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     /// SIGKILL 处决（挂死判定后调用）：unix 直接以句柄中保存的 pid 杀进程。
@@ -226,30 +276,42 @@ mod imp {
         }
     }
     pub fn close_handle(_handle: isize) {}
-    /// 核验后终止（语义见 super::terminate_verified_process）：/proc 的
-    /// starttime 比对通过、且进程未退出（非 zombie）才 SIGKILL。unix 无可
-    /// 钉住进程的句柄对象，核验与 kill 之间的微秒级窗口是平台固有边界。
-    /// 无 /proc 的平台读不到创建时间，一律按「已退出/不可核验」拒绝。
+    /// 核验后终止（语义见 super::terminate_verified_process）：内核创建时间
+    /// 比对通过、且进程未退出（非 zombie）才 SIGKILL。退出探测也按 pid 查询，
+    /// 可能看到另一代进程，所以发信号前最后一个系统查询必须再次核对创建时间。
+    /// 读不到创建时间时，一律按「已退出/不可核验」拒绝。
     pub fn terminate_verified(pid: u32, expected_start: u64) -> Result<(), String> {
-        match super::imp_process::process_start_time(pid) {
-            None => return Err(format!("pid {pid} 已退出（或无法读取进程创建时间）")),
-            Some(actual) if actual != expected_start => {
-                return Err(format!(
-                    "pid {pid} 的进程创建时间与登记不符（pid 已被复用），拒绝终止以防误杀"
-                ));
-            }
-            Some(_) => {}
-        }
+        terminate_with_start_query(pid, expected_start, super::imp_process::process_start_time)
+    }
+
+    /// 两次取样共用同一条终止路径，使进程恰在退出探测期间换代也能单独验证。
+    pub(super) fn terminate_with_start_query(
+        pid: u32,
+        expected_start: u64,
+        mut read_start: impl FnMut(u32) -> Option<u64>,
+    ) -> Result<(), String> {
+        let mut verify = || match read_start(pid) {
+            None => Err(format!(
+                "pid {pid} has exited or its creation time cannot be read"
+            )),
+            Some(actual) if actual != expected_start => Err(format!(
+                "the creation time of pid {pid} differs from the record; refusing to terminate a reused pid"
+            )),
+            Some(_) => Ok(()),
+        };
+        verify()?;
         if super::process_exited(pid) == Some(true) {
-            return Err(format!("pid {pid} 已退出"));
+            return Err(format!("pid {pid} has exited"));
         }
+        verify()?;
         let r = unsafe { kill(pid as i32, 9) };
         if r == 0 {
             Ok(())
         } else {
-            Err(format!(
-                "终止 pid {pid} 失败（{}）",
-                std::io::Error::last_os_error()
+            Err(super::text::failed(
+                super::Lang::En,
+                pid,
+                &std::io::Error::last_os_error().to_string(),
             ))
         }
     }
@@ -321,14 +383,15 @@ mod imp_process {
             if ok == 0 {
                 return None;
             }
-            Some(std::path::PathBuf::from(String::from_utf16_lossy(
+            use std::os::windows::ffi::OsStringExt;
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
                 &buf[..len as usize],
             )))
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod imp_process {
     /// /proc/<pid>/stat 的 starttime（字段 22，时钟滴答）。
     pub fn process_start_time(pid: u32) -> Option<u64> {
@@ -348,8 +411,60 @@ mod imp_process {
     }
 }
 
+/// macOS 的进程快照只用于清点；读取某个 pid 的镜像时，进程可能已经退出。
+#[cfg(target_os = "macos")]
+pub(crate) use imp_process::process_ids;
+
+#[cfg(target_os = "macos")]
+mod imp_process {
+    pub use aproxy_ipc::registry::process_start_time;
+
+    /// proc_listallpids 的缓冲区大小用字节，返回值却是 pid 个数。快照刚好填满时
+    /// 可能有进程没列出来，扩大缓冲区再取；枚举失败不据此推断任何进程已退出。
+    pub(crate) fn process_ids() -> Vec<u32> {
+        process_ids_with_capacity(256)
+    }
+
+    /// 以给定容量开始采样；改变首轮容量可以验证填满缓冲区后的重试，而不依赖机器上的进程数。
+    pub(super) fn process_ids_with_capacity(capacity: usize) -> Vec<u32> {
+        let mut pids = vec![0u32; capacity];
+        loop {
+            let Ok(bytes) = i32::try_from(std::mem::size_of_val(&pids[..])) else {
+                return Vec::new();
+            };
+            // SAFETY: libproc 写 pid_t 数组（Darwin 上为 32 位整数）；切片已初始化、对齐，
+            // bytes 是整块可写空间的字节数。只消费本次返回的 pid，不读缓冲区余量。
+            let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+            if count <= 0 {
+                return Vec::new();
+            }
+            if (count as usize) < pids.len() {
+                pids.truncate(count as usize);
+                pids.retain(|&pid| pid > 0);
+                return pids;
+            }
+            pids.resize(pids.len() * 2, 0);
+        }
+    }
+
+    /// proc_pidpath 返回路径字节数（不含 NUL）；进程刚退出或无权限读取时返回 0。
+    /// 保留原始字节，路径只用来判断安装位置，不用来认定进程身份。
+    pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let pid = i32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+        let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: 可写字节数组已初始化，长度是 libproc 接受的最大路径容量；只取返回的路径字节。
+        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if len <= 0 {
+            return None;
+        }
+        path.truncate(len as usize);
+        Some(std::ffi::OsString::from_vec(path).into())
+    }
+}
+
 // 测试辅助函数给 watchdog、daemon 的测试共用（被测对象同样是名字与 aProxy 无关的子进程）
-#[cfg(all(test, any(windows, target_os = "linux")))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
@@ -359,8 +474,7 @@ pub(crate) mod tests {
     // 下列测试用一个**名字与 aProxy 毫无关系**的子进程（Windows 的 PING.EXE /
     // unix 的 sleep）当被测对象：旧的名称判定会一律拒绝它，新判定只看
     // 「pid + 创建时间」——测试通过即证明身份判定已与名称解耦。子进程均由
-    // 测试自己 spawn 并持有句柄，结束前自行回收。macOS 无 /proc 读不到创建
-    // 时间（不在本轮支持范围），相关测试只在 Windows/Linux 编译运行。
+    // 测试自己 spawn 并持有句柄，结束前自行回收。
 
     /// 拉起一个长时间存活、无副作用、名字与 aProxy 无关的子进程
     pub(crate) fn spawn_unrelated_child() -> std::process::Child {
@@ -370,7 +484,7 @@ pub(crate) mod tests {
             c.args(["-n", "60", "127.0.0.1"]);
             c
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut cmd = {
             let mut c = std::process::Command::new("sleep");
             c.arg("60");
@@ -393,6 +507,40 @@ pub(crate) mod tests {
         false
     }
 
+    /// 初始缓冲区放不下两个不同的活 pid；两者都在结果里，至少一个必然来自重试。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pid_list_keeps_pids_beyond_the_first_buffer() {
+        let mut child = spawn_unrelated_child();
+        let pid = child.id();
+        let pids = imp_process::process_ids_with_capacity(1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(pids.contains(&std::process::id()) && pids.contains(&pid));
+    }
+
+    /// 数字锚点和台账字符串必须标识同一次启动；小数点后的微秒不补零。
+    /// 枚举只是安装后的报告依据，不代替 pid 和创建时间的身份核验。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_queries_agree_with_ledger_and_executable() {
+        let pid = std::process::id();
+        let micros = process_start_time(pid).unwrap();
+        assert_eq!(
+            aproxy_ipc::ledger::start_marker(pid).unwrap(),
+            format!("m:{}.{}", micros / 1_000_000, micros % 1_000_000)
+        );
+        assert_eq!(
+            process_image_path(pid).unwrap().canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+        assert!(process_ids().contains(&pid));
+        assert_eq!(process_exited(0), None);
+        assert_eq!(process_exited(u32::MAX), Some(true));
+        assert_eq!(process_start_time(u32::MAX), None);
+        assert_eq!(process_image_path(u32::MAX), None);
+    }
+
     #[test]
     fn record_identity_classifies_alive_reused_legacy_gone() {
         let mut child = spawn_unrelated_child();
@@ -407,9 +555,10 @@ pub(crate) mod tests {
         // 空的登记值证明不了身份：即便 pid 在世也不算 Alive
         assert_eq!(record_identity(pid, ""), RecordIdentity::Gone);
         // 已退出但未回收（unix zombie / Windows 被 Child 句柄维持的对象）：
-        // 标记仍算得出且一致，但必须判 Gone——死进程不得计入存活集合
+        // 不论系统还能否读到标记，都必须判 Gone——死进程不得计入存活集合
         child.kill().unwrap();
         std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(process_exited(pid), Some(true));
         assert_eq!(record_identity(pid, &start), RecordIdentity::Gone);
         child.wait().unwrap();
         // 不存在的 pid
@@ -424,7 +573,7 @@ pub(crate) mod tests {
         // 标记不符（pid 被复用的形态）与没有登记标记：都拒绝，子进程必须仍在
         assert!(terminate_marked_process(pid, &format!("{start}0")).is_err());
         let err = terminate_marked_process(pid, "").unwrap_err();
-        assert!(err.contains("核验"), "{err}");
+        assert!(matches!(err, TerminationError::Unmarked(p) if p == pid));
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             child.try_wait().unwrap().is_none(),
@@ -444,6 +593,13 @@ pub(crate) mod tests {
         assert!(terminate_verified_process(pid, start.wrapping_add(1)).is_err());
         // 无锚点（0）→ 拒绝
         assert!(terminate_verified_process(pid, 0).is_err());
+        // 第一次核验仍匹配，但退出探测期间 pid 换了代；最后一查必须拦住信号。
+        #[cfg(unix)]
+        {
+            let mut starts = [start, start.wrapping_add(1)].into_iter();
+            assert!(imp::terminate_with_start_query(pid, start, |_| starts.next()).is_err());
+            assert_eq!(starts.len(), 0);
+        }
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             child.try_wait().unwrap().is_none(),

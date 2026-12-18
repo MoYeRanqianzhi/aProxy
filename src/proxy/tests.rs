@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-// ---- 流式回放零拷贝：切块必须共享原 body 的底层分配（slice_ref 引用
+// ---- 流式回放零拷贝：切块必须共享原 body 的底层分配（split_to 引用
 // 计数切片），而非 copy_from_slice 深拷贝——深拷贝会让峰值内存瞬时
 // 翻倍（50MB SSE 实测曾达 64MB）。指针区间断言：任何拷贝都会落到
 // 原分配之外的新地址 ----
@@ -36,6 +36,33 @@ async fn replay_chunks_are_zero_copy_views_of_source() {
     // 各块按序还原 == 原 body（切块只分不变）
     let reassembled: Vec<u8> = frames.into_iter().flatten().collect();
     assert_eq!(reassembled, body.as_ref());
+}
+
+/// 已经交出去的切片不能受下一次轮询影响。空流、恰好整除和多一字节的流都要在
+/// 最后一块之后直接结束，不多发一个空块；剩余块数也要随每次消费递减。
+#[tokio::test]
+async fn memory_replay_preserves_boundaries_and_remaining_count() {
+    for len in [0, 1, 8192, 8193, 16384, 16385] {
+        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let mut body = SpooledBody::Memory(data.clone());
+        let mut stream = body.into_stream().await.unwrap();
+        assert!(body.is_empty());
+        let want = data.chunks(8192);
+        let count = want.len();
+        let mut got = Vec::new();
+        for (i, original) in want.enumerate() {
+            assert_eq!(stream.size_hint(), (count - i, Some(count - i)));
+            let part = stream.next().await.unwrap().unwrap();
+            assert_eq!(part.as_ptr(), original.as_ptr());
+            assert_eq!(part.len(), original.len());
+            got.push(part);
+        }
+        assert_eq!(stream.size_hint(), (0, Some(0)));
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        assert_eq!(got.concat(), data.as_ref());
+    }
 }
 
 // ---- 保活触发：请求体顶层 "stream": true 的流式判定（只看顶层、只认字面
@@ -206,7 +233,7 @@ fn heartbeat_only_disconnect_logs_generic_client_hint() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     let text = || String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
-    const HINT: &str = "流空闲超时";
+    const HINT: &str = "stream idle timeout";
 
     // 尚未提交 / 只收心跳但等待不足 60s（多为主动取消）/ 已开始回放真实字节：
     // 只记断开，不提示
@@ -220,17 +247,17 @@ fn heartbeat_only_disconnect_logs_generic_client_hint() {
             rec: crate::history::Recorder::none(),
         },
     }
-    .log_client_gone("等待上游");
+    .log_client_gone("waiting for upstream");
     let (short, _rx1, _g1) = committed_sink(Duration::from_secs(30), true);
-    short.log_client_gone("等待上游");
+    short.log_client_gone("waiting for upstream");
     let (replaying, _rx2, _g2) = committed_sink(Duration::from_secs(900), false);
-    replaying.log_client_gone("回放");
-    assert!(text().contains("客户端已断开"), "{}", text());
+    replaying.log_client_gone("replay");
+    assert!(text().contains("Client disconnected"), "{}", text());
     assert!(!text().contains(HINT), "以上三种都不应提示: {}", text());
 
     // 只收心跳等了 300s（Codex 的默认事件级超时）后断开：提示，且不点名客户端
     let (codex_like, _rx3, _g3) = committed_sink(Duration::from_secs(300), true);
-    codex_like.log_client_gone("退避等待");
+    codex_like.log_client_gone("backoff");
     let out = text();
     assert!(
         out.contains(HINT) && out.contains("300"),
@@ -472,7 +499,7 @@ async fn spool_finish_surfaces_error_of_last_write() {
 
     let result = buf.finish(StreamErrorScanner::new()).await;
     let err = result.err().expect("收尾 flush 必须暴露最后一块的写失败");
-    assert!(err.contains("spool 磁盘写入失败"), "{err}");
+    assert!(err.contains("Could not flush the disk spool"), "{err}");
     assert!(!path.exists(), "失败的 spool 半截文件必须删除");
 }
 
@@ -493,40 +520,206 @@ async fn dropped_disk_spool_buffer_deletes_partial_file() {
     );
 }
 
+fn spool_test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+/// 占住唯一的阻塞线程，直到发送端被丢弃。收到就位通知时，排在它前面的文件操作都已返回。
+async fn hold_spool_worker() -> tokio::sync::oneshot::Sender<()> {
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = wait.blocking_recv();
+    });
+    ready.await.unwrap();
+    release
+}
+
 #[tokio::test]
-async fn spool_chunk_dropped_mid_disk_transition_leaves_no_file() {
-    // 内存 → 磁盘迁移本身要好几次 await（建文件、写 1 MiB 内存前缀、写本块）；
-    // future 恰在这期间被 drop（客户端断开）时，已建出的文件也必须删除。
-    // 逐次 poll，文件一出现就丢弃 future——正落在迁移中途
+async fn disk_replay_stops_at_recorded_length_and_relinquishes_the_path() {
     let dir = tempfile::tempdir().unwrap();
-    let mut buf = SpoolBuffer::Memory(vec![b'x'; RESIDENT_LIMIT]);
-    let chunk = vec![b'y'; 1024];
-    let count = || std::fs::read_dir(dir.path()).unwrap().count();
-    {
-        let fut = spool_chunk(&mut buf, &chunk, Some(dir.path()));
-        tokio::pin!(fut);
-        loop {
-            let polled = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
-            assert!(polled.is_pending(), "前提：迁移不应在文件出现前就一次完成");
-            if count() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    let path = dir.path().join("response.spooltmp");
+    let data: Vec<u8> = (0..131079).map(|i| (i % 251) as u8).collect();
+    for len in [0, 1, 65536, 65537, 131079] {
+        // 文件末尾即使还有字节，也不能越过已记录的消息边界。保留早先交付的块，
+        // 在读完后再逐字节检查，防止读下一块时改写上一块。
+        std::fs::write(&path, &data).unwrap();
+        let mut body = SpooledBody::Disk {
+            path: path.clone(),
+            len,
+        };
+        let mut stream = body.into_stream().await.unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let bytes = frame.unwrap();
+            assert!((1..=65536).contains(&bytes.len()));
+            frames.push(bytes);
         }
-    }
-    // 阻塞池里在途的写操作可能还持着句柄：删除已发出，等它收尾
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while count() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "迁移中途被丢弃的 spool 文件必须删除"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(frames.concat(), &data[..len as usize]);
+        assert!(!path.try_exists().unwrap());
+        // EOF 已经删除原文件，此后同一路径若出现新文件，不再归旧流所有。
+        std::fs::write(&path, b"next").unwrap();
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        drop(body);
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
     }
 }
 
 #[tokio::test]
-async fn request_body_dropped_mid_upload_leaves_no_file() {
+async fn disk_replay_reports_truncation_after_open_and_releases_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    std::fs::write(&path, b"abc").unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: 3,
+    };
+    let mut stream = body.into_stream().await.unwrap();
+    // 打开时长度正确，真正读取时只剩一部分。短读本身仍是数据，随后的 0 才是异常 EOF。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap(), &b"ab"[..]);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(!path.try_exists().unwrap());
+    assert!(stream.next().await.is_none());
+}
+
+#[test]
+fn disk_replay_cancelled_while_read_is_queued_releases_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("response.spooltmp");
+    std::fs::write(&path, vec![0x5a; 65537]).unwrap();
+    let mut body = SpooledBody::Disk {
+        path: path.clone(),
+        len: 65537,
+    };
+    spool_test_runtime().block_on(async {
+        let mut stream = body.into_stream().await.unwrap();
+        let hold = hold_spool_worker().await;
+        // 重复轮询同一次待决读取；丢弃流时不能要求调用方再来轮询一次才能释放文件。
+        for _ in 0..3 {
+            assert!(futures_util::poll!(stream.next()).is_pending());
+        }
+        drop(stream);
+        drop(hold);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert!(!path.try_exists().unwrap());
+}
+
+#[test]
+fn spool_chunk_dropped_before_disk_create_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut buf = SpoolBuffer::Memory(vec![b'x'; RESIDENT_LIMIT]);
+    spool_test_runtime().block_on(async {
+        let hold = hold_spool_worker().await;
+        let mut fut = Box::pin(spool_chunk(&mut buf, b"y", Some(dir.path())));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(fut);
+        drop(hold);
+        // 让已排队的建文件操作跑完再查目录，不能把「还没创建」误判为「已清理」。
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn spool_chunk_dropped_mid_disk_transition_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut buf = SpoolBuffer::Memory(vec![b'x'; RESIDENT_LIMIT]);
+    let count = || std::fs::read_dir(dir.path()).unwrap().count();
+    spool_test_runtime().block_on(async {
+        let hold_create = hold_spool_worker().await;
+        let mut fut = Box::pin(spool_chunk(&mut buf, b"y", Some(dir.path())));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        drop(hold_create);
+
+        // 建文件已返回，此时才推进迁移：写前缀只能入队，写下一块必定在等前缀。
+        let hold_write = hold_spool_worker().await;
+        assert_eq!(count(), 1);
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        drop(fut);
+        drop(hold_write);
+    });
+    // 运行时退出已等在途写释放句柄；buf 仍存活，不能靠丢弃整个缓冲来通过断言。
+    assert_eq!(count(), 0, "迁移中途被丢弃的 spool 文件必须删除");
+}
+
+/// 用确定的帧边界覆盖短前缀、取足大缓冲和溢写；真实 TCP 会合并小块，不能靠分次发送保证。
+#[tokio::test]
+async fn fragmented_upload_preserves_prefix_digest_and_history_at_the_spill_boundary() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    for (len, hinted) in [
+        (RESIDENT_LIMIT, true),
+        (RESIDENT_LIMIT + 1, true),
+        (RESIDENT_LIMIT + 1, false),
+    ] {
+        let state = AppState::new(Config {
+            spool_dir_override: Some(dir.path().into()),
+            ..Config::default()
+        });
+        let rec = state.history.begin(
+            1,
+            format!("{}-1", state.instance_id).into(),
+            crate::history::Start {
+                method: "POST",
+                path_and_query: "/",
+                headers: &HeaderMap::new(),
+                delivery: "retry",
+                phase: crate::history::Phase::ReadingBody,
+            },
+        );
+        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        // 第一块仅一字节，接着停在 64 KiB 前一字节，再跨过去。最后一块决定是否落盘。
+        let parts = [0..1, 1..65535, 65535..65537, 65537..len]
+            .map(|range| Ok::<_, std::io::Error>(data.slice(range)));
+        let body = Body::from_stream(futures_util::stream::iter(parts));
+        let body = if hinted {
+            Body::new(http_body_util::Limited::new(body, len))
+        } else {
+            body
+        };
+        let mut digest = Sha256::new();
+        let Ok((body, _)) = read_request_body(
+            body,
+            len,
+            Some(dir.path()),
+            rec.request_body(None),
+            Some(&mut digest),
+        )
+        .await
+        else {
+            panic!("a body at the configured limit must be accepted")
+        };
+        assert_eq!(digest.finalize(), Sha256::digest(&data));
+        assert_eq!(state.history.body_bytes(), len as u64);
+        match &body {
+            RequestBody::Memory(bytes) if len == RESIDENT_LIMIT => assert_eq!(bytes, &data),
+            RequestBody::Disk { path, .. } if len > RESIDENT_LIMIT => {
+                assert!(std::fs::read(path).unwrap() == data);
+            }
+            _ => panic!("wrong storage for {len} bytes"),
+        }
+        drop(body);
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn request_body_dropped_mid_upload_leaves_no_file() {
     // 客户端上传到一半断开：hyper 直接 drop handler future，read_request_body
     // 停在「等下一块」的 await 上、走不到任何显式出错分支——已溢写的
     // req-*.spooltmp 也必须当场删除。首块超过驻留阈值触发溢写，之后流
@@ -534,10 +727,15 @@ async fn request_body_dropped_mid_upload_leaves_no_file() {
     use futures_util::StreamExt as _;
     let dir = tempfile::tempdir().unwrap();
     let first = Bytes::from(vec![b'x'; RESIDENT_LIMIT + 1]);
-    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(first)])
-        .chain(futures_util::stream::pending());
+    let (waiting, next_chunk) = tokio::sync::oneshot::channel();
+    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(first)]).chain(
+        futures_util::stream::once(async move {
+            waiting.send(()).unwrap();
+            std::future::pending().await
+        }),
+    );
     let count = || std::fs::read_dir(dir.path()).unwrap().count();
-    {
+    spool_test_runtime().block_on(async {
         let fut = read_request_body(
             Body::from_stream(stream),
             usize::MAX,
@@ -546,28 +744,14 @@ async fn request_body_dropped_mid_upload_leaves_no_file() {
             None,
         );
         tokio::pin!(fut);
-        // 逐次 poll：文件出现后再推进一段时间，让溢写写完、future 停到
-        // 「等下一块」上（这正是客户端上传中途停住再断开的形态）
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut settled_polls = 0;
-        while settled_polls < 50 {
-            let polled = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
-            assert!(polled.is_pending(), "前提：请求体流未结束，读取不应完成");
-            assert!(std::time::Instant::now() < deadline, "溢写文件始终未出现");
-            if count() > 0 {
-                settled_polls += 1;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        // 只有处理完首块、再次索取数据才会收到通知；此时取消，覆盖等客户端续传的分支。
+        tokio::select! {
+            _ = &mut fut => panic!("前提：请求体流未结束，读取不应完成"),
+            result = next_chunk => result.unwrap(),
         }
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while count() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "上传中途被丢弃的请求体临时文件必须删除"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        assert_eq!(count(), 1, "前提：请求体已溢写磁盘");
+    });
+    assert_eq!(count(), 0, "上传中途被丢弃的请求体临时文件必须删除");
 }
 
 #[tokio::test]
@@ -601,8 +785,8 @@ fn preview_of_binary_shows_hex_not_mojibake() {
     // zstd magic 开头的压缩体（真实日志中出现过）
     let mut zstd_like = vec![0x28, 0xb5, 0x2f, 0xfd];
     zstd_like.extend((0..200u8).map(|i| i.wrapping_mul(37)));
-    let p = preview_body(&zstd_like, 500, zstd_like.len());
-    assert!(p.contains("二进制/压缩内容"), "{p}");
+    let p = preview_body(&zstd_like, 500, zstd_like.len(), &Default::default());
+    assert!(p.contains("binary or compressed"), "{p}");
     assert!(p.contains("28 b5 2f fd"), "hex 应含 zstd magic: {p}");
     assert!(!p.contains('\u{FFFD}'), "不应输出替换符: {p}");
 }
@@ -610,13 +794,13 @@ fn preview_of_binary_shows_hex_not_mojibake() {
 #[test]
 fn preview_of_text_is_plain_and_truncated() {
     let text = "上游过载：请稍后重试".repeat(50);
-    let p = preview_body(text.as_bytes(), 100, text.len());
+    let p = preview_body(text.as_bytes(), 100, text.len(), &Default::default());
     assert!(p.contains("上游过载"), "{p}");
-    assert!(p.contains("截断"), "{p}");
+    assert!(p.contains("truncated"), "{p}");
     // 正常 JSON 错误体
     let json = br#"{"type":"error","error":{"type":"overloaded"}}"#;
     assert_eq!(
-        preview_body(json, 500, json.len()),
+        preview_body(json, 500, json.len(), &Default::default()),
         String::from_utf8_lossy(json)
     );
 }
@@ -626,20 +810,25 @@ fn preview_byte_count_is_the_response_size_not_the_snapshot_size() {
     // 磁盘模式回归：喂进来的是 1 KiB 头部快照，字节数必须报**响应真实大小**
     //（spool 长度），否则日志会把 10 MB 的响应说成 1 KiB，误导排障
     let snapshot = "上游过载：请稍后重试".repeat(60); // > limit，触发截断分支
-    let p = preview_body(snapshot.as_bytes(), 100, 10 * 1024 * 1024);
-    assert!(p.contains("截断"), "{p}");
+    let p = preview_body(
+        snapshot.as_bytes(),
+        100,
+        10 * 1024 * 1024,
+        &Default::default(),
+    );
+    assert!(p.contains("truncated"), "{p}");
     assert!(
-        p.contains("共 10485760 字节"),
+        p.contains("10485760 bytes total"),
         "截断提示应报响应真实大小而非快照长度: {p}"
     );
     assert!(
-        !p.contains(&format!("共 {} 字节", snapshot.len())),
+        !p.contains(&format!("{} bytes total", snapshot.len())),
         "不得把快照长度当成响应大小: {p}"
     );
     // 二进制分支同样按真实大小口径
     let bin = [0x28u8, 0xb5, 0x2f, 0xfd].repeat(500);
-    let p = preview_body(&bin, 500, 7_000_000);
-    assert!(p.contains("共 7000000 字节"), "{p}");
+    let p = preview_body(&bin, 500, 7_000_000, &Default::default());
+    assert!(p.contains("7000000 bytes"), "{p}");
 }
 
 // ---- is_hop_header：hop-by-hop 头识别（大小写不敏感）----
@@ -928,7 +1117,13 @@ fn compressed_error_json_with_200_is_retried() {
     let payload = br#"{"type":"error","error":{"type":"overloaded_error"}}"#;
     let headers = headers_with_encoding("gzip");
     assert!(
-        should_retry_response(1, &StatusCode::OK, &headers, &gzip_bytes(payload)),
+        should_retry_response(
+            1,
+            &StatusCode::OK,
+            &headers,
+            &gzip_bytes(payload),
+            &Default::default()
+        ),
         "gzip 压缩的错误 JSON（HTTP 200）必须判定为需重试"
     );
     // 反向锚定：同一份 payload 不压缩时本就命中——证明样本有效，断言不是恒真
@@ -937,7 +1132,8 @@ fn compressed_error_json_with_200_is_retried() {
             1,
             &StatusCode::OK,
             &reqwest::header::HeaderMap::new(),
-            payload
+            payload,
+            &Default::default(),
         ),
         "未压缩的同一 payload 必须命中（样本有效性锚点）"
     );
@@ -956,14 +1152,20 @@ fn brotli_cloudflare_404_page_is_retried_and_readable() {
     let mut headers = headers_with_encoding("br");
     headers.insert(reqwest::header::CONTENT_TYPE, "text/html".parse().unwrap());
     assert!(
-        should_retry_response(1, &StatusCode::NOT_FOUND, &headers, &compressed),
+        should_retry_response(
+            1,
+            &StatusCode::NOT_FOUND,
+            &headers,
+            &compressed,
+            &Default::default()
+        ),
         "404 必须重试"
     );
 
     // 修复目标本身：预览必须读得出正文（此前只剩 hex 摘要）
     let decoded =
         crate::decode::for_inspection(Some("br"), &compressed).expect("br 应可解码（检查副本）");
-    let preview = preview_body(&decoded, 500, decoded.len());
+    let preview = preview_body(&decoded, 500, decoded.len(), &Default::default());
     assert!(
         preview.contains("404 Not Found"),
         "预览应含 404 页正文，实际: {preview}"
@@ -979,7 +1181,8 @@ fn uncompressed_responses_are_judged_without_decoding() {
         1,
         &StatusCode::OK,
         &reqwest::header::HeaderMap::new(),
-        plain
+        plain,
+        &Default::default(),
     ));
 }
 

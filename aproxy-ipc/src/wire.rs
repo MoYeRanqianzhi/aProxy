@@ -39,6 +39,12 @@ pub struct InstanceRecord {
     pub log_path: Option<String>,
     /// 前台实例：占着启动它的终端，没有日志文件，也没有期望状态记录
     pub foreground: bool,
+    /// 本次启动的来由；旧记录的空值显示为未知，更新版本的拼写原样显示。
+    #[serde(default)]
+    pub launch_reason: String,
+    /// 已经按本实例的已知密钥脱敏的单行备注；未提供备注时为空串。
+    #[serde(default)]
+    pub launch_note: String,
 }
 
 /// IPC 状态快照：v1 每个成功应答的 `result`，所有 op 都回它。
@@ -105,6 +111,8 @@ pub const FEATURE_SHUTDOWN_KEEP_RESTORE: &str = "shutdown.keep_restore";
 pub const FEATURE_SHUTDOWN_IF_IDLE_SECS: &str = "shutdown.if_idle_secs";
 /// 能力名：prepare_swap 认 `ttl_secs` 参数。
 pub const FEATURE_PREPARE_SWAP_TTL_SECS: &str = "prepare_swap.ttl_secs";
+/// The instance redacts client-supplied text at insertion, including diagnostics.
+pub const FEATURE_REDACTED_CLIENT_FIELDS: &str = "redacted_client_fields";
 
 /// 实例此刻所处的阶段。
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,8 +240,8 @@ pub enum IpcOp {
 
 impl IpcOp {
     /// 实例支持的全部 op 的名字（快照里的 `ops`）：这里的三个控制 op，加上读请求历史的
-    /// 四个（见 [`ReadOp`]）
-    pub const NAMES: [&'static str; 7] = [
+    /// 四个（见 [`ReadOp`]）与 format 的两个（见 [`FormatOp`]）。
+    pub const NAMES: [&'static str; 9] = [
         "ping",
         "shutdown",
         "prepare_swap",
@@ -241,13 +249,16 @@ impl IpcOp {
         "request",
         "body",
         "subscribe",
+        "restart_formats",
+        "format_control",
     ];
 
     /// 本版本认得的 op 参数（快照里的 `features`）
-    pub const FEATURES: [&'static str; 3] = [
+    pub const FEATURES: [&'static str; 4] = [
         FEATURE_SHUTDOWN_IF_IDLE_SECS,
         FEATURE_SHUTDOWN_KEEP_RESTORE,
         FEATURE_PREPARE_SWAP_TTL_SECS,
+        FEATURE_REDACTED_CLIENT_FIELDS,
     ];
 
     /// `aproxy stop` 用的 shutdown：不留期望状态记录
@@ -536,10 +547,188 @@ impl ReadOp {
     }
 }
 
+/// Format operations have their own result shapes, unlike the instance-wide control operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatOp {
+    /// None selects every entry; named selections are validated before any entry changes.
+    Restart { names: Option<Vec<String>> },
+    /// Forward a method and its JSON argument to a single entry's dedicated process.
+    Call {
+        name: String,
+        method: String,
+        params: serde_json::Value,
+    },
+}
+impl FormatOp {
+    /// Capability to check on the verified run before writing this operation.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Restart { .. } => "restart_formats",
+            Self::Call { .. } => "format_control",
+        }
+    }
+    /// Serialize one request without its newline; null explicitly requests all entries.
+    pub fn request_line(&self) -> String {
+        let args = match self {
+            Self::Restart { names } => serde_json::json!({"names":names}),
+            Self::Call {
+                name,
+                method,
+                params,
+            } => serde_json::json!({"name":name,"method":method,"params":params}),
+        };
+        serde_json::json!({"v":IPC_VERSION,"op":self.name(),"args":args}).to_string()
+    }
+    fn parse(
+        name: &str,
+        args: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<Self, Rejection> {
+        let invalid = |key| Rejection::BadRequest {
+            reason: "invalid_arg",
+            arg: Some(key),
+        };
+        let arg = |key| {
+            args.and_then(|a| a.get(key)).ok_or(Rejection::BadRequest {
+                reason: "missing_arg",
+                arg: Some(key),
+            })
+        };
+        match name {
+            "format_control" => {
+                reject_unknown_args(args, &["name", "method", "params"])?;
+                let name = arg("name")?
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+                    .ok_or_else(|| invalid("name"))?;
+                let method = arg("method")?
+                    .as_str()
+                    .filter(|s| {
+                        (1..=64).contains(&s.len())
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    })
+                    .ok_or_else(|| invalid("method"))?;
+                let params = arg("params")?;
+                if serde_json::to_vec(params).unwrap().len() > 64 * 1024 {
+                    return Err(Rejection::FormatControl(ControlIssue::TooLarge));
+                }
+                Ok(Self::Call {
+                    name: name.into(),
+                    method: method.into(),
+                    params: params.clone(),
+                })
+            }
+            "restart_formats" => {
+                reject_unknown_args(args, &["names"])?;
+                let names: Option<Vec<String>> =
+                    serde_json::from_value(arg("names")?.clone()).map_err(|_| invalid("names"))?;
+                if names.as_ref().is_some_and(|v| {
+                    v.is_empty()
+                        || v.iter().any(|n| {
+                            n.is_empty()
+                                || n.len() > 64
+                                || n == "all"
+                                || n.chars().any(char::is_control)
+                        })
+                }) {
+                    return Err(invalid("names"));
+                }
+                Ok(Self::Restart { names })
+            }
+            _ => Err(Rejection::UnknownOp(name.into())),
+        }
+    }
+}
+/// Closed vocabulary of host-side failures, independent of any author-defined `fail`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlIssue {
+    /// No control arguments were negotiated.
+    NoControl,
+    /// The active call and every waiting position are occupied.
+    Busy,
+    /// The queue, handshake or exchange exceeded the call deadline.
+    Timeout,
+    /// The process exited or violated framing or reply semantics.
+    Protocol,
+    /// Serialized parameters or a reply exceeded its limit.
+    TooLarge,
+    /// The advertised program could not be started.
+    Spawn,
+}
+impl ControlIssue {
+    /// Stable spelling for messages and structured desktop projection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoControl => "no-control",
+            Self::Busy => "busy",
+            Self::Timeout => "timeout",
+            Self::Protocol => "protocol",
+            Self::TooLarge => "too-large",
+            Self::Spawn => "spawn",
+        }
+    }
+}
+/// Program-defined failure data, already redacted by the instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFail {
+    /// Opaque author-defined machine code.
+    pub code: String,
+    /// Opaque author-provided diagnostic evidence.
+    pub reason: String,
+}
+/// A valid call returns exactly one of the two keys, including a genuine null result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ControlReply {
+    /// Arbitrary JSON selected by the program.
+    Result { result: serde_json::Value },
+    /// A valid failure does not discard the session.
+    Fail { fail: ControlFail },
+}
+// Decode by key presence: `null` is a result, not a missing field. Other keys are additive.
+impl<'de> Deserialize<'de> for ControlReply {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut fields = serde_json::Map::deserialize(deserializer)?;
+        match (fields.remove("result"), fields.remove("fail")) {
+            (Some(result), None) => Ok(Self::Result { result }),
+            (None, Some(value)) => Ok(Self::Fail {
+                fail: serde_json::from_value(value).map_err(D::Error::custom)?,
+            }),
+            _ => Err(D::Error::custom("expected exactly one of result or fail")),
+        }
+    }
+}
+/// A restart always returns one observation per selected entry, in configuration order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum RestartOutcome {
+    /// The fresh process negotiated the configured stages.
+    Restarted {
+        name: String,
+        program: Option<String>,
+        version: Option<String>,
+    },
+    /// The instance stays live; reason is a machine-readable format fault kind.
+    HandshakeFailed { name: String, reason: String },
+}
+/// Explicitly distinguish process restarts from a configuration reload.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartReport {
+    /// False because entries keep their instance-start configuration.
+    pub config_reloaded: bool,
+    /// Each selected entry appears exactly once.
+    pub entries: Vec<RestartOutcome>,
+}
+
 /// 一个解析好的请求：控制 op，或读请求历史的 op。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
     Control(IpcOp),
+    /// An operation addressed to this instance’s format entries.
+    Format(FormatOp),
     Read(ReadOp),
 }
 
@@ -605,9 +794,15 @@ pub enum Rejection {
     /// 请求里的 `v`（原样）不受支持
     UnsupportedVersion(String),
     UnknownOp(String),
+    /// No configured entry matched this sanitized selector.
+    UnknownFormat(String),
+    /// The instance could not deliver a control result; a program-level fail is not a rejection.
+    FormatControl(ControlIssue),
     UnsupportedArg(Vec<String>),
     /// 此刻的状态不允许这个 op
     InvalidState(&'static str),
+    /// A selected entry is already probing; no restart in this selection was admitted.
+    RestartInProgress,
     /// 实例只闲置了 `idle_ms` 毫秒
     ConditionNotMet {
         idle_ms: u64,
@@ -634,17 +829,18 @@ impl Rejection {
 
     /// 要回给客户端的那一行应答（不含换行）
     pub fn reply(&self) -> String {
+        use crate::i18n::{Lang, ipc as text};
         use serde_json::json;
         let (code, message, details) = match self {
             Rejection::BadRequest { reason, arg } => {
                 let message = match (*reason, arg) {
-                    ("incomplete_line", _) => "the request line is too long or incomplete".into(),
-                    ("not_json", _) => "the request is not JSON".into(),
-                    ("missing_v", _) => "the request has no v".into(),
-                    ("missing_op", _) => "the request has no op".into(),
-                    ("args_not_object", _) => "args must be an object".into(),
-                    ("missing_arg", Some(arg)) => format!("arg {arg} is required"),
-                    (_, Some(arg)) => format!("arg {arg} has the wrong type or value"),
+                    ("incomplete_line", _) => text::incomplete(Lang::En).to_owned(),
+                    ("not_json", _) => text::not_json(Lang::En).to_owned(),
+                    ("missing_v", _) => text::missing_v(Lang::En).to_owned(),
+                    ("missing_op", _) => text::missing_op(Lang::En).to_owned(),
+                    ("args_not_object", _) => text::args_object(Lang::En).to_owned(),
+                    ("missing_arg", Some(arg)) => text::required(Lang::En, arg),
+                    (_, Some(arg)) => text::invalid(Lang::En, arg),
                     (other, None) => other.to_string(),
                 };
                 let details = match arg {
@@ -655,27 +851,42 @@ impl Rejection {
             }
             Rejection::UnsupportedVersion(v) => (
                 error_code::UNSUPPORTED_VERSION,
-                format!("unsupported protocol version {v}; this instance supports {IPC_VERSION}"),
+                text::unsupported_version(Lang::En, v, &IPC_VERSION.to_string()),
                 json!({ "supported": [IPC_VERSION] }),
+            ),
+            Rejection::FormatControl(issue) => (
+                "format_control_error",
+                text::control_error(Lang::En, issue.as_str()),
+                json!({"reason":issue}),
+            ),
+            Rejection::UnknownFormat(name) => (
+                "unknown_format",
+                text::unknown_format(Lang::En, name),
+                json!({"name":name}),
             ),
             Rejection::UnknownOp(op) => (
                 error_code::UNKNOWN_OP,
-                format!("unknown op: {op}"),
+                text::unknown_op(Lang::En, op),
                 json!({ "op": op }),
             ),
             Rejection::UnsupportedArg(args) => (
                 error_code::UNSUPPORTED_ARG,
-                format!("unknown arg: {}", args.join(", ")),
+                text::unknown_arg(Lang::En, &args.join(", ")),
                 json!({ "args": args }),
+            ),
+            Rejection::RestartInProgress => (
+                error_code::INVALID_STATE,
+                text::restart_in_progress(Lang::En).to_owned(),
+                json!({"state":"serving", "reason":"restart-in-progress"}),
             ),
             Rejection::InvalidState(state) => (
                 error_code::INVALID_STATE,
-                format!("not allowed while the instance is {state}"),
+                text::invalid_state(Lang::En, state),
                 json!({ "state": state }),
             ),
             Rejection::ConditionNotMet { idle_ms } => (
                 error_code::CONDITION_NOT_MET,
-                format!("the instance has been idle for only {idle_ms} ms"),
+                text::idle_condition(Lang::En, *idle_ms),
                 json!({ "idle_ms": idle_ms }),
             ),
             Rejection::NotFound {
@@ -691,13 +902,13 @@ impl Rejection {
                 };
                 (
                     error_code::NOT_FOUND,
-                    format!("nothing to return for request {request_id}: {reason}"),
+                    text::not_found(Lang::En, request_id, reason),
                     details,
                 )
             }
             Rejection::Busy { limit } => (
                 error_code::BUSY,
-                format!("all {limit} streaming connections are in use"),
+                text::busy(Lang::En, *limit as u64),
                 json!({ "limit": limit }),
             ),
         };
@@ -711,7 +922,7 @@ impl Rejection {
                 details,
             }),
         })
-        .expect("序列化 IPC 应答失败")
+        .expect("IPC reply is serializable")
     }
 }
 
@@ -719,6 +930,9 @@ impl Rejection {
 pub const MAX_BODY_READ: u64 = 1024 * 1024;
 /// 列记录时一次最多多少条
 pub const MAX_LIST: usize = 200;
+/// Maximum size in bytes of any reply or event, including its terminating newline.
+pub const MAX_REPLY_LINE: usize = 16 * 1024 * 1024;
+
 /// 列记录时不给 `limit` 就是多少条
 pub const DEFAULT_LIST: usize = 50;
 
@@ -757,6 +971,7 @@ pub fn parse_request(line: &str) -> Result<Parsed, Rejection> {
         Some(_) => return Err(Rejection::bad("args_not_object")),
     };
     match name {
+        "restart_formats" | "format_control" => FormatOp::parse(name, args).map(Parsed::Format),
         "requests" | "request" | "body" | "subscribe" => {
             ReadOp::from_request(name, args).map(Parsed::Read)
         }
@@ -766,6 +981,29 @@ pub fn parse_request(line: &str) -> Result<Parsed, Rejection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_reply_ignores_extensions_but_requires_one_alternative() {
+        use serde_json::{from_value, json};
+        for value in [
+            json!({"result":null}),
+            json!({"fail":{"code":"off","reason":"disabled"}}),
+        ] {
+            let mut extended = value.clone();
+            extended["revision"] = json!(2);
+            assert_eq!(
+                serde_json::to_value(from_value::<super::ControlReply>(extended).unwrap()).unwrap(),
+                value
+            );
+        }
+        for value in [
+            json!({"revision":2}),
+            json!({"result":null,"fail":null}),
+            json!({"fail":null}),
+        ] {
+            assert!(from_value::<super::ControlReply>(value).is_err());
+        }
+    }
+
     use super::*;
     /// 每个 op 的请求行钉在这里，并且都能被服务端的解析器还原成同一个 op。
     #[test]
@@ -843,6 +1081,13 @@ mod tests {
                 }
                 .name(),
                 ReadOp::Subscribe.name(),
+                FormatOp::Restart { names: None }.name(),
+                FormatOp::Call {
+                    name: "a".into(),
+                    method: "read".into(),
+                    params: serde_json::Value::Null
+                }
+                .name(),
             ]
         );
         assert_eq!(
@@ -850,7 +1095,8 @@ mod tests {
             [
                 "shutdown.if_idle_secs",
                 "shutdown.keep_restore",
-                "prepare_swap.ttl_secs"
+                "prepare_swap.ttl_secs",
+                "redacted_client_fields"
             ]
         );
     }

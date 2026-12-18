@@ -16,6 +16,7 @@
 //! - 状态文件删除 = 安装完成。任何非终态残留都意味着未完成（恢复机制的
 //!   触发依据）。
 
+use super::{files::FileIssue, flow_issue::FlowIssue};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -226,6 +227,9 @@ pub struct InstallState {
     /// skill 支线（默认 Some；--no-skills/skill_auto_update=false 时不建）
     #[serde(default)]
     pub skill: Option<SkillState>,
+    /// 保留发起者的指路 skill 选择，让中断后的接管者也遵守它。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_agent_skills: bool,
     #[serde(default)]
     pub started_at: u64,
     /// 每次保存自动刷新（stale 判定的基准）
@@ -247,6 +251,9 @@ pub struct InstallState {
     /// 的安装者靠它把接手者的失败原因转告用户。
     #[serde(default)]
     pub last_error: Option<String>,
+    /// 私有的排版参数与公开详情分开保存；未来版本的 id 无需可反序列化也能读主状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_render: Option<serde_json::Value>,
     /// 进入 failed 前的阶段，便于区分备料、交换与实例滚动的故障。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_at: Option<InstallPhase>,
@@ -268,6 +275,10 @@ pub struct InstallState {
     /// 已完成的实例结局，交棒或进程中断后仍可观察。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instance_outcomes: Vec<InstanceOutcome>,
+    /// 未应答、落在滚动快照之外的实例（端口、pid、启动标记）。接棒者核验进程仍在后，
+    /// 由发起者从终态读取并报告，避免分离进程把告警写进看不到的标准流。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresponsive_instances: Vec<(u16, u32, String)>,
 }
 
 impl InstallState {
@@ -284,12 +295,14 @@ impl InstallState {
             old_path: None,
             instance_snapshot: Vec::new(),
             skill: None,
+            no_agent_skills: false,
             started_at: now,
             updated_at: now,
             installer_pid: std::process::id(),
             pending_restores: Vec::new(),
             halted: false,
             last_error: None,
+            error_render: None,
             failed_at: None,
             installer_version: Some(env!("CARGO_PKG_VERSION").into()),
             error_code: None,
@@ -297,6 +310,7 @@ impl InstallState {
             report_to: OBSERVER.try_with(|o| o.id).ok(),
             phase_times: Vec::new(),
             instance_outcomes: Vec::new(),
+            unresponsive_instances: Vec::new(),
         }
     }
 }
@@ -326,8 +340,12 @@ fn now_secs() -> u64 {
 /// 读取状态文件。不存在 → None（无安装）；损坏 → None（调用方按恢复矩阵
 /// 「状态文件损坏」处置：按 aborted 处理 + 审计日志）。
 pub fn load_in(home: &Path) -> Option<InstallState> {
-    let content = std::fs::read_to_string(state_path_in(home)).ok()?;
-    serde_json::from_str(&content).ok()
+    read_in(home).ok()
+}
+
+fn read_in(home: &Path) -> std::io::Result<InstallState> {
+    let content = std::fs::read_to_string(state_path_in(home))?;
+    Ok(serde_json::from_str(&content)?)
 }
 
 /// 同上，真实位置。
@@ -344,10 +362,11 @@ pub fn is_stale(state: &InstallState, now_secs: u64) -> bool {
     match state.installer_pid {
         0 => true,
         pid if pid == std::process::id() => false,
-        pid => match crate::process::process_start_time(pid) {
-            None => true,
-            Some(_) => state.updated_at.saturating_add(STALE_AFTER_SECS) <= now_secs,
-        },
+        // 查不到启动时刻不等于进程已死；只有确认退出才提前接管，否则等更新超时。
+        pid => {
+            crate::process::process_exited(pid) == Some(true)
+                || state.updated_at.saturating_add(STALE_AFTER_SECS) <= now_secs
+        }
     }
 }
 
@@ -376,26 +395,103 @@ pub fn create_new_in(
     home: &Path,
     mut state: InstallState,
 ) -> Result<InstallState, super::InstallFailure> {
+    let lock = claim_lock(home)?;
     if let Some(existing) = load_in(home)
         && !is_stale(&existing, now_secs())
     {
-        return Err(super::InstallFailure::new(
+        return Err(super::InstallFailure::because(
             "install_in_progress",
-            format!(
-                "已有安装进行中（target {}，phase {:?}，pid {}）。\
-             等待其完成，或确认其已中断后等待 {} 秒自动失效",
-                existing.target_version, existing.phase, existing.installer_pid, STALE_AFTER_SECS
-            ),
+            FlowIssue::Concurrent {
+                target: existing.target_version.to_string(),
+                phase: existing.phase,
+                pid: existing.installer_pid,
+                secs: STALE_AFTER_SECS,
+            }
+            .into(),
         ));
     }
     // 走到这里的残留（stale/不存在）即接管：不询问直接续跑（用户调 install
     // 的期望就是装完）
-    write_in(home, &mut state).map_err(|e| format!("install/state.json 写入失败: {e}"))?;
+    save_in(home, &mut state, lock)?;
     Ok(state)
 }
 
-/// 原子重写（crate::fsx::write_atomic）并刷新 updated_at。
-pub fn write_in(home: &Path, state: &mut InstallState) -> std::io::Result<()> {
+// 这里只保护状态的读、比较和写回，不跨 await 持有，也不替代修改 bin 的 C4 锁。
+fn claim_lock(home: &Path) -> Result<super::InstallLock, super::InstallFailure> {
+    super::wait_lock_path(
+        &super::install_dir_in(home).join("state.lock"),
+        std::time::Duration::from_secs(2),
+    )
+    .map_err(write_failure)
+}
+
+fn write_failure(e: std::io::Error) -> super::InstallFailure {
+    FileIssue::WriteState { e: e.to_string() }.into()
+}
+
+fn in_progress(current: &InstallState) -> super::InstallFailure {
+    super::InstallFailure::because(
+        "install_in_progress",
+        FlowIssue::InProgress {
+            phase: current.phase,
+            pid: current.installer_pid,
+        }
+        .into(),
+    )
+}
+
+/// 接手之前再看一次完整现场：旧进程可能刚更新心跳或写完一个阶段。
+pub(super) fn take_over_in(
+    home: &Path,
+    run_dir: &Path,
+    state: &mut InstallState,
+    named: bool,
+    no_agent_skills: bool,
+) -> Result<(), super::InstallFailure> {
+    let lock = claim_lock(home)?;
+    let current = read_in(home).map_err(write_failure)?;
+    if current != *state || (!named && !is_takeable(home, run_dir, &current, now_secs())) {
+        return Err(in_progress(&current));
+    }
+    state.installer_pid = std::process::id();
+    state.installer_version = Some(env!("CARGO_PKG_VERSION").into());
+    if !named {
+        state.no_agent_skills |= no_agent_skills;
+        if let Ok(id) = OBSERVER.try_with(|o| o.id) {
+            state.report_to = Some(id);
+        }
+    }
+    save_in(home, state, lock)
+}
+
+pub(super) fn ensure_owner(home: &Path, state: &InstallState) -> Result<(), super::InstallFailure> {
+    let current = read_in(home).map_err(write_failure)?;
+    if (current.installer_pid, current.started_at) != (state.installer_pid, state.started_at) {
+        return Err(in_progress(&current));
+    }
+    Ok(())
+}
+
+/// 只有仍持有该事务的安装者才能推进状态或刷新时间戳。
+pub fn write_in(home: &Path, state: &mut InstallState) -> Result<(), super::InstallFailure> {
+    let lock = claim_lock(home)?;
+    ensure_owner(home, state)?;
+    save_in(home, state, lock)
+}
+
+fn save_in(
+    home: &Path,
+    state: &mut InstallState,
+    lock: super::InstallLock,
+) -> Result<(), super::InstallFailure> {
+    persist_in(home, state).map_err(write_failure)?;
+    // 外部观察者可据此启动另一个命令，此时状态已经发布且不应再占用 claim 锁。
+    drop(lock);
+    let _ = OBSERVER.try_with(|o| (o.state)(state));
+    Ok(())
+}
+
+fn persist_in(home: &Path, state: &mut InstallState) -> std::io::Result<()> {
     state.updated_at = now_secs();
     let record =
         state.report_to.is_some() && !state.phase_times.iter().any(|(p, _)| *p == state.phase);
@@ -404,55 +500,225 @@ pub fn write_in(home: &Path, state: &mut InstallState) -> std::io::Result<()> {
             .phase_times
             .push((state.phase, crate::watchdog::now_millis()));
     }
-    let json = serde_json::to_string_pretty(state).expect("序列化安装状态失败");
+    let json = serde_json::to_string_pretty(state).expect("installation state must serialize");
     crate::fsx::write_atomic(&state_path_in(home), json.as_bytes()).inspect_err(|_| {
         if record {
             state.phase_times.pop();
         }
-    })?;
-    let _ = OBSERVER.try_with(|o| (o.state)(state));
-    Ok(())
+    })
 }
 
 /// 阶段推进：校验迁移合法性后原子落盘。非法迁移是编程错误（状态机被绕过
 /// 的信号），返回 Err 拒绝落盘。
-pub fn advance_in(home: &Path, state: &mut InstallState, to: InstallPhase) -> Result<(), String> {
+pub fn advance_in(
+    home: &Path,
+    state: &mut InstallState,
+    to: InstallPhase,
+) -> Result<(), super::InstallFailure> {
     if !can_transition(state.phase, to) {
-        return Err(format!(
-            "非法状态迁移 {:?} → {to:?}（状态机被绕过？）",
-            state.phase
-        ));
+        return Err(FlowIssue::Transition {
+            from: state.phase,
+            to,
+        }
+        .into());
+    }
+    // 结局文件由 done 状态改名而来，不应携带上次失败的私有排版上下文。
+    if to == InstallPhase::Done {
+        state.error_render = None;
     }
     let previous = std::mem::replace(&mut state.phase, to);
-    write_in(home, state).map_err(|e| {
+    write_in(home, state).inspect_err(|_| {
         // 写不成就没有推进；随后记 failed_at 要用上一个成功落盘的相位。
         state.phase = previous;
-        format!("install/state.json 写入失败: {e}")
     })
+}
+
+/// 私有的退出凭据：状态文件本身写坏时，等待者仍能读到原因。不参与判活、加锁或续作。
+#[derive(Serialize, Deserialize)]
+pub struct ExitEvidence {
+    /// 产生或观察到故障的安装事务属主。
+    pub pid: u32,
+    /// 标记这一次安装，避免旧诊断串到后一次操作。
+    pub started_at: u64,
+    /// 最后确认的阶段，区别于尝试写入但未成功的终态。
+    pub phase: InstallPhase,
+    /// 只留有界的失败原因，不复制可能含密钥的恢复规格。
+    pub reason: String,
+    /// 退出凭据只作诊断，不把内层故障码改作等待者的退出码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// 不识别私有原因的读者仍可使用 reason。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render: Option<serde_json::Value>,
+}
+
+impl ExitEvidence {
+    /// 只返回当前事务和属主的凭据；历史故障不能解释这一次退出。
+    pub fn read(home: &Path, state: &InstallState) -> Option<Self> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(super::install_dir_in(home).join("last-exit.json"))
+            .ok()?
+            .take(32 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let item: Self = serde_json::from_slice(&bytes).ok()?;
+        (item.pid == state.installer_pid && item.started_at == state.started_at).then_some(item)
+    }
+
+    /// 不从未识别、缺失或截断的文字猜测协议分类。
+    pub fn cause(self) -> super::reason::Cause {
+        self.render
+            .and_then(|v| serde_json::from_value::<super::reason::Cause>(v).ok())
+            .filter(|r| r.render(aproxy_ipc::i18n::Lang::En) == self.reason)
+            .unwrap_or(super::reason::Cause::Evidence(self.reason))
+    }
+
+    /// 原子替换同一份有限大小的报告，不让多次失败无限占用空间。
+    pub fn record(
+        home: &Path,
+        state: &InstallState,
+        code: &str,
+        cause: &super::reason::Cause,
+    ) -> std::io::Result<()> {
+        let reason = cause.render(aproxy_ipc::i18n::Lang::En);
+        let mut item = Self {
+            code: (code.len() <= 256).then(|| code.to_owned()),
+            render: None,
+            pid: state.installer_pid,
+            started_at: state.started_at,
+            phase: state.failed_at.unwrap_or(state.phase),
+            reason: reason.chars().take(4096).collect(),
+        };
+        // 超过旧读者上限的上下文不给它；保留原来的有限摘录，不在私有参数里绕过截断。
+        if item.reason == reason {
+            item.render = serde_json::to_value(cause).ok();
+        }
+        let mut bytes = serde_json::to_vec(&item)?;
+        if bytes.len() > 32 * 1024 {
+            item.render = None;
+            bytes = serde_json::to_vec(&item)?;
+        }
+        crate::fsx::write_atomic_private(
+            &super::install_dir_in(home).join("last-exit.json"),
+            &bytes,
+        )
+    }
 }
 
 /// 失败落盘：记录原因并置 failed（保留现场）。已是 failed（续作重跑再次
 /// 失败）时只刷新原因——failed → failed 不是合法迁移，但原因必须是最新的。
-/// 落盘失败只能放弃（调用方本就在失败路径上，原错误已向上返回）。
+/// 写状态本身失败时另存原因；等待方不必猜测接手进程为什么退出。
 pub fn fail_in(home: &Path, state: &mut InstallState, error: &super::InstallFailure) {
     if state.phase != InstallPhase::Failed || state.failed_at.is_none() {
         state.failed_at = Some(state.phase);
     }
     state.last_error = Some(error.message.clone());
+    state.error_render = error
+        .cause
+        .as_ref()
+        .and_then(|r| serde_json::to_value(r).ok());
     state.error_code = Some(error.code.clone());
-    state.error_details = Some(error.details.clone());
+    state.error_details = Some((*error.details).clone());
     state.phase = InstallPhase::Failed;
-    let _ = write_in(home, state);
+    let Ok(lock) = claim_lock(home) else { return };
+    let io = match ensure_owner(home, state) {
+        Ok(()) => match persist_in(home, state) {
+            Ok(()) => {
+                drop(lock);
+                let _ = OBSERVER.try_with(|o| (o.state)(state));
+                return;
+            }
+            Err(e) => e.to_string(),
+        },
+        // 归属变化不是 I/O 故障，旧安装者也不能替新安装者留下退出证据。
+        Err(e) if e.code == "install_in_progress" => return,
+        Err(e) => e.message,
+    };
+    let reason = super::reason::Cause::Saving {
+        code: error.code.clone(),
+        cause: error
+            .cause
+            .clone()
+            .unwrap_or_else(|| Box::new(super::reason::Cause::Evidence(error.message.clone()))),
+        error: io.clone(),
+    };
+    if let Err(other) = ExitEvidence::record(home, state, &error.code, &reason) {
+        tracing::error!(%io, %other, "cannot persist installer failure");
+    }
 }
 
-/// 删除状态文件（done/aborted 后清场；不存在静默成功）。
-pub fn remove_in(home: &Path) {
-    let _ = std::fs::remove_file(state_path_in(home));
+/// 清理观察到的现场，不能删掉在读取之后被接管或新建的事务。
+pub fn remove_in(home: &Path, state: &InstallState) -> Result<(), super::InstallFailure> {
+    finish_in(home, state, None)
+}
+
+pub(super) fn finish_in(
+    home: &Path,
+    state: &InstallState,
+    outcome: Option<(u32, u64)>,
+) -> Result<(), super::InstallFailure> {
+    let _lock = claim_lock(home)?;
+    let current = match read_in(home) {
+        Ok(current) => current,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && outcome.is_none() => return Ok(()),
+        Err(e) => return Err(write_failure(e)),
+    };
+    if current != *state {
+        return Err(in_progress(&current));
+    }
+    let path = state_path_in(home);
+    match outcome {
+        Some(id) => std::fs::rename(path, outcome_path(home, id)),
+        None => std::fs::remove_file(path),
+    }
+    .map_err(write_failure)
+}
+
+/// 仅在交换前允许中止。在清 staging 和状态期间不让新事务接管同一目录。
+pub fn abort_in(home: &Path) -> Result<bool, super::InstallFailure> {
+    let _lock = claim_lock(home)?;
+    let Some(state) = load_in(home) else {
+        return Ok(false);
+    };
+    if state.phase >= InstallPhase::Swapping {
+        return Err(super::InstallFailure::because(
+            "install_failed",
+            super::reason::Cause::CannotAbort(state.phase),
+        ));
+    }
+    if let Some(staged) = &state.staged_path {
+        let _ = std::fs::remove_file(staged);
+    }
+    let _ = std::fs::remove_dir_all(super::staging::staging_dir_in(home, &state.target_version));
+    std::fs::remove_file(state_path_in(home)).map_err(write_failure)?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_state_write_preserves_the_cause_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut st = InstallState::new_marking("x", InstallSource::From);
+        st.phase = InstallPhase::Verifying;
+        // 目录不能被临时文件 rename 替换，但同目录下的诊断文件仍可正常写入。
+        std::fs::create_dir_all(state_path_in(home)).unwrap();
+        fail_in(
+            home,
+            &mut st,
+            &super::super::InstallFailure::new("install_failed", "verification rejected"),
+        );
+        let evidence = ExitEvidence::read(home, &st).unwrap();
+        assert_eq!(evidence.phase, InstallPhase::Verifying);
+        assert!(evidence.reason.contains("verification rejected"));
+        assert!(evidence.reason.contains("state.json"));
+        st.started_at += 1;
+        assert!(ExitEvidence::read(home, &st).is_none());
+    }
 
     fn all_run_phases() -> impl Iterator<Item = InstallPhase> {
         InstallPhase::RUN_ORDER.iter().copied()
@@ -545,7 +811,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "install_in_progress");
-        assert!(err.message.contains("已有安装进行中"), "{err}");
+        assert!(matches!(
+            err.into_cause(),
+            super::super::reason::Cause::Flow(FlowIssue::Concurrent { .. })
+        ));
 
         // 残留接管：updated_at 过期 + pid 已死。直接写文件构造（write_in 会
         // 刷新 updated_at，无法用它伪造过期的锁——这正是它自动刷新的意义）
@@ -584,7 +853,7 @@ mod tests {
         let home = dir.path();
         let mut s = InstallState::new_marking("0.1.0-alpha.9", InstallSource::Npm);
         s.updated_at = 0;
-        write_in(home, &mut s).unwrap();
+        let s = create_new_in(home, s).unwrap();
         assert!(s.updated_at > 0, "每次写入应自动刷新 updated_at");
 
         let loaded = load_in(home).unwrap();
@@ -645,8 +914,7 @@ mod tests {
         }];
         s.halted = true;
         s.last_error = Some("实例 12345 滚动重启失败".into());
-        let mut cur = s.clone();
-        write_in(home, &mut cur).unwrap();
+        let s = create_new_in(home, s).unwrap();
         assert_eq!(load_in(home).unwrap(), s);
 
         // 旧版本状态文件（缺新字段）serde default 兼容
@@ -693,8 +961,8 @@ mod tests {
     fn optional_failure_record_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let mut state: InstallState = serde_json::from_str(r#"{"phase":"downloaded"}"#).unwrap();
-        write_in(home, &mut state).unwrap();
+        let state = serde_json::from_str(r#"{"phase":"downloaded"}"#).unwrap();
+        let mut state = create_new_in(home, state).unwrap();
         let doc: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state_path_in(home)).unwrap()).unwrap();
         for key in [
@@ -712,22 +980,85 @@ mod tests {
             outcome: "rolled_back".into(),
         });
         let mut error = super::super::InstallFailure::new("install_restart_failed", "not ready");
-        error.details = serde_json::json!({"port": 90});
+        *error.details = serde_json::json!({"port": 90});
         fail_in(home, &mut state, &error);
         assert_eq!(load_in(home).unwrap(), state);
         assert_eq!(state.failed_at, Some(InstallPhase::Downloaded));
-        assert_eq!(state.error_details, Some(error.details));
+        assert_eq!(state.error_details, Some(*error.details));
         assert_eq!(state.error_code.as_deref(), Some("install_restart_failed"));
+    }
+
+    #[test]
+    fn private_records_keep_only_recognized_refusal_arguments() {
+        use super::super::{InstallFailure, reason::Cause};
+        let home = tempfile::tempdir().unwrap();
+        for (code, known) in [("invalid_state", true), ("future", false)] {
+            let mut state = InstallState::new_marking("v", InstallSource::Github);
+            let cause = Cause::Halted(Box::new(Cause::Control(Box::new(
+                aproxy_ipc::client::IpcError::Remote {
+                    code: code.into(),
+                    message: "received".into(),
+                    details: serde_json::json!({"state":"stopping","token":"private-extra"}),
+                },
+            ))));
+            let failure = InstallFailure::because("install_failed", cause.clone());
+            fail_in(home.path(), &mut state, &failure);
+            ExitEvidence::record(home.path(), &state, "install_failed", &cause).unwrap();
+            let exit = ExitEvidence::read(home.path(), &state).unwrap();
+            for render in [&state.error_render, &exit.render] {
+                assert_eq!(render.is_some(), known);
+                if let Some(r) = render {
+                    assert!(!r.to_string().contains("private-extra"));
+                    assert!(r.to_string().contains("stopping"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn precheck_preserves_the_first_cause_and_matches_each_recorded_diagnostic() {
+        use super::super::{InstallFailure, reason::Cause};
+        use aproxy_ipc::i18n::{Lang, diagnostic::Reason};
+        let reasons = vec![
+            Reason::InstallMissing,
+            Reason::InstallRead {
+                error: "denied".into(),
+            },
+        ];
+        let failure = InstallFailure::because(
+            "install_precheck_failed",
+            Cause::Precheck {
+                port: 92,
+                issues: reasons.clone(),
+            },
+        );
+        assert!(failure.message.contains(&reasons[0].render(Lang::En)));
+        let mut state = InstallState::new_marking("v", InstallSource::Github);
+        state.error_details = Some(
+            serde_json::json!({"diagnostics":reasons.iter().map(|r|serde_json::json!({"message":r.render(Lang::En)})).collect::<Vec<_>>() }),
+        );
+        for issues in [vec![reasons[1].clone(), reasons[0].clone()], vec![]] {
+            state.error_render =
+                Some(serde_json::to_value(Cause::Precheck { port: 92, issues }).unwrap());
+            let saved = InstallFailure::recorded(&state, failure.message.clone());
+            let Some(Cause::Precheck { issues, .. }) = saved.cause.as_deref() else {
+                panic!("missing reconciled precheck")
+            };
+            for (r, actual) in reasons.iter().zip(issues) {
+                assert_eq!(actual.render(Lang::Zh), r.render(Lang::En));
+            }
+        }
     }
 
     #[test]
     fn remove_clears_lock() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        create_new_in(home, InstallState::new_marking("v", InstallSource::Github)).unwrap();
-        remove_in(home);
+        let state =
+            create_new_in(home, InstallState::new_marking("v", InstallSource::Github)).unwrap();
+        remove_in(home, &state).unwrap();
         assert!(load_in(home).is_none());
         // 幂等：不存在再删不报错
-        remove_in(home);
+        remove_in(home, &state).unwrap();
     }
 }

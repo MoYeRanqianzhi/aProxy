@@ -247,12 +247,14 @@ pub fn is_placeholder(value: &Value) -> bool {
 ///
 /// 收什么由调用方决定（`api_key`、代理口令、format 的 `env` 值、鉴权头的值等）；短于
 /// [`MIN_KNOWN_SECRET_LEN`] 字节的不收。第三方程序自己配置里的密钥这里无从知道，替换不到。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Secrets {
     /// 去重后的密钥，按长度从长到短：同一位置既能匹配长的也能匹配短的时，换掉长的那个
     known: Vec<Vec<u8>>,
     /// 以这个字节开头的密钥是否存在：扫描时先查它，绝大多数位置一步就过
     first_bytes: [bool; 256],
+    #[cfg(feature = "desktop")]
+    configured_headers: std::collections::BTreeSet<String>,
 }
 
 impl Default for Secrets {
@@ -261,6 +263,8 @@ impl Default for Secrets {
         Secrets {
             known: Vec::new(),
             first_bytes: [false; 256],
+            #[cfg(feature = "desktop")]
+            configured_headers: Default::default(),
         }
     }
 }
@@ -283,7 +287,59 @@ impl Secrets {
         for secret in &known {
             first_bytes[usize::from(secret[0])] = true;
         }
-        Secrets { known, first_bytes }
+        Secrets {
+            known,
+            first_bytes,
+            #[cfg(feature = "desktop")]
+            configured_headers: Default::default(),
+        }
+    }
+
+    /// HTTP parsers lowercase header names. Match this spelling only in names,
+    /// never in payloads or header values, which remain case-sensitive.
+    #[cfg(feature = "client")]
+    pub fn for_header_names(&self) -> Self {
+        Self::new(self.known.iter().map(|s| s.to_ascii_lowercase()))
+    }
+
+    /// 联合两次观察的原文，避免一次编辑把旧凭据从错误出口的脱敏范围里抹掉。
+    #[cfg(feature = "desktop")]
+    pub fn union(&self, other: &Self) -> Self {
+        Self::new(self.known.iter().chain(&other.known)).with_headers(
+            self.configured_headers
+                .union(&other.configured_headers)
+                .cloned(),
+        )
+    }
+
+    /// Header tables protect by name even when the configured value is too short for text matching.
+    #[cfg(feature = "desktop")]
+    pub fn with_headers(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.configured_headers
+            .extend(names.into_iter().map(|n| n.to_ascii_lowercase()));
+        self
+    }
+
+    /// Classify the original wire spelling before projecting it for display.
+    #[cfg(feature = "desktop")]
+    pub fn protects_header(&self, name: &str) -> bool {
+        self.configured_headers.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Preserve offsets and mask overlapping occurrences, including matches beginning in either margin.
+    #[cfg(feature = "desktop")]
+    pub fn body_bytes(&self, inspected: &[u8], range: std::ops::Range<usize>) -> Vec<u8> {
+        let mut out = inspected[range.clone()].to_vec();
+        let mut covered = 0;
+        for at in 0..range.end {
+            if let Some(len) = self.match_at(inspected, at) {
+                covered = covered.max(at + len);
+            }
+            if range.contains(&at) && at < covered {
+                out[at - range.start] = b'*';
+            }
+        }
+        out
     }
 
     /// 一个密钥都没有：替换什么也不做

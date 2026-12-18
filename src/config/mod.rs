@@ -23,6 +23,10 @@ pub mod file;
 pub mod resolve;
 pub mod view;
 
+#[path = "../i18n/exposure.rs"]
+mod text;
+
+use aproxy_ipc::i18n::diagnostic::Reason;
 use std::{collections::HashMap, path::PathBuf};
 
 pub use file::{KeepaliveTrigger, KeySegment, RetryRule, parse_key_path};
@@ -39,22 +43,20 @@ pub const DEFAULT_KEEPALIVE_HEARTBEAT: &str = ": keepalive\n\n";
 /// - 含字段行（不以 `:` 开头的非空行，如 `event:`、`data:`）时以空行收尾，
 ///   让解析器把这个事件派发掉、清空缓冲。只含注释行与空行时无此要求。
 ///
-/// 返回违反的规则（一句英文，接在键名之后读），合法时 None。
-pub fn heartbeat_problem(hb: &str) -> Option<&'static str> {
+/// 返回违反的规则；诊断的接收方选择语言，合法时为 None。
+pub fn heartbeat_problem(hb: &str) -> Option<Reason> {
     if hb.is_empty() {
-        return Some("must not be empty (set keepalive.interval_secs = 0 to turn heartbeats off)");
+        return Some(Reason::EmptyHeartbeat);
     }
     let normalized = hb.replace("\r\n", "\n").replace('\r', "\n");
     if !normalized.ends_with('\n') {
-        return Some("must end with a line break, or the half line joins the first replayed line");
+        return Some(Reason::HeartbeatLine);
     }
     let has_field = normalized
         .split('\n')
         .any(|line| !line.is_empty() && !line.starts_with(':'));
     if has_field && !normalized.ends_with("\n\n") {
-        return Some(
-            "must end with a blank line when it has field lines such as event: or data:, or it merges with the first replayed event",
-        );
+        return Some(Reason::HeartbeatEvent);
     }
     None
 }
@@ -167,7 +169,8 @@ pub struct Config {
     /// 这一类因上游而异，所以交由用户配置，不内置任何具体 URL。
     ///
     /// `path` 是对「`路径?查询串` 整体」的正则，编译时自动锚定两端（`^(?:模式)$`）：不含元字符
-    /// 的普通路径即精准匹配；查询串必须显式出现在模式里。`max_attempts = 0` 表示不限，写在宽
+    /// 的普通路径即精准匹配；查询串必须显式出现在模式里。`body` 在已确认失败的完整正文中
+    /// 搜索正则，不自动锚定，也不把成功响应判为失败。`max_attempts = 0` 表示不限，写在宽
     /// 规则前面当豁免。网络类失败不受规则封顶。
     pub retry_rules: Vec<RetryRule>,
     /// 等上游响应头的时限（秒，config.toml 的 `timeouts.first_byte_secs`）。0 = 不设限。
@@ -369,7 +372,7 @@ impl Config {
     pub fn problems(&self) -> Vec<Problem> {
         let mut out = Vec::new();
         let mut push =
-            |code: &'static str, key: &str, reason: Option<&'static str>, message: String| {
+            |code: &'static str, key: &str, reason: Option<&'static str>, message: Reason| {
                 out.push(Problem {
                     code,
                     key: key.to_string(),
@@ -379,20 +382,11 @@ impl Config {
             };
         let base = aproxy_ipc::redact::url(&self.base_url);
         if self.base_url.trim().is_empty() {
-            push(
-                "config_missing_key",
-                "base_url",
-                None,
-                "base_url is not set: it is the upstream API this instance forwards to".to_string(),
-            );
+            push("config_missing_key", "base_url", None, Reason::MissingBase);
         } else if let Err(reason) = self.base_url_problem() {
             let message = match reason {
-                "not_http_url" => {
-                    format!("base_url must start with http:// or https://, not {base}")
-                }
-                _ => format!(
-                    "base_url must not contain ? or #: the request path is appended to it, so the path would end up in the query ({base})"
-                ),
+                "not_http_url" => Reason::BaseScheme { base },
+                _ => Reason::BaseQuery { base },
             };
             push("config_invalid_value", "base_url", Some(reason), message);
         }
@@ -405,10 +399,9 @@ impl Config {
                 "config_invalid_value",
                 "listen_addr",
                 Some("no_port"),
-                format!(
-                    "listen_addr has no port or the port is not valid: {} (example: 127.0.0.1:12345)",
-                    self.listen_addr
-                ),
+                Reason::ListenPort {
+                    addr: self.listen_addr.clone(),
+                },
             );
         }
         if let Some(p) = &self.proxy {
@@ -418,7 +411,10 @@ impl Config {
                     "config_invalid_value",
                     "proxy",
                     Some("not_a_url"),
-                    format!("proxy is not a URL ({shown}): {e}"),
+                    Reason::ProxyUrl {
+                        shown,
+                        error: e.to_string(),
+                    },
                 ),
                 Ok(url) => {
                     if !matches!(
@@ -429,28 +425,21 @@ impl Config {
                             "config_invalid_value",
                             "proxy",
                             Some("unsupported_scheme"),
-                            format!(
-                                "proxy must be an http, https, socks4 or socks5 URL, not {shown}"
-                            ),
+                            Reason::ProxyScheme { shown },
                         );
                     } else if url.host_str().is_none() {
                         push(
                             "config_invalid_value",
                             "proxy",
                             Some("no_host"),
-                            format!("proxy has no host: {shown}"),
+                            Reason::ProxyHost { shown },
                         );
                     }
                 }
             }
         } else if self.proxy_username.is_some() || self.proxy_password.is_some() {
             // 只有配置了代理 URL，用户名与密码才有意义，否则是配置遗漏
-            push(
-                "config_missing_key",
-                "proxy",
-                None,
-                "proxy_username or proxy_password is set but proxy is not".to_string(),
-            );
+            push("config_missing_key", "proxy", None, Reason::ProxyMissing);
         }
         if let Some(hb) = &self.keepalive_heartbeat
             && let Some(why) = heartbeat_problem(hb)
@@ -459,7 +448,7 @@ impl Config {
                 "config_invalid_value",
                 "keepalive.heartbeat",
                 Some("breaks_sse_framing"),
-                format!("keepalive.heartbeat {why}"),
+                why,
             );
         }
         if let Some(t) = &self.keepalive_trigger
@@ -469,9 +458,9 @@ impl Config {
                 "config_invalid_value",
                 "keepalive.trigger",
                 Some("not_one_of"),
-                format!(
-                    "keepalive.trigger must be \"accept\", \"body_stream\" or \"any\", not {t:?}"
-                ),
+                Reason::Trigger {
+                    value: t.to_owned(),
+                },
             );
         }
         // 头：名字与值要能写进一个 HTTP 请求，否则每个请求都会在组装时失败
@@ -482,7 +471,7 @@ impl Config {
                 "config_invalid_value",
                 "api_key",
                 Some("invalid_header_value"),
-                "api_key contains characters that cannot be sent in an HTTP header".to_string(),
+                Reason::KeyHeader,
             );
         }
         for (table, headers) in [
@@ -498,16 +487,14 @@ impl Config {
                         "config_invalid_value",
                         &key,
                         Some("invalid_header_name"),
-                        format!("{name:?} is not a valid HTTP header name"),
+                        Reason::HeaderName { name: name.clone() },
                     );
                 } else if http::HeaderValue::from_str(&headers[name]).is_err() {
                     push(
                         "config_invalid_value",
                         &key,
                         Some("invalid_header_value"),
-                        format!(
-                            "the value of header {name} contains characters that cannot be sent in an HTTP header"
-                        ),
+                        Reason::HeaderValue { name: name.clone() },
                     );
                 }
             }
@@ -520,7 +507,21 @@ impl Config {
                     "config_invalid_value",
                     &format!("retry.rules[{index}].path"),
                     Some("invalid_regex"),
-                    format!("not a valid regular expression: {e}"),
+                    Reason::Regex {
+                        error: e.to_string(),
+                    },
+                );
+            }
+            if rule
+                .body
+                .as_deref()
+                .is_some_and(|p| file::compile_retry_body_pattern(p).is_none())
+            {
+                push(
+                    "config_invalid_value",
+                    &format!("retry.rules[{index}].body"),
+                    Some("invalid_regex"),
+                    Reason::BodyMatcher,
                 );
             }
         }
@@ -531,7 +532,7 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         match self.problems().into_iter().next() {
             None => Ok(()),
-            Some(problem) => Err(problem.message),
+            Some(problem) => Err(problem.message.to_string()),
         }
     }
 
@@ -712,20 +713,16 @@ impl Config {
 
     /// 非回环监听的告警文案；回环监听返回 None。start 输出、守护的
     /// startup.log 共用这一份文案；体检按相同的监听与凭据判定给出结构化诊断。
-    pub fn listen_exposure_warning(&self) -> Option<String> {
+    pub fn listen_exposure_warning(&self, lang: aproxy_ipc::i18n::Lang) -> Option<String> {
         if self.listen_is_loopback() {
             return None;
         }
         let addr = &self.listen_addr;
         let port = addr.rsplit(':').next().unwrap_or("12345");
         Some(if self.injects_credentials() {
-            format!(
-                "监听地址 {addr} 不是回环地址，且本实例配置了 api_key（或 Authorization / x-api-key 鉴权头）：代理会把它注入每一个入站请求——任何能连到该端口的主机都能用你的 key 调用上游、费用记在你的账上，等于把 key 共享给整个局域网。只给本机用请改回 127.0.0.1:{port}"
-            )
+            text::credentials(lang, addr, port)
         } else {
-            format!(
-                "监听地址 {addr} 不是回环地址：局域网/同网段内任何能连到该端口的主机都能经本代理访问上游。只给本机用请改回 127.0.0.1:{port}；确需对外开放请只在可信网络中使用"
-            )
+            text::exposed(lang, addr, port)
         })
     }
 }
@@ -847,7 +844,7 @@ pub struct Problem {
     /// `config_invalid_value` 的 `details.reason`
     pub reason: Option<&'static str>,
     /// 一句英文说明，URL 已打码
-    pub message: String,
+    pub message: Reason,
 }
 
 /// 把一个名字写成 TOML 键路径里的一段：裸键原样，其余加引号（`x-api-key` 是裸键，
@@ -1089,7 +1086,9 @@ mod tests {
     fn listen_exposure_warning_escalates_with_credentials() {
         let loopback = Config::default();
         assert!(
-            loopback.listen_exposure_warning().is_none(),
+            loopback
+                .listen_exposure_warning(aproxy_ipc::i18n::Lang::En)
+                .is_none(),
             "回环监听不告警"
         );
 
@@ -1097,7 +1096,9 @@ mod tests {
             listen_addr: "0.0.0.0:12345".to_string(),
             ..Default::default()
         };
-        let w = open.listen_exposure_warning().expect("非回环必须告警");
+        let w = open
+            .listen_exposure_warning(aproxy_ipc::i18n::Lang::En)
+            .expect("非回环必须告警");
         assert!(
             w.contains("0.0.0.0:12345") && w.contains("127.0.0.1:12345"),
             "{w}"
@@ -1109,9 +1110,11 @@ mod tests {
             api_key: Some("sk-test".to_string()),
             ..open.clone()
         };
-        let w = with_key.listen_exposure_warning().unwrap();
+        let w = with_key
+            .listen_exposure_warning(aproxy_ipc::i18n::Lang::En)
+            .unwrap();
         assert!(
-            w.contains("api_key") && w.contains("共享给整个局域网"),
+            w.contains("api_key") && w.contains("at your expense"),
             "{w}"
         );
         assert!(!w.contains("sk-test"), "告警文案不得带出 key 本身: {w}");
@@ -1123,9 +1126,9 @@ mod tests {
         };
         assert!(
             with_header
-                .listen_exposure_warning()
+                .listen_exposure_warning(aproxy_ipc::i18n::Lang::En)
                 .unwrap()
-                .contains("共享给整个局域网")
+                .contains("at your expense")
         );
     }
 
@@ -1314,11 +1317,13 @@ mod tests {
                 RetryRule {
                     path: Some("/ok".to_string()),
                     status: None,
+                    body: None,
                     max_attempts: 1,
                 },
                 RetryRule {
                     path: Some("(".to_string()),
                     status: None,
+                    body: Some("(".to_string()),
                     max_attempts: 1,
                 },
             ],
@@ -1340,10 +1345,11 @@ mod tests {
                 "config_invalid_value extra_headers.\"bad name\" invalid_header_name",
                 "config_invalid_value extra_headers.x-ok invalid_header_value",
                 "config_invalid_value retry.rules[1].path invalid_regex",
+                "config_invalid_value retry.rules[1].body invalid_regex",
             ]
         );
         assert!(
-            !problems[0].message.contains("secret"),
+            !problems[0].message.to_string().contains("secret"),
             "{}",
             problems[0].message
         );

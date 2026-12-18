@@ -25,9 +25,12 @@
 //!
 //! 无实例快路径：broadcasting 直接跳过（restarting 为空）。
 
+use super::{files::FileIssue, flow_issue::FlowIssue};
+use aproxy_ipc::i18n::diagnostic::Reason;
 use std::path::Path;
 
 use super::InstallFailure;
+use super::skills::AgentSkills;
 use super::staging::stage_from_in;
 use super::state::{InstallPhase, InstallSource, InstallState, SkillPhase, write_in};
 use super::swap;
@@ -45,6 +48,7 @@ pub struct InstallPlan {
 /// 从只读台账与实例普查先找管不了的进程，再找不能重启的前台实例；成功时交回计划端口。
 /// 按进程身份辨认台账项，不把退出后被复用的 pid 当作还在跑的旧实例。
 pub async fn check_restartable(home: &Path) -> Result<Vec<u16>, InstallFailure> {
+    use super::reason::Cause;
     use aproxy_ipc::ledger;
     let run_dir = home.join("run");
     // IPC 仍能应答也不能代替磁盘记录：滚动快照只收录本版本能读出的实例文件。
@@ -61,16 +65,9 @@ pub async fn check_restartable(home: &Path) -> Result<Vec<u16>, InstallFailure> 
         .collect();
     pids.sort_unstable();
     if !pids.is_empty() {
-        let pids = pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(InstallFailure::new(
+        return Err(InstallFailure::because(
             "install_unmanaged_instances",
-            format!(
-                "live instances started by an older version are in this home (pid {pids}); stop them with the aproxy that started them (aproxy stop all), or run aproxy install --force"
-            ),
+            Cause::Unmanaged(pids),
         ));
     }
     let survey = crate::daemon::survey_instances_in(&run_dir).await;
@@ -96,18 +93,11 @@ pub async fn check_restartable(home: &Path) -> Result<Vec<u16>, InstallFailure> 
     ports.sort_unstable();
     foreground.sort_unstable();
     if !foreground.is_empty() {
-        let ports = foreground
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut error = InstallFailure::new(
+        let mut error = InstallFailure::because(
             "install_foreground_instances",
-            format!(
-                "live foreground instances are in this home (port {ports}); install cannot restart a foreground instance: stop them, run aproxy install again, then start them the way they were started"
-            ),
+            Cause::Foreground(foreground.clone()),
         );
-        error.details = serde_json::json!({"ports": foreground});
+        *error.details = serde_json::json!({"ports": foreground});
         return Err(error);
     }
     Ok(ports)
@@ -117,7 +107,7 @@ pub async fn check_restartable(home: &Path) -> Result<Vec<u16>, InstallFailure> 
 /// 包管理器管辖目录的实例交给对应渠道升级，或显式 `--adopt` 收编。
 /// 镜像路径不可判（进程刚死/权限）→ 不拦（只拦「确认在管辖外」）。
 /// `--adopt` 自身豁免——它就是管辖外迁移的正规通道。
-pub async fn check_jurisdiction(run_dir: &Path, home: &Path, adopt: bool) -> Result<(), String> {
+pub async fn check_jurisdiction(run_dir: &Path, home: &Path, adopt: bool) -> Result<(), FlowIssue> {
     if adopt {
         return Ok(());
     }
@@ -130,13 +120,11 @@ pub async fn check_jurisdiction(run_dir: &Path, home: &Path, adopt: bool) -> Res
             continue;
         };
         if !super::file_is_within(&image, &bin_dir) {
-            return Err(format!(
-                "实例 {port} 的二进制不在安装管辖目录（{}）下：{}。\n\
-                 该实例由其他渠道安装（包管理器/npm/cargo），请用对应渠道升级，\
-                 或执行 `aproxy install --adopt` 显式收编到标准位置",
-                bin_dir.display(),
-                image.display()
-            ));
+            return Err(FlowIssue::Jurisdiction {
+                port: port.to_string(),
+                dir: bin_dir.display().to_string(),
+                image: image.display().to_string(),
+            });
         }
     }
     Ok(())
@@ -171,7 +159,7 @@ async fn snapshot_with_pending(run_dir: &Path, state: &InstallState) -> (Vec<Str
 }
 
 /// 不能读出重启所需文件时也给出定位到文件的 error 诊断，不能把没有诊断误当作通过。
-fn unreadable(code: &'static str, path: &Path, message: String) -> aproxy_ipc::diag::Diagnostic {
+fn unreadable(code: &'static str, path: &Path, message: Reason) -> aproxy_ipc::diag::Diagnostic {
     aproxy_ipc::diag::Diagnostic {
         code,
         severity: aproxy_ipc::diag::Level::Error,
@@ -193,7 +181,7 @@ fn precheck_snapshot(run_dir: &Path, snapshot: &[String]) -> Result<(), InstallF
             Err(e) => vec![unreadable(
                 "install_restore_unreadable",
                 &crate::spec::restore_path_in(run_dir, port),
-                e.to_string(),
+                e.diagnostic(),
             )],
             Ok(Some(record)) => {
                 let spec = record.spec;
@@ -206,24 +194,27 @@ fn precheck_snapshot(run_dir: &Path, snapshot: &[String]) -> Result<(), InstallF
                     Err(ConfigError::Missing(file)) => vec![unreadable(
                         "install_config_unreadable",
                         &file,
-                        "The configuration file does not exist.".into(),
+                        Reason::InstallMissing,
                     )],
                     Err(ConfigError::Read { file, error }) => vec![unreadable(
                         "install_config_unreadable",
                         &file,
-                        format!("Cannot read the configuration file: {error}"),
+                        Reason::InstallRead {
+                            error: error.to_string(),
+                        },
                     )],
                 }
             }
         };
-        let mut error = InstallFailure::new(
+        let port: u16 = port.parse::<u16>().map_err(|e| e.to_string())?;
+        let mut error = InstallFailure::because(
             "install_precheck_failed",
-            format!(
-                "precheck failed for the instance on port {port}: {}",
-                diagnostics[0].message
-            ),
+            super::reason::Cause::Precheck {
+                port,
+                issues: diagnostics.iter().map(|d| d.message.clone()).collect(),
+            },
         );
-        error.details = serde_json::json!({"port":port.parse::<u16>().map_err(|e| e.to_string())?,"diagnostics":diagnostics});
+        *error.details = serde_json::json!({"port":port,"diagnostics":diagnostics});
         return Err(error);
     }
     Ok(())
@@ -278,80 +269,95 @@ fn release_announcer(guard: Option<AnnounceGuard>) {
 }
 
 /// 结局对应的宣告收尾：交棒是释放，其余（完成）是撤销。
-fn end_announcer(guard: Option<AnnounceGuard>, exit: FlowExit) {
+fn end_announcer(guard: Option<AnnounceGuard>, exit: &FlowExit) {
     match exit {
-        FlowExit::HandedOver => release_announcer(guard),
-        FlowExit::Completed => stop_announcer(guard),
+        FlowExit::HandedOver { .. } => release_announcer(guard),
+        FlowExit::Completed(_) => stop_announcer(guard),
     }
+}
+
+/// 二进制事务之外的文档选择：跳过整包与只跳过指路文件是两件事。
+#[derive(Clone, Copy)]
+pub struct SkillOptions {
+    /// 安装版本配套的文档，仍受全局自动更新开关控制。
+    pub enabled: bool,
+    /// 不改用户的 agent 目录，随事务保存到续作。
+    pub no_agent_skills: bool,
+}
+
+/// 交棒后由发起者完成的文档更新，它仍持有本次下载代理。
+#[derive(Debug)]
+pub struct SkillUpdate {
+    version: String,
+    no_agent_skills: bool,
 }
 
 /// 流程退出方式：正常完成（done）或交棒（接手者继续完成剩余阶段，本进程
 /// 只剩等待并转告结局，见 commands/install.rs 的 await_handover）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug)]
 pub enum FlowExit {
-    Completed,
-    HandedOver,
+    /// 二进制事务完成，携带可独立失败的指路文件结局。
+    Completed(AgentSkills),
+    /// 技能更新仍归发起者，它带着本次的下载代理等待同一事务落位。
+    HandedOver {
+        /// 启用了文档更新时才有后续工作。
+        skill: Option<SkillUpdate>,
+    },
 }
 
-/// 三入口共用的外壳：skill 支线并行任务 + 唯一同步点 join + 终态落盘。
-///
-/// `download_proxy`：本次安装的生效下载代理（CLI --download-proxy 优先于
-/// settings 的归一结果，续作入口传 settings 值）——skill 支线与二进制链
-/// 同一代理语义，避免「CLI 参数只管二进制、skill 悄悄走别路」的分裂。
-///
-/// skill 非强制：任务失败不影响 fut 的结果；终态只在 install.state 仍存在
-/// 时补写（安装成功场景 state 已被 done 清掉，skill 状态随之不持久——
-/// 「安装成功 ⇒ skill 已尽力更新」是合理推断；failed 现场保留时终态可查）。
+/// 失败的二进制事务不触碰已安装的技能。交棒时由发起者在看到该事务的终态后更新。
 async fn drive_with_skill(
     home: &Path,
     version: &str,
-    skill_enabled: bool,
+    skill: SkillOptions,
     download_proxy: Option<&str>,
     fut: impl std::future::Future<Output = Result<FlowExit, InstallFailure>>,
 ) -> Result<FlowExit, InstallFailure> {
-    let settings = crate::settings::load();
-    let mut skill_handle = None;
-    if skill_enabled && settings.skill_auto_update {
-        let ctx = super::download::DownloadCtx::build(version, download_proxy, None);
-        let chain = super::download::effective_chain(&settings);
-        let home_buf = home.to_path_buf();
-        skill_handle = Some(tokio::spawn(async move {
-            super::skills::install(&ctx?, &chain, &home_buf).await
-        }));
-    }
-
-    let result = fut.await;
-
-    if let Some(handle) = skill_handle {
-        // 唯一同步点：join 支线收尾（计划定调），但**有预算**（90s）——
-        // 支线非强制，网络挂死不得阻塞安装进程退出（HTTP 客户端超时之外
-        // 的兜底；超时即放弃终态落盘，任务随进程终止消亡）
-        let joined = tokio::time::timeout(std::time::Duration::from_secs(90), handle).await;
-        // 只在状态文件仍归本进程时补写：交棒之后它归接手者，这里的「读出 → 改
-        // skill → 写回」会用旧内容盖掉接手者刚推进的阶段
-        let phase = match joined {
-            Ok(Ok(Ok(_))) => super::state::SkillPhase::Done,
-            Ok(Ok(Err(e))) => {
-                tracing::warn!(error=%e,"skill 未更新，不影响二进制安装；请执行 aproxy skill install 重试");
-                super::state::SkillPhase::Failed
-            }
-            _ => {
-                tracing::warn!("skill 更新未完成，请执行 aproxy skill install 重试");
-                return result;
-            }
+    let enabled = skill.enabled && crate::settings::load().skill_auto_update;
+    let mut exit = fut.await?;
+    if enabled {
+        let update = SkillUpdate {
+            version: version.to_owned(),
+            no_agent_skills: skill.no_agent_skills,
         };
-        if let Some(mut st) = super::state::load_in(home)
-            && st.installer_pid == std::process::id()
-        {
-            st.skill = Some(super::state::SkillState {
-                status: phase,
-                attempt: 1,
-                version: version.to_owned(),
-            });
-            let _ = super::state::write_in(home, &mut st);
+        match &mut exit {
+            FlowExit::Completed(agents) => {
+                *agents = update_installed_skills(home, &update, download_proxy).await
+            }
+            FlowExit::HandedOver { skill } => *skill = Some(update),
         }
     }
-    result
+    Ok(exit)
+}
+
+/// 只在已确认二进制落位后调用。文档是可选的，网络故障不能改变二进制安装的结局。
+pub async fn update_installed_skills(
+    home: &Path,
+    skill: &SkillUpdate,
+    download_proxy: Option<&str>,
+) -> AgentSkills {
+    let update = async {
+        let ctx = super::download::DownloadCtx::build(&skill.version, download_proxy, None)?;
+        let settings = crate::settings::load();
+        let chain = super::download::effective_chain(&settings);
+        super::skills::install(
+            &ctx,
+            &chain,
+            home,
+            skill.no_agent_skills || !settings.agent_skills,
+        )
+        .await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(90), update).await {
+        Ok(Ok((_, agents))) => return agents,
+        Ok(Err(e)) => {
+            tracing::warn!(error=%e,"Skills were not updated. Binary installation is unaffected. Run aproxy skill install to retry.");
+        }
+        Err(_) => {
+            tracing::warn!("Skill update did not finish. Run aproxy skill install to retry.");
+        }
+    }
+    AgentSkills::default()
 }
 
 /// 一次完整安装（--from/--adopt 流水线）。`home`/`run_dir` 显式传入
@@ -362,7 +368,7 @@ pub async fn run_install(
     home: &Path,
     run_dir: &Path,
     plan: &InstallPlan,
-    skill_enabled: bool,
+    skill: SkillOptions,
     download_proxy: Option<&str>,
 ) -> Result<FlowExit, InstallFailure> {
     // ---- marking：第一件事写状态文件（铁律 1）——此后任何时刻崩溃，
@@ -370,30 +376,25 @@ pub async fn run_install(
     //（守护自检的补种抑制依赖它的有效性，时序严格咬合）。
     let mut state = InstallState::new_marking(plan.target_version.clone(), plan.source);
     state.from_path = Some(plan.from.display().to_string());
-    note_skill_choice(&mut state, skill_enabled);
+    note_skill_choice(&mut state, skill.enabled);
+    state.no_agent_skills = skill.no_agent_skills;
     let mut state = super::state::create_new_in(home, state)?;
     let announcer = spawn_announcer(home, run_dir);
 
-    drive_with_skill(
-        home,
-        &plan.target_version,
-        skill_enabled,
-        download_proxy,
-        async {
-            match run_forward(home, run_dir, &mut state, &plan.from, true).await {
-                Ok(exit) => {
-                    end_announcer(announcer, exit);
-                    Ok(exit)
-                }
-                Err(e) => {
-                    // failed 保留现场（staging 不清），续作由 --continue 从残留推进
-                    super::state::fail_in(home, &mut state, &e);
-                    stop_announcer(announcer);
-                    Err(e)
-                }
+    drive_with_skill(home, &plan.target_version, skill, download_proxy, async {
+        match run_forward(home, run_dir, &mut state, &plan.from, true).await {
+            Ok(exit) => {
+                end_announcer(announcer, &exit);
+                Ok(exit)
             }
-        },
-    )
+            Err(e) => {
+                // failed 保留现场（staging 不清），续作由 --continue 从残留推进
+                super::state::fail_in(home, &mut state, &e);
+                stop_announcer(announcer);
+                Err(e)
+            }
+        }
+    })
     .await
 }
 
@@ -420,10 +421,8 @@ async fn run_forward(
 ) -> Result<FlowExit, InstallFailure> {
     // ---- downloading：先下载后 rename（铁律 2）——备料校验全过才许动 bin
     super::state::advance_in(home, state, InstallPhase::Downloading)?;
-    let staged = stage_from_in(home, from, &state.target_version).map_err(|e| {
-        let message = format!("备料失败: {e}");
-        e.with_message(message)
-    })?;
+    let staged = stage_from_in(home, from, &state.target_version)
+        .map_err(|e| e.context(|e| FileIssue::Staging { e: Box::new(e) }))?;
     state.staged_path = Some(staged.path.display().to_string());
     state.sha256 = Some(staged.sha256.clone());
     super::state::advance_in(home, state, InstallPhase::Downloaded)?;
@@ -478,12 +477,12 @@ async fn lock_install(home: &Path) -> Result<super::InstallLock, InstallFailure>
     let home = home.to_path_buf();
     tokio::task::spawn_blocking(move || super::lock_for_install(&home, BIN_LOCK_WAIT))
         .await
-        .map_err(|e| format!("等安装锁的任务异常结束: {e}"))?
+        .map_err(|e| FlowIssue::LockTask { e: e.to_string() })?
 }
 
 /// 被拉起的接手者进程。unix 留着 Child：它是本进程的子进程，没接手就退出时会
-/// 变成僵尸，按 pid 查进程态认不出（macOS 上更是查不了），try_wait 判活并顺带
-/// 收割。Windows 经 spawn_detached 拉起：不继承句柄，接手者不会捏着本进程的
+/// 变成僵尸，父进程用 try_wait 同时确认退出并收割。
+/// Windows 经 spawn_detached 拉起：不继承句柄，接手者不会捏着本进程的
 /// stdout 管道，让调用 install 的人等它退出才读到 EOF；判活查退出码。
 struct Successor {
     pid: u32,
@@ -536,9 +535,7 @@ impl Successor {
         }
     }
 
-    /// 已接手：本进程不再管它，但 unix 上还得收割——它退出后若一直是僵尸，
-    /// 等结局时按 pid 判活会把它当成还活着，「接手者已死而安装未终结」要拖到
-    /// 等待超时才报出来（见 commands/install.rs 的 await_handover）。
+    /// 已接手：不用再等它完成，但 unix 上仍须异步 wait，以免它退出后占着僵尸表项。
     fn detach(self) {
         #[cfg(unix)]
         {
@@ -577,10 +574,12 @@ impl Successor {
 /// 等它退出，它就不可能在本进程放弃之后才接手）→ Err，状态文件仍归本进程。
 /// 调用方的宣告此间照常 beat：没被指名的续作（CLI 入口、看护者拉起的）据此
 /// 判定安装者健在，不来争抢。
-async fn hand_over(home: &Path, exe: &Path) -> Result<FlowExit, String> {
+async fn hand_over(home: &Path, exe: &Path) -> Result<FlowExit, FlowIssue> {
     let me = std::process::id();
-    let mut successor =
-        Successor::spawn(exe).map_err(|e| format!("无法启动 {}: {e}", exe.display()))?;
+    let mut successor = Successor::spawn(exe).map_err(|e| FlowIssue::Start {
+        path: exe.display().to_string(),
+        e: e.to_string(),
+    })?;
     let taken = || match super::state::load_in(home) {
         Some(s) => s.installer_pid != me,
         // 状态文件没了 = 接手者已经做完（done 清场）；读不出来但文件还在不算
@@ -589,25 +588,27 @@ async fn hand_over(home: &Path, exe: &Path) -> Result<FlowExit, String> {
     let deadline = std::time::Instant::now() + TAKEOVER_TIMEOUT;
     let outcome = loop {
         if taken() {
-            break Ok(FlowExit::HandedOver);
+            break Ok(FlowExit::HandedOver { skill: None });
         }
         let gave_up = if successor.exited() {
-            format!("{}（pid {}）没有接手就退出了", exe.display(), successor.pid)
+            FlowIssue::GaveUp {
+                path: exe.display().to_string(),
+                pid: successor.pid,
+            }
         } else if std::time::Instant::now() >= deadline {
             successor.kill().await;
-            format!(
-                "{}（pid {}）{} 秒内没有接手，已终止",
-                exe.display(),
-                successor.pid,
-                TAKEOVER_TIMEOUT.as_secs()
-            )
+            FlowIssue::TimedOut {
+                path: exe.display().to_string(),
+                pid: successor.pid,
+                secs: TAKEOVER_TIMEOUT.as_secs(),
+            }
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             continue;
         };
         // 它退出之前的最后一次写可能正是接手
         break if taken() {
-            Ok(FlowExit::HandedOver)
+            Ok(FlowExit::HandedOver { skill: None })
         } else {
             Err(gave_up)
         };
@@ -652,7 +653,7 @@ async fn run_tail(
                     port,
                     outcome: "skipped".into(),
                 });
-                write_in(home, state).map_err(|e| format!("install/state.json 写入失败: {e}"))?;
+                write_in(home, state)?;
             }
             continue;
         }
@@ -680,12 +681,17 @@ async fn run_tail(
         state.record_restart(port, &result);
         match result {
             Ok(pid) => {
-                tracing::info!(port = %port, new_pid = pid, "实例已滚动到新版本");
+                tracing::info!(port = %port, new_pid = pid, "Instance restarted on the target version");
             }
-            Err(e) => return Err(e.failure(port, format!("实例 {port} 滚动重启失败: {e}"))),
+            Err(e) => {
+                return Err(e.failure(port, |e| FlowIssue::Rolling {
+                    port: port.to_string(),
+                    e: Box::new(e),
+                }));
+            }
         }
         // 每实例重启后推进状态文件（进度可观察 + updated_at 保活）
-        write_in(home, state).map_err(|e| format!("install/state.json 写入失败: {e}"))?;
+        write_in(home, state)?;
     }
 
     // ---- verifying：全实例版本==target 且已退出更换阶段。不满足（restarting
@@ -708,7 +714,7 @@ async fn run_tail(
             break;
         }
         if round == 1 {
-            return Err(format!("终验未通过（版本/阶段不符，已补 restart 一轮）: {bad:?}").into());
+            return Err(FlowIssue::Verify { bad }.into());
         }
         for port in &bad {
             let fallback = rollback_binary(state);
@@ -726,7 +732,12 @@ async fn run_tail(
             state.record_restart(port, &result);
             match result {
                 Ok(_) | Err(super::restart::RestartError::NotRestarted(_)) => {}
-                Err(e) => return Err(e.failure(port, format!("实例 {port} 终验补重启失败: {e}"))),
+                Err(e) => {
+                    return Err(e.failure(port, |e| FlowIssue::FinalRestart {
+                        port: port.to_string(),
+                        e: Box::new(e),
+                    }));
+                }
             }
         }
     }
@@ -739,6 +750,7 @@ async fn run_tail(
     // 删 bin/ 里的文件也是改 bin/，持有安装锁（永久兼容契约 C4）。
     // 相位守卫：Cleaning 残留的续作重入不重复迁移
     let _lock = lock_install(home).await?;
+    super::state::ensure_owner(home, state)?;
     if state.phase < InstallPhase::Cleaning {
         super::state::advance_in(home, state, InstallPhase::Cleaning)?;
     }
@@ -755,27 +767,26 @@ async fn run_tail(
         if state.phase != InstallPhase::Done && (staging_gone || attempt == 5) {
             // 顺带清掉以前留下、此刻删得掉的中间文件残留。
             swap::sweep_residue_in(home, old);
+            // 已退出或被其他进程替换的实例不再警告；此处只查身份，不再等待原先失联的 IPC。
+            use aproxy_ipc::registry::{RecordIdentity, record_identity};
+            state.unresponsive_instances.retain(|(port, pid, start)| {
+                crate::daemon::read_instance_file_in(run_dir, &port.to_string())
+                    .is_some_and(|r| r.pid == *pid && r.start == *start)
+                    && record_identity(*pid, start) == RecordIdentity::Alive
+            });
             super::state::advance_in(home, state, InstallPhase::Done)?;
             // 等待者见到 done 才退出。此后只重试本次的唯一旧名，不再碰状态或 staging。
-            if let Some(id) = state.report_to
-                && id.0 != std::process::id()
-                && crate::process::process_exited(id.0) != Some(true)
-            {
-                // 等待者还来不及读到结局时也能清场：原子移动同一份状态，由它读完再删。
-                std::fs::rename(
-                    super::state::state_path_in(home),
-                    super::state::outcome_path(home, id),
-                )
-                .map_err(|e| format!("install/state.json: {e}"))?;
-            } else {
-                super::state::remove_in(home);
-            }
+            let waiter = state.report_to.filter(|id| {
+                id.0 != std::process::id() && crate::process::process_exited(id.0) != Some(true)
+            });
+            // 等待者还来不及读到结局时也能清场：原子移动同一份状态，由它读完再删。
+            super::state::finish_in(home, state, waiter)?;
         }
         if old_gone && staging_gone {
             break;
         }
         if attempt == 5 {
-            tracing::warn!(old = ?state.old_path, staging = %staging.display(), "旧二进制或 staging 删除失败（仍被占用？），保留待下次安装清理");
+            tracing::warn!(old = ?state.old_path, staging = %staging.display(), "Could not remove the old binary or staging directory; leaving it for the next installation");
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
@@ -792,11 +803,12 @@ pub async fn run_install_online(
     version: &str,
     staged: &Path,
     source: InstallSource,
-    skill_enabled: bool,
+    skill: SkillOptions,
     download_proxy: Option<&str>,
 ) -> Result<FlowExit, InstallFailure> {
     let mut state = InstallState::new_marking(version.to_string(), source);
-    note_skill_choice(&mut state, skill_enabled);
+    note_skill_choice(&mut state, skill.enabled);
+    state.no_agent_skills = skill.no_agent_skills;
     let mut state = super::state::create_new_in(home, state)?;
     // 在线路径的备料（下载链条落 staging）发生在建状态之前——state 直接
     // 推进到 Downloaded（staged_path/sha256 补记）。缺此步时 phase 停在
@@ -804,18 +816,18 @@ pub async fn run_install_online(
     // advance(Swapping) → 「非法状态迁移 Marking → Swapping」（实测暴露：
     // 此前在线路径一直被下载问题挡住，从未跑通到安装段）
     let announcer = spawn_announcer(home, run_dir);
-    drive_with_skill(home, version, skill_enabled, download_proxy, async {
+    drive_with_skill(home, version, skill, download_proxy, async {
         let result = async {
             super::state::advance_in(home, &mut state, InstallPhase::Downloading)?;
             state.staged_path = Some(staged.display().to_string());
-            state.sha256 = Some(crate::install::staging::sha256_hex(staged)?);
+            state.sha256 = Some(crate::install::staging::hash_for_install(staged)?);
             super::state::advance_in(home, &mut state, InstallPhase::Downloaded)?;
             run_forward_from_staged(home, run_dir, &mut state, staged, true).await
         }
         .await;
         match result {
             Ok(exit) => {
-                end_announcer(announcer, exit);
+                end_announcer(announcer, &exit);
                 Ok(exit)
             }
             Err(e) => {
@@ -865,18 +877,19 @@ pub async fn continue_install(
     home: &Path,
     run_dir: &Path,
     handover_from: Option<u32>,
+    no_agent_skills: bool,
 ) -> Result<FlowExit, InstallFailure> {
     let Some(mut state) = super::state::load_in(home) else {
         // 没有状态文件 = 没有要续作的安装。本进程却可能正是看护者因为过期的宣告拉起的
         //（unix 上宣告是文件，安装者崩溃时来不及删）：删掉它，否则看护者每轮都拉起一个
         // 立即退出的续作，一直循环下去
         super::announce::clear_expired(home, run_dir);
-        return Ok(FlowExit::Completed);
+        return Ok(FlowExit::Completed(AgentSkills::default()));
     };
     if state.phase.is_terminal() {
         // done/aborted 残留（正常结束但清文件前崩溃）→ 清文件即完成
-        super::state::remove_in(home);
-        return Ok(FlowExit::Completed);
+        super::state::remove_in(home, &state)?;
+        return Ok(FlowExit::Completed(AgentSkills::default()));
     }
     // 实例级失败后中止的安装不自动重试：原因（多为新版本不接受现有配置）
     // 不会自己消失，每次续作都会让该实例再经历一次「停止 → 起不来 → 拉回」
@@ -888,17 +901,26 @@ pub async fn continue_install(
         // 起来）。没有什么可重试的，收尾清场——否则这份现场会让看护者每天拉起
         // 一次注定被拒的续作，`install latest` 又报「已是最新」
         if fleet_already_on_target(home, run_dir, &state).await {
-            tracing::info!(target = %state.target_version, "失败现场的实例均已在目标版本上运行，收尾清场");
-            super::state::remove_in(home);
-            return Ok(FlowExit::Completed);
+            tracing::info!(target = %state.target_version, "All instances in the failed installation are running the target version; cleaning up");
+            super::state::remove_in(home, &state)?;
+            return Ok(FlowExit::Completed(AgentSkills::default()));
         }
-        return Err(InstallFailure::recorded(
+        let mut error = InstallFailure::recorded(
             &state,
-            format!(
-                "上次安装因实例级失败已中止，不自动重试（{}）。排除原因后重新执行 aproxy install",
-                state.last_error.as_deref().unwrap_or("原因未记录")
-            ),
-        ));
+            state.last_error.clone().unwrap_or_else(|| {
+                super::reason::Cause::NoReason.render(aproxy_ipc::i18n::Lang::En)
+            }),
+        );
+        let original = error.cause.take().unwrap_or_else(|| {
+            Box::new(match &state.last_error {
+                Some(s) => super::reason::Cause::Evidence(s.clone()),
+                None => super::reason::Cause::NoReason,
+            })
+        });
+        let cause = super::reason::Cause::Halted(original);
+        error.message = cause.render(aproxy_ipc::i18n::Lang::En);
+        error.cause = Some(Box::new(cause));
+        return Err(error);
     }
     // 接管判定：常规 stale（超时+原进程死）或宣告心跳过期（runtime 挂死
     // 的即时证据）。原安装进程健康 → 不动（并发防重；误触发的 --continue 与
@@ -907,19 +929,8 @@ pub async fn continue_install(
     // （installer_pid 相同）。CLI 入口与看护者拉起的续作不带这个参数，不会与
     // 指名的接手者抢同一个安装。
     let named = handover_from.is_some_and(|pid| pid == state.installer_pid);
-    if !named && !super::state::is_takeable(home, run_dir, &state, crate::watchdog::now_secs()) {
-        return Err(InstallFailure::new(
-            "install_in_progress",
-            format!(
-                "安装仍在进行（phase {:?}，pid {}），不重复接管",
-                state.phase, state.installer_pid
-            ),
-        ));
-    }
-    tracing::info!(phase = ?state.phase, target = %state.target_version, named, "install 续作接管");
-    state.installer_pid = std::process::id();
-    state.installer_version = Some(env!("CARGO_PKG_VERSION").into());
-    write_in(home, &mut state).map_err(|e| format!("install/state.json 写入失败: {e}"))?;
+    super::state::take_over_in(home, run_dir, &mut state, named, no_agent_skills)?;
+    tracing::info!(phase = ?state.phase, target = %state.target_version, named, "Resuming interrupted installation");
     let announcer = spawn_announcer(home, run_dir);
     // skill 支线：交到手里的安装，skill 归交出它的那个进程（它还活着、带着
     // 用户的 --no-skills/--download-proxy 在跑），这里不再跑一遍；接管死掉的
@@ -938,7 +949,10 @@ pub async fn continue_install(
     drive_with_skill(
         home,
         &target_version,
-        skill_should_run,
+        SkillOptions {
+            enabled: skill_should_run,
+            no_agent_skills: state.no_agent_skills,
+        },
         settings.download_proxy.as_deref(),
         async {
             let result = async {
@@ -947,9 +961,7 @@ pub async fn continue_install(
                     // --from 源路径已记录；网络渠道续作因 from_path 缺失而请用户重跑）
                     InstallPhase::Marking | InstallPhase::Downloading | InstallPhase::Failed => {
                         let Some(from) = state.from_path.clone() else {
-                            return Err("续作缺少 --from 源记录（状态文件损坏？），请重新执行安装"
-                                .to_string()
-                                .into());
+                            return Err(FlowIssue::NoFrom.into());
                         };
                         run_forward(home, run_dir, &mut state, Path::new(&from), !named).await
                     }
@@ -964,9 +976,7 @@ pub async fn continue_install(
                     | InstallPhase::Acked
                     | InstallPhase::Swapping => {
                         let Some(staged_path) = state.staged_path.clone() else {
-                            return Err("续作缺少 staging 记录（状态文件损坏？），请重新执行安装"
-                                .to_string()
-                                .into());
+                            return Err(FlowIssue::NoStage.into());
                         };
                         run_forward_from_staged(
                             home,
@@ -984,16 +994,18 @@ pub async fn continue_install(
                     | InstallPhase::Cleaning => {
                         run_tail(home, run_dir, &mut state, &swap::bin_path_in(home), true)
                             .await
-                            .map(|_| FlowExit::Completed)
+                            .map(|_| FlowExit::Completed(AgentSkills::default()))
                     }
-                    InstallPhase::Done | InstallPhase::Aborted => unreachable!("终态已在入口处理"),
+                    InstallPhase::Done | InstallPhase::Aborted => {
+                        unreachable!("terminal installation phases were handled at entry")
+                    }
                 }
             }
             .await;
 
             match result {
                 Ok(exit) => {
-                    end_announcer(announcer, exit);
+                    end_announcer(announcer, &exit);
                     Ok(exit)
                 }
                 Err(e) => {
@@ -1025,9 +1037,7 @@ async fn run_forward_from_staged(
     if !staged_path.is_file() {
         // staging 也没了（极端中的极端）→ 从 --from 源重新备料兜底
         let Some(from) = state.from_path.clone() else {
-            return Err("staging 与 --from 源均已缺失，请重新执行安装"
-                .to_string()
-                .into());
+            return Err(FlowIssue::BothMissing.into());
         };
         return Box::pin(run_forward(
             home,
@@ -1046,7 +1056,10 @@ async fn run_forward_from_staged(
         && successor_sees_same_home(home, run_dir)
     {
         return hand_over(home, staged_path).await.map_err(|e| {
-            format!("目标版本没有接手安装（{e}）；实例与 bin 里的二进制都未改动").into()
+            FlowIssue::Takeover {
+                e: Box::new(e.into()),
+            }
+            .into()
         });
     }
 
@@ -1059,7 +1072,7 @@ async fn run_forward_from_staged(
     // snapshot_with_pending）
     let (live, snapshot) = snapshot_with_pending(run_dir, state).await;
     state.instance_snapshot = snapshot.clone();
-    write_in(home, state).map_err(|e| format!("install/state.json 写入失败: {e}"))?;
+    write_in(home, state)?;
 
     if let Err(e) = precheck_snapshot(run_dir, &snapshot) {
         state.halted = true;
@@ -1080,11 +1093,7 @@ async fn run_forward_from_staged(
         }
         if let Err(e) = super::broadcast::broadcast_prepare_swap(home, run_dir, &live, state).await
         {
-            let message = format!(
-                "PrepareSwap 广播终失败（{e}）。\n\
-                 问题实例有隐患，处置指引：将其关闭后重试安装（不强杀——避免服务中断）"
-            );
-            return Err(e.with_message(message));
+            return Err(e.context(|e| FlowIssue::Prepare { e: Box::new(e) }));
         }
         if state.phase < InstallPhase::Acked {
             super::state::advance_in(home, state, InstallPhase::Acked)?;
@@ -1093,38 +1102,62 @@ async fn run_forward_from_staged(
 
     // ---- swapping：竞态窗口防护（acked 与 swapping 之间用户新启实例 →
     // swap 前重比对快照，新增实例也要 ACK）
-    let now_live = live_ports(run_dir).await;
-    let fresh: Vec<String> = now_live
+    let survey = crate::daemon::survey_instances_in(run_dir).await;
+    let fresh: Vec<String> = survey
+        .responsive
         .iter()
+        .map(|info| crate::daemon::port_of(&info.instance.listen_addr).to_string())
         .filter(|p| !snapshot.contains(p))
-        .cloned()
         .collect();
     if !fresh.is_empty() {
+        if let Err(e) = check_restartable(home)
+            .await
+            .and_then(|_| precheck_snapshot(run_dir, &fresh))
+        {
+            state.halted = true;
+            return Err(e);
+        }
         super::broadcast::broadcast_prepare_swap(home, run_dir, &fresh, state)
             .await
-            .map_err(|e| {
-                let message = format!("广播后新启实例 ACK 失败: {e}");
-                e.with_message(message)
-            })?;
+            .map_err(|e| e.context(|e| FlowIssue::Fresh { e: Box::new(e) }))?;
+        // ACK 会让实例进入更换阶段；同一份快照须持久化给滚动、终验和可能的续作。
+        state.instance_snapshot.extend(fresh);
+        state.instance_snapshot.sort_unstable();
+        state.instance_snapshot.dedup();
+    }
+    // 这次普查也记录没有应答、未被纳入滚动快照的旧进程。续作若遇到交换已做完、
+    // 但 Swapped 尚未落盘的现场，保留原记录，不能把此后拉起的进程归为旧进程。
+    if state.old_path.is_none() {
+        state.unresponsive_instances = survey
+            .unresponsive
+            .into_iter()
+            .filter_map(|r| {
+                let port = crate::daemon::port_of(&r.listen_addr);
+                if state.instance_snapshot.iter().any(|p| p == port)
+                    || survey.incompatible.contains_key(port)
+                {
+                    return None;
+                }
+                Some((port.parse().ok()?, r.pid, r.start))
+            })
+            .collect();
     }
     super::state::advance_in(home, state, InstallPhase::Swapping)?;
     // 改 bin/ 期间持有安装锁（永久兼容契约 C4）：强制安装先结束全部安装者再拿这把锁，
     // 拿到之后才动 bin/，两边不会同时改。交换一完就放：之后的滚动重启只读 bin
     let lock = lock_install(home).await?;
+    super::state::ensure_owner(home, state)?;
     // 续作时上一次尝试可能已让旧二进制让位（Windows 上 bin 此刻缺失，unix 上 bin 可能已是
     // 新二进制），它的唯一名记在状态里，是回滚要用的旧二进制：清残留时保留它，swap_in 认出
     // 这是续作重入，不再让位——否则落位之后中断的那一次，新二进制会被当成旧的记下来
     let keep = state.old_path.as_ref().map(std::path::PathBuf::from);
     let target = state.target_version.clone();
-    swap::swap_in(home, staged_path, &target, keep.as_deref(), |old| {
+    swap::swap_for_install(home, staged_path, &target, keep.as_deref(), |old| {
         // 让位之前落盘：让位之后、写状态之前崩溃，续作就找不到回滚用的旧二进制
         state.old_path = Some(old.display().to_string());
-        write_in(home, state).map_err(|e| format!("install/state.json 写入失败: {e}"))
+        write_in(home, state).map_err(InstallFailure::into_cause)
     })
-    .map_err(|e| {
-        let message = format!("二进制交换失败: {e}");
-        e.with_message(message)
-    })?;
+    .map_err(|e| e.context(|e| FileIssue::Swap { e: Box::new(e) }))?;
     drop(lock);
     super::state::advance_in(home, state, InstallPhase::Swapped)?;
 
@@ -1137,13 +1170,13 @@ async fn run_forward_from_staged(
         match hand_over(home, &swap::bin_path_in(home)).await {
             Ok(exit) => return Ok(exit),
             Err(e) => {
-                tracing::warn!(error = %e, "交换后交给 bin 里的二进制失败，本进程继续完成剩余阶段")
+                tracing::warn!(error = %e, "Post-swap handoff to the binary in bin failed; finishing in this process")
             }
         }
     }
 
     run_tail(home, run_dir, state, &swap::bin_path_in(home), false).await?;
-    Ok(FlowExit::Completed)
+    Ok(FlowExit::Completed(AgentSkills::default()))
 }
 
 /// 停掉旧看护者（换血，广播之前）。按台账找（role 为 watchdog 的条目），不读看护者记录：
@@ -1157,7 +1190,10 @@ async fn stop_old_watchdog(home: &Path) {
             .await
             .unwrap_or(0);
     if stopped > 0 {
-        tracing::info!(stopped, "已停掉旧看护者（换血：它的重拉会用旧镜像）");
+        tracing::info!(
+            stopped,
+            "Stopped the old watchdog to prevent respawns from its old image"
+        );
     }
 }
 

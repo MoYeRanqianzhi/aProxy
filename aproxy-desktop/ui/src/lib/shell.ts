@@ -24,6 +24,10 @@ export const inTauri = isTauri();
 interface DesktopInfo {
   /** Windows 自定义标题栏装上了：原生按钮留在右上角，页面画标题栏的其余部分 */
   customTitlebar: boolean;
+  /** macOS 的 Overlay 标题栏：页面铺到窗口顶上画整条栏，交通灯由系统叠在左上角 */
+  trafficLights: boolean;
+  /** Linux 没有窗口管理器的装饰：页面画整条栏，最小化、最大化、关闭三个按钮也是页面画的 */
+  ownControls: boolean;
   mica: MicaSupport;
   /** Windows 的系统 build；不是 Windows 为 null */
   windowsBuild: number | null;
@@ -43,11 +47,22 @@ export function startShell(): void {
     (info) => {
       ui.micaSupport = info.mica;
       ui.windowsBuild = info.windowsBuild;
+      const root = document.documentElement.style;
       if (info.customTitlebar) {
         watchTitlebarInsets();
+      } else if (info.trafficLights) {
+        // macOS：交通灯在左上角（位置见 aproxy-desktop/src/lib.rs 的 TRAFFIC_LIGHTS：离左边 15px，
+        // 三个 14px 的按钮加两道间隔约 54px 宽），左边让出 15 + 54 + 15 = 84px，右边没有按钮
+        ui.trafficLights = true;
+        root.setProperty('--titlebar-left', '84px');
+        root.setProperty('--titlebar-right', '14px');
+      } else if (info.ownControls) {
+        // Linux：三个窗口按钮画在标题栏最右边（Titlebar.svelte），右内边距只留一点，按钮离窗口边 8px
+        ui.ownControls = true;
+        root.setProperty('--titlebar-right', '8px');
       } else {
         // 原生标题栏之下的一行工具栏：右边没有要让位的按钮，与左边留一样的边
-        document.documentElement.style.setProperty('--titlebar-right', '14px');
+        root.setProperty('--titlebar-right', '14px');
       }
       syncWindow();
     },
@@ -59,8 +74,18 @@ export function startShell(): void {
 let sentTheme: 'light' | 'dark' | null | undefined;
 let sentCaption: string | null | undefined;
 let micaTarget = false;
-/** Mica 的切换要按顺序做完（先材质、后页面或者反过来），连点开关时排队 */
-let micaQueue: Promise<void> = Promise.resolve();
+/**
+ * 发给窗口的调用（窗口主题、Mica、标题栏按钮后面的底色）排成一队，上一个完成了才发下一个。
+ * 每个调用是一次独立的 IPC 请求，同时发出的几个不保证按发出的顺序在 Rust 那边执行：
+ * 启动时偏好还没读到，先按系统深浅色发一次底色，读到「深色」后马上再发一次，后发的先执行时，
+ * 按钮区就停在了浅色（Windows 11 上见过）。Mica 的切换本身也要按顺序做完（先材质、后页面或者反过来）。
+ */
+let windowQueue: Promise<void> = Promise.resolve();
+
+/** 排进 windowQueue；出错只记一笔，不挡后面的调用 */
+function queueWindow(what: string, call: () => Promise<void>): void {
+  windowQueue = windowQueue.then(call).catch((err) => console.warn(`[shell] ${what} failed`, err));
+}
 
 /** 把界面的外观同步到窗口。App 每次改完 <html> 的主题属性之后调用，这时读到的计算样式才是新的。 */
 export function syncWindow(): void {
@@ -72,24 +97,22 @@ export function syncWindow(): void {
   const theme = ui.modePref === 'system' ? null : ui.modePref;
   if (theme !== sentTheme) {
     sentTheme = theme;
-    win.setTheme(theme).catch((err) => console.warn('[shell] setTheme failed', err));
+    queueWindow('setTheme', () => win.setTheme(theme));
   }
 
   const wantMica = ui.micaEnabled && ui.micaSupport !== 'unsupported';
   if (wantMica !== micaTarget) {
     micaTarget = wantMica;
-    micaQueue = micaQueue
-      .then(async () => {
-        if (wantMica) {
-          await win.setEffects({ effects: [Effect.Mica] });
-          ui.micaWindow = true;
-        } else {
-          ui.micaWindow = false;
-          await nextPaint();
-          await win.clearEffects();
-        }
-      })
-      .catch((err) => console.warn('[shell] switching Mica failed', err));
+    queueWindow('switching Mica', async () => {
+      if (wantMica) {
+        await win.setEffects({ effects: [Effect.Mica] });
+        ui.micaWindow = true;
+      } else {
+        ui.micaWindow = false;
+        await nextPaint();
+        await win.clearEffects();
+      }
+    });
   }
 
   // 标题栏右上角原生按钮后面的底色：Mica 开着时交给系统（材质一直铺到按钮下面），
@@ -97,7 +120,7 @@ export function syncWindow(): void {
   const caption = ui.micaActive ? null : toHex(getComputedStyle(document.documentElement).backgroundColor);
   if (caption !== sentCaption) {
     sentCaption = caption;
-    setTitlebarColor(caption).catch((err) => console.warn('[shell] setTitlebarColor failed', err));
+    queueWindow('setTitlebarColor', () => setTitlebarColor(caption));
   }
 }
 

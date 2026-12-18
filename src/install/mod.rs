@@ -4,10 +4,23 @@
 //! rename、ACK 齐了才交换、逐个重启最后删除）。本模块当前承载状态文件
 //! 与状态机；下载链条、交换原语、IPC 广播等随计划分步落位。
 
+/// 普通安装的跨进程诊断；强制安装按自己的契约报告。
+#[path = "../i18n/install_reason.rs"]
+pub mod reason;
+use aproxy_ipc::i18n::Lang;
+use reason::Cause;
 pub mod announce;
 pub mod broadcast;
 pub mod download;
+/// 安装文件操作的原因：普通流程记录参数，强制流程只取原有措辞。
+#[path = "../i18n/install_files.rs"]
+pub mod files;
 pub mod flow;
+/// 普通交接、锁竞争与滚动安装的私有诊断参数。
+#[path = "../i18n/install_flow.rs"]
+pub mod flow_issue;
+use files::FileIssue;
+use flow_issue::FlowIssue;
 pub mod force;
 pub mod restart;
 pub mod skills;
@@ -25,7 +38,9 @@ pub struct InstallFailure {
     /// 人能读懂的原因；也是较早的安装者唯一认得的 last_error。
     pub message: String,
     /// 与这个码同一项的详情；没有字段时仍是空对象。
-    pub details: serde_json::Value,
+    pub details: Box<serde_json::Value>,
+    /// 用于本进程或交接状态的原因；不作为公开 error 的字段。
+    pub cause: Option<Box<Cause>>,
 }
 
 impl InstallFailure {
@@ -34,28 +49,101 @@ impl InstallFailure {
         Self {
             code: code.into(),
             message: message.into(),
-            details: serde_json::json!({}),
+            details: Box::new(serde_json::json!({})),
+            cause: None,
         }
     }
 
+    /// 同一原因同时生成持久的英文和可以发给接手者的排版参数。
+    pub fn because(code: &str, cause: Cause) -> Self {
+        let message = cause.render(Lang::En);
+        Self {
+            cause: Some(Box::new(cause)),
+            ..Self::new(code, message)
+        }
+    }
+    /// 旧二进制的说明和不识别的私有排版参数一律回退到该记录的原文。
+    pub fn render(&self, lang: Lang) -> String {
+        self.cause
+            .as_ref()
+            .map(|r| r.render(lang))
+            .unwrap_or_else(|| self.message.clone())
+    }
+    /// 附加操作阶段时仍能使用底层原因的结构化参数。
+    pub fn into_cause(self) -> Cause {
+        self.cause
+            .map(|c| *c)
+            .unwrap_or(Cause::Evidence(self.message))
+    }
     /// 上层补充操作上下文时保留底层的码与详情。
     pub fn with_message(self, message: String) -> Self {
-        Self { message, ..self }
+        Self {
+            message,
+            cause: None,
+            ..self
+        }
+    }
+
+    /// 给操作阶段加一层说明，保持原有的码、详情及内层的跨进程排版参数。
+    pub(crate) fn context<T: Into<Cause>>(mut self, wrap: impl FnOnce(Cause) -> T) -> Self {
+        let inner = self
+            .cause
+            .take()
+            .map(|v| *v)
+            .unwrap_or_else(|| Cause::Evidence(std::mem::take(&mut self.message)));
+        let cause = wrap(inner).into();
+        self.message = cause.render(Lang::En);
+        self.cause = Some(Box::new(cause));
+        self
+    }
+    /// 强制安装的共享原语必须交付原有的字节，不把普通流程的语言策略带进冻结路径。
+    fn for_force(self) -> Self {
+        let message = self.render(Lang::Zh);
+        self.with_message(message)
     }
 
     /// 交棒后使用接手版本留下的失败记录；旧版本没写码时仍然按普通失败退出。
     pub fn recorded(state: &state::InstallState, message: String) -> Self {
+        let mut cause = state
+            .error_render
+            .clone()
+            .and_then(|v| serde_json::from_value::<Box<Cause>>(v).ok());
+        // 私有原因必须和同一位置的公开诊断一致；不能让错序、缺项的排版数据改写证据。
+        if let Some(Cause::Precheck { issues, .. }) = cause.as_deref_mut() {
+            let diagnostics = state
+                .error_details
+                .as_ref()
+                .and_then(|v| v["diagnostics"].as_array());
+            *issues = diagnostics
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, d)| {
+                    let text = d["message"].as_str().unwrap_or_default();
+                    issues
+                        .get(i)
+                        .filter(|r| r.render(Lang::En) == text)
+                        .cloned()
+                        .unwrap_or_else(|| aproxy_ipc::i18n::diagnostic::Reason::Verbatim {
+                            text: text.to_owned(),
+                        })
+                })
+                .collect();
+        }
         Self {
+            cause: cause.filter(|c| c.render(Lang::En) == message),
             code: state
                 .error_code
                 .clone()
                 .unwrap_or_else(|| "install_failed".into()),
             message,
-            details: state
-                .error_details
-                .clone()
-                .filter(|v| v.is_object())
-                .unwrap_or_else(|| serde_json::json!({})),
+            details: Box::new(
+                state
+                    .error_details
+                    .clone()
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| serde_json::json!({})),
+            ),
         }
     }
 
@@ -111,8 +199,8 @@ pub fn install_dir_in(home: &Path) -> PathBuf {
 /// 文件 `file` 是否在目录 `dir` 里或其下。安装的管辖检查（实例的二进制是否在
 /// `<home>/bin/` 下）与强制安装第 7 步的报告（哪些进程从 bin 运行）都用它判断。
 ///
-/// 比较的是解析后的真实路径：两边都先 canonicalize，再按 settings::path_match_key 归一
-/// （去 `\\?\` 前缀；Windows 上统一分隔符并转小写）。同一个目录可以有好几种写法——
+/// 比较真实路径的原生分量，不拿显示字符串当身份键：两个非 Unicode 目录名可能显示成同样的字。
+/// 同一个目录也可以有好几种写法——
 /// Windows 的 8.3 短名（`C:\Users\RUNNER~1\…` 与 `C:\Users\runneradmin\…`）、符号链接与
 /// junction、`\\?\` 前缀。进程的镜像路径（QueryFullProcessImageNameW）保留的是启动时
 /// 用的写法，经短名启动的进程报出来就带着短名（本机实测）；`<home>` 可能来自展开成长名
@@ -120,21 +208,29 @@ pub fn install_dir_in(home: &Path) -> PathBuf {
 /// bin 里的实例当成管辖外而拒绝安装，第 7 步漏报。
 ///
 /// 解析的是 `file` 所在的目录而不是文件本身：镜像文件可能已被改名或删除（交换时让位、
-/// unix 上被 rename 覆盖），它所在的目录还在。解析不了的（已不存在、没有权限）退回原样。
+/// unix 上被 rename 覆盖），它所在的目录还在。目录不存在时尽量解析还在的祖先，
+/// 剩余分量保留原样；不能解析的 `..` 可能跨过符号链接，不凭它认定管辖权。
 pub fn file_is_within(file: &Path, dir: &Path) -> bool {
-    let Some(parent) = file.parent() else {
-        return false;
-    };
-    let key = |p: &Path| {
-        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut key = crate::settings::path_match_key(&real.display().to_string());
-        // 以分隔符收尾再比前缀：`…\bin2` 不能算在 `…\bin` 下
-        if !key.ends_with(std::path::MAIN_SEPARATOR) {
-            key.push(std::path::MAIN_SEPARATOR);
+    fn resolved(path: &Path) -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        for ancestor in path.ancestors() {
+            if let Ok(real) = ancestor.canonicalize() {
+                let tail = path.strip_prefix(ancestor).ok()?;
+                if tail
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return None;
+                }
+                return Some(real.join(tail));
+            }
         }
-        key
-    };
-    key(parent).starts_with(&key(dir))
+        None
+    }
+    file.parent()
+        .and_then(resolved)
+        .zip(resolved(dir))
+        .is_some_and(|(parent, dir)| parent.starts_with(dir))
 }
 
 /// 安装锁的文件名：`<home>/install/lock`。
@@ -152,7 +248,7 @@ pub fn lock_path_in(home: &Path) -> PathBuf {
 
 /// 持有中的安装锁，析构即释放。锁是文件句柄上的操作系统锁（见 [`lock_install_in`]），
 /// 持有者进程死亡时由系统自动释放，所以崩溃不会留下打不开的死锁。
-#[must_use = "锁在析构时释放，要让它活到 bin/ 改完"]
+#[must_use = "keep the installation lock alive until changes to bin/ are complete"]
 pub struct InstallLock {
     file: std::fs::File,
 }
@@ -214,7 +310,7 @@ impl Drop for InstallLock {
 /// 一个同名文件再锁上，就会有两个持有者。unix 没有对应的办法，靠所有版本都不删它
 /// （强制安装清空 `<home>/install/` 时也跳过它）。
 pub fn lock_install_in(home: &Path, wait: std::time::Duration) -> Result<InstallLock, String> {
-    lock_for_install(home, wait).map_err(|e| e.message)
+    lock_for_install(home, wait).map_err(|e| e.render(Lang::Zh))
 }
 
 /// 普通安装要区分另一进程持锁与系统调用失败；两种安装仍竞争同一个系统锁。
@@ -224,24 +320,49 @@ fn lock_for_install(home: &Path, wait: std::time::Duration) -> Result<InstallLoc
     let deadline = std::time::Instant::now() + wait;
     loop {
         let failure = match crate::fsx::create_dir_all(&dir).and_then(|()| open_lock_file(&path)) {
-            Err(e) => format!("安装锁 {} 打开失败: {e}", path.display()).into(),
+            Err(e) => FlowIssue::LockOpen {
+                path: path.display().to_string(),
+                e: e.to_string(),
+            }
+            .into(),
             Ok(file) => match try_lock_exclusive(&file) {
                 Ok(true) => return Ok(InstallLock { file }),
-                Ok(false) => InstallFailure::new(
+                Ok(false) => InstallFailure::because(
                     "install_in_progress",
-                    format!(
-                        "安装锁 {} 被别的进程持有，{} 秒内没有等到（另一个安装正在修改 bin/？）",
-                        path.display(),
-                        wait.as_secs()
-                    ),
+                    FlowIssue::Locked {
+                        path: path.display().to_string(),
+                        secs: wait.as_secs(),
+                    }
+                    .into(),
                 ),
-                Err(e) => format!("安装锁 {} 加锁失败: {e}", path.display()).into(),
+                Err(e) => FlowIssue::LockFailed {
+                    path: path.display().to_string(),
+                    e: e.to_string(),
+                }
+                .into(),
             },
         };
         if std::time::Instant::now() >= deadline {
             return Err(failure);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// 在同一份短事务的锁上等候。锁竞争与打开错误分开，不能把未拿到的锁当作成功。
+pub(crate) fn wait_lock_path(
+    path: &Path,
+    wait: std::time::Duration,
+) -> std::io::Result<InstallLock> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(lock) = try_lock_path(path)? {
+            return Ok(lock);
+        }
+        if std::time::Instant::now() >= until {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -329,15 +450,19 @@ pub const INSTALL_FLOOR: semver::Version = semver::Version::new(0, 2, 0);
 
 /// 目标版本不低于 [`INSTALL_FLOOR`]；低于时的错误说明为什么、怎样回到 0.1.x。
 pub fn check_floor(target: &semver::Version) -> Result<(), String> {
+    install_floor(target).map_err(|e| e.render(Lang::Zh))
+}
+
+/// 版本门槛不受语言影响；普通安装把版本参数写入自己的私有错误记录。
+pub fn install_floor(target: &semver::Version) -> Result<(), FileIssue> {
     let floor = &INSTALL_FLOOR;
     if (target.major, target.minor, target.patch) >= (floor.major, floor.minor, floor.patch) {
         return Ok(());
     }
-    Err(format!(
-        "目标版本 {target} 低于 {floor}，不能安装：0.1.x 与 0.2.0 起的版本互不兼容（控制协议与磁盘布局都变了），\
-         --allow-downgrade 也越不过这条下限。要回到 0.1.x：先用当前版本执行 `aproxy stop all` 停掉全部实例，\
-         删掉 bin 目录里的 aproxy 二进制，再用 0.1.x 的安装脚本重新安装"
-    ))
+    Err(FileIssue::Floor {
+        target: target.to_string(),
+        floor: floor.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -389,6 +514,26 @@ mod tests {
         // 目录不存在时按原样比较
         let gone = home.path().join("gone");
         assert!(file_is_within(&gone.join("x"), &gone));
+    }
+
+    /// 可显示成同一字符串的两个目录不属于同一管辖范围；APFS 拒绝非 UTF-8 名字时也测未解析的尾段。
+    #[cfg(unix)]
+    #[test]
+    fn file_is_within_keeps_native_path_components_distinct() {
+        use std::os::unix::ffi::OsStrExt;
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("h�").join("bin");
+        let foreign = home
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"h\xff"))
+            .join("bin");
+        std::fs::create_dir_all(&managed).unwrap();
+        if let Err(e) = std::fs::create_dir_all(&foreign) {
+            assert_eq!(e.raw_os_error(), Some(libc::EILSEQ));
+        }
+        assert!(file_is_within(&managed.join("aproxy"), &managed));
+        assert!(!file_is_within(&foreign.join("aproxy"), &managed));
+        assert!(!file_is_within(&managed.join("aproxy"), &foreign));
     }
 
     /// Windows 的 8.3 短名：同一个目录的短名写法与长名写法必须判成同一个目录（CI 的临时

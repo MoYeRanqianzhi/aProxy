@@ -8,6 +8,7 @@
 //! 不串包 / 复用到死 worker 时换新重试）。
 
 mod common;
+use common::ReportExit as _;
 #[path = "common/manual_clock.rs"]
 mod manual_clock;
 use common::{TestHome, format_echo_path};
@@ -722,7 +723,7 @@ async fn response_transform_rewrites_body() {
 #[tokio::test]
 async fn response_transform_large_body_disk_path_byte_fidelity() {
     isolate_env_proxy();
-    // 2 MiB 上游响应：Disk spool → 全量读出 → 转换 → 新 Disk 落盘 → 分块回放。
+    // 2 MiB 上游响应：Disk spool → 分块编码为磁盘帧 → 转换 → 新 Disk 落盘 → 分块回放。
     // spool_dir 注入 tempdir（走真实 Disk 路径且不污染生产目录）
     let payload: Vec<u8> = (0..(2 * 1024 * 1024))
         .map(|i| b'a' + (i % 26) as u8)
@@ -753,6 +754,40 @@ async fn response_transform_large_body_disk_path_byte_fidelity() {
         expected.as_slice(),
         "大响应经 Disk 路径转换后字节保真"
     );
+}
+
+/// 首层只确认消息、保留解码体，外层再改写；两个 response 层之间不能重新附上
+/// 压缩头，也不能把落盘的解码结果当成空正文。
+#[tokio::test]
+async fn compressed_response_spool_survives_multiple_format_layers() {
+    use std::io::Write as _;
+    isolate_env_proxy();
+    let payload = "decoded-response\n".repeat(128 * 1024);
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(payload.as_bytes()).unwrap();
+    let encoded = gzip.finish().unwrap();
+    let app = Router::new().fallback(move || {
+        let body = encoded.clone();
+        async move { ([("content-encoding", "gzip")], body) }
+    });
+    let (upstream, _uj) = bind_router(app).await;
+    let spool = tempfile::tempdir().unwrap();
+    let mut cfg = proxy_config_for(&upstream);
+    cfg.spool_dir_override = Some(spool.path().to_path_buf());
+    let mut upper = transform_config("upper", Process::Persistent, &[Stage::Response]);
+    upper.name = "upper".into();
+    let mut keep = transform_config("noop", Process::Persistent, &[Stage::Response]);
+    keep.name = "keep".into();
+    cfg.formats = vec![upper, keep];
+    let (proxy, _pj) = start_proxy(cfg).await;
+    let response = local_client()
+        .get(format!("{proxy}/v1/test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("content-encoding"));
+    assert_eq!(response.text().await.unwrap(), payload.to_ascii_uppercase());
 }
 
 #[tokio::test]
@@ -1359,18 +1394,18 @@ async fn request_persistent_reused_worker_dying_on_write_is_retried_once() {
 fn forward_and_format_start_together() {
     isolate_env_proxy();
     let home = TestHome::new();
-    let port = common::free_port();
-    home.stop_on_drop(port);
     let cfg_path = home.path().join("forward.toml");
-    std::fs::write(&cfg_path,format!("base_url='http://127.0.0.1:{}'\nlisten_addr='127.0.0.1:{port}'\ndelivery='forward'\n[[format]]\ncommand={}\nstages=['request']\nargs=['echo']\n",common::free_port(),serde_json::to_string(&format_echo_path()).unwrap())).unwrap();
+    std::fs::write(&cfg_path,format!("base_url='http://127.0.0.1:{}'\nlisten_addr='127.0.0.1:0'\ndelivery='forward'\n[[format]]\ncommand={}\nstages=['request']\nargs=['echo']\n",common::free_port(),serde_json::to_string(&format_echo_path()).unwrap())).unwrap();
     let out = home
         .cmd()
         .args(["start", "--json", "--config"])
         .arg(cfg_path)
         .output()
+        .report_exit()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    home.track_started_port(&doc);
     assert_eq!(doc["instance"]["state"], "serving");
     assert_eq!(doc["instance"]["formats"][0]["protocol"], 1);
 }

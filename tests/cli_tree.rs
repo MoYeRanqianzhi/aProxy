@@ -2,6 +2,7 @@
 //! 只看命令行这一层——解析、退出码、输出落在哪一路；各命令做的事在各自的集成测试里。
 
 mod common;
+use common::ReportExit as _;
 use common::{TestHome, free_port};
 
 use std::io::Write as _;
@@ -14,7 +15,12 @@ fn text(bytes: &[u8]) -> String {
 
 /// 在 `home` 里运行当前构建，stdin 为空
 fn run(home: &TestHome, args: &[&str]) -> Output {
-    home.cmd().args(args).stdin(Stdio::null()).output().unwrap()
+    home.cmd()
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .report_exit()
+        .unwrap()
 }
 
 /// 写一份指向不存在的上游、监听 `port` 的配置，返回它的路径
@@ -125,7 +131,7 @@ fn start_reads_the_api_key_from_stdin() {
         .unwrap()
         .write_all(format!("{SECRET}\n").as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output().report_exit().unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -180,10 +186,10 @@ fn logs_prints_recent_lines_and_exits() {
     let out = run(&home, &["logs", &port_text]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let all = text(&out.stdout);
-    assert!(all.contains("启动 aProxy"), "{all}");
-    assert!(!all.contains("日志文件"), "说明文字应在 stderr: {all}");
+    assert!(all.contains("Starting aProxy"), "{all}");
+    assert!(!all.contains("Log file:"), "说明文字应在 stderr: {all}");
     assert!(
-        text(&out.stderr).contains("日志文件"),
+        text(&out.stderr).contains("Log file:"),
         "{}",
         text(&out.stderr)
     );
@@ -270,10 +276,166 @@ fn help_tree_prints_help_for_every_command() {
     );
 }
 
+/// 在原来的每个入口核对实际可见选项的排列（含隐藏命令）；命令名、选项名都不是翻译键。
+#[test]
+fn localized_help_preserves_baseline_option_order() {
+    const BASELINE: &str = r#".: -V --version -h --help
+__serve: --home --spec -h --help
+__watchdog: --home -h --help
+alias: -h --help
+alias add: -h --help
+alias help:
+alias list: --json -h --help
+alias remove: -h --help
+config: --config -h --help
+config check: --config --json -h --help
+config get: --config --json -h --help
+config help:
+config set: --config --json -h --help
+config show: --config --effective --chain --json -h --help
+config unset: --config --json -h --help
+desktop: -h --help
+doctor: --json -h --help
+find: --aliased --unaliased --port --json -h --help
+help:
+install: --from --adopt --no-path --no-shortcut --abort --force --yes --variant --cpu --allow-downgrade --pre --download-proxy --no-skills --no-agent-skills --check --json -h --help
+logs: -n --lines -f --follow -h --help
+migrate: --dry-run --json -h --help
+restart: --idle-threshold-secs --format --force --json --reason --note -h --help
+restore: --json --reason --note -h --help
+restore-at-login: --home -h --help
+settings: -h --help
+settings get: --json -h --help
+settings help:
+settings set: --json -h --help
+settings show: --json -h --help
+settings unset: --json -h --help
+skill: -h --help
+skill __verify-package: --packaged-crate -h --help
+skill help:
+skill install: --download-proxy --no-agent-skills --json -h --help
+skill list: --json -h --help
+skill show: --files -h --help
+start: --config --base-url --listen-addr --proxy --api-key --log-file --foreground --json --reason --note -h --help
+status: --idle --busy --json -h --help
+stop: --idle-threshold-secs --force --json -h --help"#;
+    // 每个语言在独立进程里构建真正用于解析的树，含隐藏路径；clap 的 help 镜像不重复遍历。
+    if std::env::var_os("APROXY_TEST_WALK_TREE").is_some() {
+        use std::collections::BTreeMap;
+        aproxy_ipc::i18n::init_terminal(|| None);
+        fn walk(cmd: &clap::Command, path: &str, out: &mut BTreeMap<String, bool>) {
+            out.insert(path.to_owned(), cmd.is_hide_set());
+            if cmd.get_name() != "help" {
+                for child in cmd.get_subcommands() {
+                    let name = child.get_name();
+                    let next = if path == "." {
+                        name.to_owned()
+                    } else {
+                        format!("{path} {name}")
+                    };
+                    walk(child, &next, out);
+                }
+            }
+        }
+        let mut actual = BTreeMap::new();
+        walk(&aproxy::cli::command_tree(), ".", &mut actual);
+        let expected = BASELINE
+            .lines()
+            .map(|row| {
+                let (p, _) = row.split_once(':').unwrap();
+                (
+                    p.to_owned(),
+                    matches!(
+                        p,
+                        "restore-at-login" | "__serve" | "__watchdog" | "skill __verify-package"
+                    ) || (p == "desktop" && !cfg!(feature = "desktop")),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        return;
+    }
+    let home = TestHome::new();
+    home.settings(r#"{"language":"zh-CN"}"#);
+    for lang in ["en", "zh-CN"] {
+        let out = home
+            .cmd_with(std::env::current_exe().unwrap())
+            .env("APROXY_TEST_WALK_TREE", "1")
+            .env("APROXY_LANG", lang)
+            .args(["--exact", "localized_help_preserves_baseline_option_order"])
+            .output()
+            .report_exit()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+    }
+    for row in BASELINE.lines() {
+        let (path, expected) = row.split_once(':').unwrap();
+        let path: Vec<_> = path.split_whitespace().filter(|p| *p != ".").collect();
+        let mut args = path.clone();
+        if args.last() == Some(&"help") {
+            args.insert(0, "help");
+        } else {
+            args.push("--help");
+        }
+        for chinese in [false, true] {
+            let mut cmd = home.cmd();
+            if chinese {
+                cmd.env_remove("APROXY_LANG");
+            }
+            let out = cmd.args(&args).output().report_exit().unwrap();
+            let help = text(&out.stdout);
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{args:?}: {}",
+                text(&out.stderr)
+            );
+            assert!(
+                help.lines()
+                    .any(|s| s.starts_with(if chinese { "用法:" } else { "Usage:" })),
+                "{args:?}: {help}"
+            );
+            assert!(
+                help.trim_end().ends_with(
+                    "Agents: run 'aproxy skill list' and 'aproxy skill show <name>' for full docs."
+                ),
+                "{args:?}: {help}"
+            );
+            let options: Vec<_> = help
+                .lines()
+                .filter(|line| {
+                    let indent = line.len() - line.trim_start().len();
+                    (2..=6).contains(&indent) && line.trim_start().starts_with('-')
+                })
+                .flat_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let first = fields.next().unwrap();
+                    [
+                        Some(first.trim_end_matches(',')),
+                        if first.ends_with(',') {
+                            fields.next()
+                        } else {
+                            None
+                        },
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+                .collect();
+            assert_eq!(options.join(" "), expected.trim(), "{args:?}: {help}");
+        }
+    }
+}
+
 /// 真的触发一条 INFO，分别检查它所在的输出流和默认级别，而不是仅凭空日志推断两者。
 #[test]
 fn cli_logs_stay_off_stdout() {
-    const INFO: &str = "全局默认里的这项凭据没有继承：它属于另一个目标";
+    const INFO: &str =
+        "A global default credential was not inherited because it belongs to a different target";
     let home = TestHome::new();
     let port = free_port();
     let cfg = config(&home, "logging", port);
@@ -287,6 +449,7 @@ fn cli_logs_stay_off_stdout() {
             .args(args)
             .stdin(Stdio::null())
             .output()
+            .report_exit()
             .unwrap()
     };
     let start = ["start", cfg, "--json"];
@@ -298,6 +461,7 @@ fn cli_logs_stay_off_stdout() {
         &["find", "--json"],
         &["settings", "show", "--json"],
         &["doctor", "--json"],
+        &["migrate", "--dry-run", "--json", cfg, cfg],
         &["stop", &port_arg, "--json"],
     ] {
         let out = with_logs(args);
@@ -332,6 +496,7 @@ fn cli_logs_stay_off_stdout() {
         .args(start)
         .stdin(Stdio::null())
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         quiet.status.success(),
@@ -355,6 +520,7 @@ fn status_json_survives_a_closed_diagnostic_pipe() {
         .env("RUST_LOG", "info")
         .stderr(writer)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -398,8 +564,10 @@ fn json_commands_finish_with_one_document_even_without_stderr() {
         (&["restart"], "config_invalid"),
         (&["restore"], "config_invalid"),
         (&["doctor"], "files"),
+        (&["migrate", "--dry-run"], "migration"),
         (&["find"], "config_invalid"),
         (&["alias", "list"], "config_invalid"),
+        (&["config", "check"], "config_invalid"),
         (&["config", "show"], "config_invalid"),
         (&["config", "get", "base_url"], "config_invalid"),
         (&["config", "set", "base_url", "x"], "config_invalid"),
@@ -419,53 +587,111 @@ fn json_commands_finish_with_one_document_even_without_stderr() {
             &["install", "--from", "./missing-test-binary"],
             "install_probe_failed",
         ),
+        (&["skill", "list"], "absent"),
+        (
+            &["skill", "install", "--download-proxy", "http://["],
+            "install_download_failed",
+        ),
     ] {
         for relative in [true, false] {
             for broken in [false, true] {
-                let mut command = if relative {
-                    home.cmd_with_relative_home()
-                } else {
-                    home.cmd()
-                };
-                command
-                    .current_dir(home.path())
-                    .args(args)
-                    .arg("--json")
-                    .stdin(Stdio::null());
-                if broken {
-                    let (reader, writer) = std::io::pipe().unwrap();
-                    drop(reader);
-                    command.stderr(writer);
-                }
-                let out = command.output().unwrap();
-                let stdout = text(&out.stdout);
-                assert_eq!(
-                    stdout.lines().count(),
-                    1,
-                    "{args:?} relative={relative} closed={broken} {}: {stdout:?} {}",
-                    out.status,
-                    text(&out.stderr)
-                );
-                let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-                assert_eq!(doc["schema"], 1);
-                if args.starts_with(&["install", "--from"]) {
-                    assert_eq!(doc["event"], "result");
-                    assert_eq!(doc["outcome"], "failed");
-                } else {
-                    assert!(doc.get("event").is_none());
-                }
-                let expected = if relative { "home_invalid" } else { malformed };
-                if ["instances", "files"].contains(&expected) {
-                    assert!(doc[expected].is_array(), "{args:?}: {doc}");
-                } else {
-                    assert!(!out.status.success());
-                    assert_eq!(doc["error"]["code"], expected, "{args:?}: {doc}");
-                    assert!(
-                        doc["error"]["message"].is_string() && doc["error"]["details"].is_object()
+                let mut english = None;
+                for lang in ["en", "zh-CN"] {
+                    let mut command = if relative {
+                        home.cmd_with_relative_home()
+                    } else {
+                        home.cmd()
+                    };
+                    command
+                        .env("APROXY_LANG", lang)
+                        .current_dir(home.path())
+                        .args(args)
+                        .arg("--json")
+                        .stdin(Stdio::null());
+                    if broken {
+                        let (reader, writer) = std::io::pipe().unwrap();
+                        drop(reader);
+                        command.stderr(writer);
+                    }
+                    let out = command.output().report_exit().unwrap();
+                    let stdout = text(&out.stdout);
+                    assert_eq!(
+                        stdout.lines().count(),
+                        1,
+                        "{args:?} relative={relative} closed={broken} {}: {stdout:?} {}",
+                        out.status,
+                        text(&out.stderr)
                     );
+                    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                    let (exit, expected) =
+                        expected_machine_output(&home, args, relative, malformed);
+                    assert_eq!(out.status.code(), Some(exit), "{args:?}: {doc}");
+                    assert_eq!(doc, expected, "{args:?} {lang}");
+                    if let Some(bytes) = &english {
+                        assert_eq!(bytes, &out.stdout, "{args:?}");
+                    } else {
+                        english = Some(out.stdout.clone());
+                    }
+                    // 断开的诊断管道只影响 stderr；doctor 自己在 stdout 的报告里列出全部诊断。
+                    assert_eq!(
+                        out.stderr.is_empty(),
+                        broken
+                            || (!relative
+                                && (args == ["doctor"] || args.starts_with(&["migrate"]))),
+                        "{args:?}: {}",
+                        text(&out.stderr)
+                    );
+                    if relative && !broken {
+                        assert!(text(&out.stderr).starts_with("[ERROR] APROXY_HOME"));
+                        assert_eq!(
+                            text(&out.stderr).contains("must be an absolute path"),
+                            lang == "en"
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+fn expected_machine_output(
+    home: &TestHome,
+    args: &[&str],
+    relative: bool,
+    code: &str,
+) -> (i32, serde_json::Value) {
+    use serde_json::json;
+    let error = |code: &str, message: String, details| json!({"code":code,"message":message,"details":details});
+    let skipped = json!({"status":"skipped","touched":[],"failed":[]});
+    let failed = |err| {
+        if args.starts_with(&["install", "--from"]) {
+            json!({"schema":1,"event":"result","outcome":"failed","version":null,"error":err,"agent_skills":skipped})
+        } else if args.starts_with(&["skill", "install"]) {
+            json!({"schema":1,"error":err,"agent_skills":skipped})
+        } else {
+            json!({"schema":1,"error":err})
+        }
+    };
+    if relative {
+        return (2,failed(error("home_invalid", "APROXY_HOME must be an absolute path, not \"relative\". A relative path selects a different home in each working directory. Set an absolute path or unset the variable to use <user directory>/.aproxy.".into(),json!({"value":"relative"}))));
+    }
+    let settings = home.path().join("settings.json");
+    let syntax = "JSON syntax error: EOF while parsing an object at line 1 column 1";
+    let diag = json!({"code":"config_syntax","severity":"error","file":settings,"line":1,"column":1,"message":syntax,"details":{}});
+    match code {
+        "migration"=>(3,json!({"schema":1,"files":[{"path":std::fs::canonicalize(&settings).unwrap(),"outcome":"needs-review","changes":[],"issues":[{"key":null,"line":1,"message":"This value or file is not valid in the target format.","section":"0.1.x-to-0.2.x/renamed-keys.md#settingsjson-keys-renamed-in-020"}]}],"summary":{"dry_run":true,"current":0,"migrated":0,"needs_review":1,"failed":0,"running_instances":"Running instances keep the configuration they loaded; restart them to use the migrated files."}})),
+        "instances"=>(0,json!({"schema":1,"instances":[],"unreadable":[],"watchdog":null,"processes":[]})),
+        "files"=>(3,json!({"schema":1,"files":[{"file":settings,"kind":"settings","diagnostics":[diag]},{"file":home.path(),"kind":"home","diagnostics":[]}],"summary":{"errors":1,"warnings":0}})),
+        "absent"=>(4,json!({"schema":1,"state":"not_installed","skills":[],"next":"aproxy skill install"})),
+        "config_invalid"=>{let message=match args { ["settings","show"|"get",..]=>"settings.json is not a valid JSON object. Repair it manually or delete it to return to built-in defaults:".into(),["settings",..]=>format!("Cannot read settings.json. Nothing was changed. Repair or remove {p} first:\n  {p}:1:1: {syntax} [config_syntax]",p=settings.display()), _=>"settings.json has errors:".into()};(3,failed(error(code,message,json!({"diagnostics":[diag]}))))},
+        "target_not_found"=>(4,failed(error(code,"Unknown alias or port: missing-alias\nRun aproxy alias list to see the aliases, or aproxy alias add missing-alias <path> to add one.".into(),json!({"target":"missing-alias"})))),
+        "install_download_failed"=>{let e=error(code,"Invalid download proxy URL (credentials withheld).".into(),json!({}));(1,if args[0]=="skill" {json!({"schema":1,"result":"failed","version":env!("CARGO_PKG_VERSION"),"location":home.path().join("skills"),"file_count":0,"error":e,"agent_skills":skipped})}else{failed(e)})},
+        "install_probe_failed"=>{
+            // Unix 的 getcwd 返回物理目录，Windows 的当前目录保留设置时的拼写。
+            #[cfg(unix)] let cwd=std::fs::canonicalize(home.path()).unwrap();
+            #[cfg(windows)] let cwd=home.path();
+            let p=cwd.join("missing-test-binary");let io=std::fs::metadata(&p).unwrap_err();(1,failed(error(code,format!("Cannot execute {}: {io}",p.display()),json!({}))))},
+        _=>unreachable!(),
     }
 }
 
@@ -475,33 +701,45 @@ fn json_command_io_errors_keep_a_result_after_preflight() {
     let home = TestHome::new();
     let directory = home.path().to_str().unwrap();
     for args in [
+        &["config", "check", "--config", directory][..],
         &["config", "show", "--config", directory][..],
         &["start", "--api-key", "-"],
         &["config", "set", "base_url", "-"],
         &["settings", "set", "default_config", "-"],
     ] {
-        let (reader, mut writer) = std::io::pipe().unwrap();
-        writer.write_all(b"\xff\n").unwrap();
-        drop(writer);
-        let (closed, diagnostic) = std::io::pipe().unwrap();
-        drop(closed);
-        let out = home
-            .cmd()
-            .args(args)
-            .arg("--json")
-            .stdin(reader)
-            .stderr(diagnostic)
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "{args:?}: {}",
-            text(&out.stdout)
-        );
-        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(doc["schema"], 1);
-        assert_eq!(doc["error"]["code"], "command_failed", "{args:?}: {doc}");
+        for broken in [true, false] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(b"\xff\n").unwrap();
+            drop(writer);
+            let (closed, diagnostic) = std::io::pipe().unwrap();
+            drop(closed);
+            let mut cmd = home.cmd();
+            if broken {
+                cmd.stderr(diagnostic);
+            }
+            let out = cmd
+                .args(args)
+                .arg("--json")
+                .stdin(reader)
+                .output()
+                .report_exit()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{args:?}: {}",
+                text(&out.stdout)
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(doc["schema"], 1);
+            assert_eq!(doc["error"]["code"], "command_failed", "{args:?}: {doc}");
+            assert_eq!(doc["error"]["details"], serde_json::json!({}));
+            let msg = doc["error"]["message"].as_str().unwrap();
+            assert_ne!(msg, "The command could not complete.");
+            if !broken {
+                assert_eq!(text(&out.stderr).trim_end(), msg);
+            }
+        }
     }
     // 目录在各平台都不能当设置文件读，不依赖用户权限或 chmod。
     let file = home.path().join("settings.json");
@@ -511,4 +749,142 @@ fn json_command_io_errors_keep_a_result_after_preflight() {
     assert_eq!(out.status.code(), Some(1));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "command_failed");
+}
+
+#[test]
+fn english_force_guidance_discloses_downgrade_and_process_scope() {
+    use aproxy::install::reason::Cause;
+    use aproxy_ipc::i18n::Lang;
+    let help = run(&TestHome::new(), &["install", "--help"]);
+    let help = text(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("latest is installed, and it must not be older than the running version")
+            && help.contains("never below 0.2.0"),
+        "{help}"
+    );
+    assert!(
+        help.contains("one document with --check") && help.contains("Configure download_chain"),
+        "{help}"
+    );
+    let warning = Cause::Unmanaged(vec![17]).render(Lang::En);
+    assert!(
+        warning.contains("(pid 17)")
+            && warning.contains("stops all other aProxy processes in this home")
+    );
+}
+
+/// 位置参数和是否读取 home 的区别在两种终端语言里都必须可发现。
+#[test]
+fn migrate_path_help_in_both_languages() {
+    let h = TestHome::new();
+    for (lang, help) in [
+        (
+            "en",
+            "Config files to migrate (default: settings.json and every config the home knows)",
+        ),
+        (
+            "zh-CN",
+            "要迁移的配置文件（默认：settings.json 与 home 知道的全部配置）",
+        ),
+    ] {
+        let out = h
+            .cmd()
+            .env("APROXY_LANG", lang)
+            .args(["migrate", "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let help_text = text(&out.stdout);
+        assert!(
+            help_text.contains("[PATH]...")
+                && help_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains(help),
+            "{help_text}"
+        );
+    }
+}
+
+/// 参数错误在动实例之前报告；包括内部保留来由、空备注、控制字符及多字节越界。
+#[test]
+fn invalid_launch_options_are_usage_errors_before_any_start() {
+    let home = TestHome::new();
+    let over = "é".repeat(257);
+    for command in ["start", "restart", "restore"] {
+        for (flag, values) in [
+            (
+                "--reason",
+                &[
+                    "login", "watchdog", "upgrade", "unknown", "START", "future", "", "-x",
+                ][..],
+            ),
+            (
+                "--note",
+                &[
+                    "",
+                    "a\nb",
+                    "a\rb",
+                    "a\tb",
+                    "a\u{7f}",
+                    "a\u{85}",
+                    over.as_str(),
+                ][..],
+            ),
+        ] {
+            for &value in values {
+                let mut args = vec![command];
+                if command == "start" {
+                    args.extend([
+                        "--listen-addr",
+                        "127.0.0.1:0",
+                        "--base-url",
+                        "http://127.0.0.1:9",
+                    ]);
+                }
+                args.extend([flag, value]);
+                let out = run(&home, &args);
+                assert_eq!(out.status.code(), Some(2), "{args:?}");
+                if flag == "--reason" {
+                    let err = text(&out.stderr);
+                    for allowed in aproxy::spec::CALLER_REASONS {
+                        assert!(err.contains(allowed), "{err}");
+                    }
+                }
+            }
+        }
+    }
+    // 两个平台都能传给子进程、但不能表示为 UTF-8 的原生参数。
+    #[cfg(unix)]
+    let bad = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let bad = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let bad: std::ffi::OsString = bad;
+    for flag in ["--reason", "--note"] {
+        let out = home
+            .cmd()
+            .args([
+                "start",
+                "--listen-addr",
+                "127.0.0.1:0",
+                "--base-url",
+                "http://127.0.0.1:9",
+                flag,
+            ])
+            .arg(&bad)
+            .output()
+            .report_exit()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        if flag == "--reason" {
+            assert!(text(&out.stderr).contains("start, restart, restore, plugin"));
+        }
+    }
+    let run_dir = home.path().join("run");
+    assert!(aproxy::daemon::registry_instances_in(&run_dir).is_empty());
+    assert!(aproxy::spec::list_restore_in(&run_dir).entries.is_empty());
 }

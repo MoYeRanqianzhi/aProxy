@@ -1,28 +1,27 @@
 //! aProxy 的桌面界面：Tauri 2 外壳 + 嵌入的前端。
 //!
 //! 由 aproxy 的 `desktop` 特性引入，`aproxy desktop` 在主线程上调用 [`run`]。本包不依赖
-//! aproxy（aproxy 依赖本包，反过来会成环），home、tokio 运行时这些由调用方经 [`Options`]
-//! 交进来；以后要改配置、拉起实例这类需要核心逻辑的操作，由本包定义接口、aproxy 实现后
-//! 注入，读数据则经将来的 IPC 客户端。
+//! aproxy（aproxy 依赖本包，反过来会成环），home、tokio 运行时，以及读实例、改配置、装包
+//! 这些需要核心逻辑的操作，都由调用方经 [`Options`] 交进来：接口定义在 `aproxy_ipc::desktop`，
+//! 实现在 aproxy 的 `src/desktop/`。
 //!
 //! 前端在 `ui/`（Vite + Svelte 5 + TS），构建产物 `dist/` 由 `generate_context!` 在编译期
-//! 嵌进二进制（dist 缺失时 build.rs 报错，见那里）。这一版界面里全是演示数据（前端的 mock
-//! 后端），本包只管窗口：建窗口、自定义标题栏、Mica 支持与否、不联网的 CSP 与导航限制。以后
-//! 真实数据接进来时，前端换一个 Backend 实现，这里加对应的命令。
+//! 嵌进二进制（dist 缺失时 build.rs 报错，见那里）。本包管窗口（建窗口、自定义标题栏、Mica
+//! 支持与否、页面的 CSP 与导航限制）与传输：`bridge` 里的命令把页面的请求交给注入的
+//! 实现，事件经通道逐帧送回页面；包里的文件经 `aproxy-pkg` 协议提供。命令表在
+//! `command_list.rs`，构建脚本据它核对权限文件。
 //!
 //! tauri.conf.json 写不了注释，其中的取舍记在这里：
 //! - `build.windows.staticVCRuntime: false`：默认的 true 让 tauri-build 往自己的 OUT_DIR 写一个
 //!   空的 msvcrt.lib，经 `rustc-link-search` 传给依赖者，配套的 `/NODEFAULTLIB` 却只作用于本包，
 //!   依赖本包的 aproxy.exe 在 MSVC 上链接失败（tauri#16238）。aproxy 一直用动态 CRT，关掉与之一致。
 //! - `app.windows` 为空：主窗口由 [`run`] 用 `WebviewWindowBuilder` 建，才能指定 webview 的数据
-//!   目录、限制导航、单独放宽吉祥物沙箱页的 CSP。
-//! - `app.security.csp` 不联网：脚本、样式、图片、字体只来自嵌入的资源（图片另许 `data:`），
-//!   `connect-src` 只有 IPC（`ipc:`；WebView2 上是 `http://ipc.localhost`），`frame-src` 只许
-//!   嵌入的沙箱页。`style-src` 不放行 `'unsafe-inline'`：页面不写 style 属性，Svelte 经 CSSOM
-//!   设的样式不受它管。Tauri 给每个 HTML 响应附上这份 CSP，再加上该页内联脚本与样式的哈希。
+//!   目录、限制导航并拒绝新窗口与下载。
+//! - 包自带的脚本和样式从 aproxy-pkg 加载；扩展也可以加载 HTTPS 资源。只关闭 Tauri
+//!   对 style-src 的补写：加入 nonce/hash 会让浏览器忽略 unsafe-inline，打断动态样式。
 //! - `withGlobalTauri: false`：页面用打包进来的 @tauri-apps/api，不需要 Tauri 往页面里另注入
 //!   一份全局 API（`window.__TAURI__`）。
-//! - 权限（capabilities/main.json）只授权页面实际用到的窗口接口与本包的三个命令，不含
+//! - 权限（capabilities/main.json）只授权页面实际用到的窗口接口与本包的应用命令，不含
 //!   `core:default`。
 //!
 //! 进程与线程：事件循环必须占住主线程（macOS 硬性要求，Windows 与 Linux 默认也如此）。
@@ -40,8 +39,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::http::HeaderValue;
-use tauri::utils::config::{Csp, CspDirectiveSources};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 // Windows 自定义标题栏：tauri-custom-titlebar skill 的 assets/windows_titlebar.rs 原样复制，
@@ -54,24 +51,51 @@ use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[allow(unsafe_op_in_unsafe_fn)]
 mod titlebar;
 
+mod bridge;
+include!("command_list.rs");
+macro_rules! handler {
+    ([$($shell:ident),*],[$($bridge:ident),*],[$($native:ident),*]) => {
+        tauri::generate_handler![$($shell,)* $(bridge::$bridge,)* $(#[cfg(windows)] titlebar::$native,)*]
+    };
+}
+
 /// 窗口 label：capabilities/main.json 按它授权，前端的 `getCurrentWindow()` 就是它。
 const MAIN_WINDOW: &str = "main";
 
 /// 窗口的初始与最小逻辑尺寸。初始尺寸放不进屏幕工作区时按工作区缩小（见 [`fit_to_monitor`]）。
 const INITIAL_SIZE: (f64, f64) = (1200.0, 780.0);
 const MIN_SIZE: (f64, f64) = (900.0, 600.0);
+/// macOS 交通灯（关闭、最小化、缩放三个按钮）的位置，逻辑像素。窗口用 Overlay 标题栏：页面铺到窗口最顶上，
+/// 自己画整条标题栏，交通灯仍由系统画、叠在页面左上角。
+/// - x 是关闭按钮左边缘离窗口左边的距离，取 15，与页面标题栏的左右留白相近；
+/// - y 不是按钮顶边的位置：tao 把装交通灯的标题栏容器设成「按钮高度 + y」高，按钮在容器里保持原来的
+///   偏移（tao 的 `inset_traffic_lights`）。在 macOS 26 上实测（2026-11-24，GitHub 的 arm64 runner 截图）：
+///   y = 15 时按钮中心离窗口顶约 12.5，比页面 44px 标题栏（app.css 的 --titlebar-min）的中线 22 高 9.5，
+///   所以取 24.5 让按钮上下居中。换 macOS 大版本或改了 --titlebar-min 都要截图重新核对。
+///
+/// 页面左侧为它们让出的宽度（--titlebar-left）在 ui/src/lib/shell.ts，改 x 要一起改。
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHTS: (f64, f64) = (15.0, 24.5);
 
 /// 窗口以 `visible: false` 创建，由页面在脚本跑起来之后调用 `show()`——这样启动时不会先
 /// 闪一下白底（WebView2 挂上之前窗口是白的）。页面出了错（脚本异常、CSP 拦截、权限不对）
 /// 就永远不会调用它，所以超过这个时限还没显示时由这里兜底显示。
 const SHOW_FALLBACK: Duration = Duration::from_secs(3);
 
-/// 自定义吉祥物的沙箱页。它要把吉祥物源码转成 blob: URL 再 `import()`，所以只给这一页的
-/// CSP 加上 `script-src blob:`；主界面的 CSP 不放行 blob 脚本。
-const MASCOT_SANDBOX: &str = "/mascot-sandbox.html";
+/// 无需运行窗口的本地包请求处理器；由注册协议的后台任务调用。
+pub type PackageResource =
+    fn(&std::path::Path, &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>>;
 
 /// 调用方交给 [`run`] 的东西。
 pub struct Options {
+    /// 启动时解析的绝对主目录；所有页面共享一个实例视图。
+    pub home: PathBuf,
+    /// 文件读取由宿主绑定到同一个主目录，URI 响应可在无窗口时独立验证。
+    pub package_resource: PackageResource,
+    /// 发现时由宿主解析私有配置，供本窗口的内存投影使用。
+    pub inspect: aproxy_ipc::desktop::InspectHome,
+    /// 只提供绑定此主目录的操作；窗口没有可执行路径或进程选择权。
+    pub ops: Arc<dyn aproxy_ipc::desktop::DesktopOps>,
     /// webview 的数据目录（WebView2 的用户数据目录、WebKitGTK 的网站数据）。aproxy 给
     /// `<home>/desktop/webview`：不显式指定的话，Tauri 在 Windows 与 Linux 上会强制用
     /// app_local_data_dir（按 tauri.conf.json 的 identifier 建在用户的应用数据目录下），
@@ -154,22 +178,32 @@ pub fn preflight() -> Result<(), Error> {
 /// 打开桌面界面，阻塞到窗口关掉（事件循环结束），返回进程该用的退出码。必须在主线程上
 /// 调用，整个进程只调用一次（Tauri 的异步运行时只能设一次）。调用之前先过 [`preflight`]。
 pub fn run(options: Options) -> Result<i32, Error> {
-    tauri::async_runtime::set(options.runtime);
+    tauri::async_runtime::set(options.runtime.clone());
+    let runtime = options.runtime;
+    let package_home = Arc::new(options.home.clone());
+    let resource = options.package_resource;
+    let bridge = {
+        let _enter = runtime.enter();
+        bridge::Bridge::open(options.home, options.inspect, runtime.clone())
+    };
 
     // setup 里出的错不能交还给 Tauri（它会 panic），记在这里，请事件循环退出后再报告
     let failure: Arc<Mutex<Option<Error>>> = Arc::default();
     let setup_failure = failure.clone();
     let data_dir = options.data_dir;
 
+    let close_ops = options.ops.clone();
     let builder = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("aproxy-pkg", move |_, request, responder| {
+            let home = package_home.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(resource(&home, &request))
+            });
+        })
         .manage(Mutex::new(DesktopInfo::default()))
-        .invoke_handler(tauri::generate_handler![
-            desktop_info,
-            #[cfg(windows)]
-            titlebar::titlebar_insets,
-            #[cfg(windows)]
-            titlebar::set_caption_color,
-        ])
+        .manage(bridge.clone())
+        .manage(options.ops)
+        .invoke_handler(with_commands!(handler))
         .setup(move |app| {
             if let Err(e) = open_main_window(app, data_dir) {
                 *setup_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
@@ -193,7 +227,28 @@ pub fn run(options: Options) -> Result<i32, Error> {
         Err(panic) => return Err(Error::Startup(panic_message(&*panic))),
     };
 
-    let code = app.run_return(|_, _| {});
+    let on_close = bridge.clone();
+    let code = app.run_return(move |app, event| {
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } = event
+            && label == MAIN_WINDOW
+            && on_close.close_requested(close_ops.as_ref())
+        {
+            api.prevent_close();
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                let _ = window.hide();
+            }
+            let bridge = on_close.clone();
+            tauri::async_runtime::spawn(async move {
+                bridge.shutdown().await;
+            });
+        }
+    });
+    // 事件循环已退场，可以等视图释放套接字；不要在窗口回调里阻塞运行时。
+    runtime.block_on(bridge.shutdown());
     match failure.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(e) => Err(e),
         None => Ok(code),
@@ -232,9 +287,15 @@ pub fn message_box(text: &str, error: bool) {
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopInfo {
-    /// Windows 自定义标题栏装上了（原生按钮留在右上角，页面画其余部分）。没装上（非
-    /// Windows，或 install 失败降级）时页面的标题栏只是原生标题栏下面的一行工具栏。
+    /// Windows 自定义标题栏装上了（原生按钮留在右上角，页面画其余部分）。三个都为假（Windows 上
+    /// install 失败降级）时页面的标题栏只是原生标题栏下面的一行工具栏。
     custom_titlebar: bool,
+    /// macOS 的 Overlay 标题栏：页面画整条标题栏，左上角让给系统的交通灯，拖动走
+    /// data-tauri-drag-region。三个字段至多一个为真，各对应一个平台。
+    traffic_lights: bool,
+    /// Linux 没有窗口管理器的装饰（`decorations(false)`）：页面画整条标题栏和右上角的三个窗口按钮，
+    /// 拖动、双击最大化也由页面发起。
+    own_controls: bool,
     mica: MicaSupport,
     /// Windows 的系统版本号（build），设置页说明 Mica 为什么不可用时要用；非 Windows 为 None
     windows_build: Option<u32>,
@@ -261,6 +322,43 @@ fn desktop_info(state: tauri::State<'_, Mutex<DesktopInfo>>) -> DesktopInfo {
     state.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// 截图与演示用的开关：设了 `APROXY_DESKTOP_DEMO`，页面改用内置的演示数据（与浏览器里预览时同一套），
+/// 窗口外壳照常是真的（标题栏、Mica、交通灯），标题栏照样常驻「演示数据」标签，不会被当成本机的实例。
+/// 值是逗号分隔的词，只认语言（`en`、`zh-CN`）、深浅色（`light`、`dark`）与截图场景 `scene=<名字>`，
+/// 例如 `zh-CN,dark,scene=log-format`；场景名只许小写字母、数字与连字符（至多 40 个），其余的词一律忽略，
+/// 所以拼进页面脚本的只有固定字面量和这个受限的名字（页面拿它查 ui/src/lib/backend/demo/scenes.ts 的表）。
+/// 没设时返回 None，窗口照常读本机数据。
+/// 只编进 debug 构建：发布的二进制里没有这个开关，用户的窗口不会因为一个环境变量显示假数据。
+/// 页面那一侧只认这里注入的标记（ui/src/lib/backend/index.ts），所以 release 里开关是关死的。
+#[cfg(debug_assertions)]
+fn demo_script() -> Option<String> {
+    let value = std::env::var("APROXY_DESKTOP_DEMO").ok()?;
+    let (mut lang, mut mode, mut scene) = ("system", "system", None);
+    let scene_name = |name: &str| {
+        (1..=40).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    for word in value.split(',').map(str::trim) {
+        match word {
+            "en" => lang = "en",
+            "zh-CN" => lang = "zh-CN",
+            "light" => mode = "light",
+            "dark" => mode = "dark",
+            other => match other.strip_prefix("scene=") {
+                Some(name) if scene_name(name) => scene = Some(name),
+                _ => {}
+            },
+        }
+    }
+    // 名字只含小写字母、数字与连字符，{:?} 写出来的就是一个合法的 JS 字符串字面量
+    let scene = scene.map_or_else(|| "undefined".to_owned(), |name| format!("{name:?}"));
+    Some(format!(
+        "window.__APROXY_DEMO__ = {{ lang: {lang:?}, mode: {mode:?}, scene: {scene} }};"
+    ))
+}
+
 /// 建主窗口并装上标题栏、判定 Mica。窗口始终 `visible: false`，由页面调用 `show()`。
 fn open_main_window(app: &tauri::App, data_dir: PathBuf) -> Result<(), Error> {
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::default())
@@ -272,15 +370,37 @@ fn open_main_window(app: &tauri::App, data_dir: PathBuf) -> Result<(), Error> {
         .data_directory(data_dir)
         // 界面只显示嵌入的页面：外部网址（扩展或页面里的链接试图把窗口带走）一律不导航
         .on_navigation(is_app_url)
-        .on_web_resource_request(|request, response| {
-            if request.uri().path() == MASCOT_SANDBOX {
-                allow_blob_scripts(response);
-            }
-        });
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_download(|_, _| false);
     // Mica 要窗口透明、页面在需要透出的地方不画底色（tauri-windows-mica skill）。Mica 只有
     // Windows 有，别的平台不开透明，免得某些 Linux 合成器把窗口画成透明或黑底。
     #[cfg(windows)]
     let builder = builder.transparent(true);
+    // macOS 的自定义标题栏：Overlay 让页面延伸到标题栏底下，系统只画交通灯（保留原生的悬停、
+    // 按住 Option 变成「缩放」、全屏等行为），标题文字隐藏，由页面画品牌、搜索框等。拖动与双击
+    // 缩放靠页面标题栏上的 data-tauri-drag-region（WKWebView 不认 app-region），见 Titlebar.svelte。
+    // 已知限制（tauri-apps/tauri#13044）：之后再调用 set_title 会把交通灯挪回默认位置，所以窗口
+    // 标题只在这里设一次，页面不改它。
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(
+            TRAFFIC_LIGHTS.0,
+            TRAFFIC_LIGHTS.1,
+        ));
+    // Linux 的自定义标题栏：不要窗口管理器的装饰，页面画整条标题栏和右上角的最小化、最大化、关闭
+    // 三个按钮，拖动与双击最大化由页面经 Tauri 的窗口命令完成（titlebar.js 的 enableDragRegion，
+    // 见 Titlebar.svelte）。改大小靠 Tauri 在 webview 四边留的 5px 拖拽区，最大化时不能改。
+    // 窗口管理器的阴影、系统菜单随装饰一起没有了（tauri-custom-titlebar skill 在 X11 + openbox 上
+    // 实测过这几项）。
+    #[cfg(target_os = "linux")]
+    let builder = builder.decorations(false);
+    #[cfg(debug_assertions)]
+    let builder = match demo_script() {
+        Some(script) => builder.initialization_script(script),
+        None => builder,
+    };
     let window = builder.build().map_err(|e| Error::Startup(e.to_string()))?;
 
     fit_to_monitor(&window);
@@ -298,12 +418,18 @@ fn open_main_window(app: &tauri::App, data_dir: PathBuf) -> Result<(), Error> {
         let (mica, windows_build) = mica::support(&window);
         DesktopInfo {
             custom_titlebar,
+            traffic_lights: false,
+            own_controls: false,
             mica,
             windows_build,
         }
     };
     #[cfg(not(windows))]
-    let info = DesktopInfo::default();
+    let info = DesktopInfo {
+        traffic_lights: cfg!(target_os = "macos"),
+        own_controls: cfg!(target_os = "linux"),
+        ..DesktopInfo::default()
+    };
     *app.state::<Mutex<DesktopInfo>>()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = info;
@@ -350,25 +476,6 @@ fn is_app_url(url: &tauri::Url) -> bool {
         ("tauri", "localhost")
     };
     url.scheme() == scheme && url.host_str() == Some(host) && url.port().is_none()
-}
-
-/// 给一个 HTML 响应的 CSP 加上 `script-src blob:`（只用于吉祥物沙箱页）。Tauri 已经按
-/// tauri.conf.json 的 CSP 加上了这一页自己的哈希与 nonce，这里在它的基础上追加。
-fn allow_blob_scripts(response: &mut tauri::http::Response<std::borrow::Cow<'static, [u8]>>) {
-    let Some(header) = response.headers_mut().get_mut("Content-Security-Policy") else {
-        return;
-    };
-    let Ok(policy) = header.to_str() else {
-        return;
-    };
-    let mut csp: std::collections::HashMap<String, CspDirectiveSources> =
-        Csp::Policy(policy.to_string()).into();
-    csp.entry("script-src".to_string())
-        .or_default()
-        .push("blob:");
-    if let Ok(value) = HeaderValue::from_str(&Csp::DirectiveMap(csp).to_string()) {
-        *header = value;
-    }
 }
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {

@@ -1,23 +1,19 @@
+//! 逐级检查路径但不固定祖先目录的句柄：不防有权写入 skills/ 的属主并发替换目录。
 //! 本地清单是读取白名单，不是文件未被改动的证明。输出的必须是刚校验的那块内存。
-use super::manifest::{self, MARKER, MAX_MANIFEST, Manifest};
+use super::manifest::{self, FileRecord, MARKER, MAX_MANIFEST, Manifest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-/// 不回显解析错误或正文：即使被换成含凭据的文件，诊断也只给修复办法。
-const DAMAGED: &str = "已安装的 skill 与清单不符，请执行 aproxy skill install 修复";
-/// 空目录或不存在的安装没有可读文档。
-pub const ABSENT: &str = "未安装 skill，请执行 aproxy skill install";
-/// 旧安装不能作为可信来源，先刷新它的完成标记。
-pub const LEGACY: &str = "已安装的 skill 没有清单，请执行 aproxy skill install 更新";
+use super::issue::Issue;
 
 /// 路径检查与打开后的句柄检查都拒绝所有重解析点，不只拒绝符号链接。
-fn linked(meta: &fs::Metadata) -> bool {
+pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -32,7 +28,7 @@ fn linked(meta: &fs::Metadata) -> bool {
 pub(super) fn directory(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if linked(&meta) || !meta.is_dir() {
-        return Err(io::Error::other(DAMAGED));
+        return Err(io::Error::other(Issue::Damaged));
     }
     Ok(())
 }
@@ -49,10 +45,12 @@ fn open(root: &Path, key: &str) -> io::Result<fs::File> {
     }
     let meta = fs::symlink_metadata(&path)?;
     if linked(&meta) || !meta.is_file() || !path.canonicalize()?.starts_with(root.canonicalize()?) {
-        return Err(io::Error::other(DAMAGED));
+        return Err(io::Error::other(Issue::Damaged));
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
+    open_regular(&path, fs::OpenOptions::new().read(true))
+}
+/// 只操作最终路径项本身，检查实际打开的句柄，而非打开前的路径快照。
+pub(super) fn open_regular(path: &Path, opts: &mut fs::OpenOptions) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -66,7 +64,7 @@ fn open(root: &Path, key: &str) -> io::Result<fs::File> {
     let f = opts.open(path)?;
     let meta = f.metadata()?;
     if linked(&meta) || !meta.is_file() {
-        return Err(io::Error::other(DAMAGED));
+        return Err(io::Error::other(Issue::Damaged));
     }
     Ok(f)
 }
@@ -75,7 +73,7 @@ pub(super) fn load(root: &Path) -> io::Result<Manifest> {
     let f = open(root, MARKER)?;
     let mut buf = Vec::new();
     f.take(MAX_MANIFEST + 1).read_to_end(&mut buf)?;
-    Manifest::parse(&buf).map_err(|_| io::Error::other(DAMAGED))
+    Manifest::parse(&buf).map_err(|_| io::Error::other(Issue::Damaged))
 }
 /// 只在缺标记时区分旧安装和空目录，临时工作区与锁不代表已经装好文档。
 fn legacy(root: &Path) -> io::Result<bool> {
@@ -85,8 +83,17 @@ fn legacy(root: &Path) -> io::Result<bool> {
     }
     for e in fs::read_dir(root)? {
         let e = e?;
-        if !manifest::reserved(&e.file_name().to_string_lossy()) && e.file_type()?.is_dir() {
-            return Ok(true);
+        if manifest::reserved(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(e.path())?;
+        if !linked(&meta) && meta.is_dir() {
+            match fs::symlink_metadata(e.path().join("SKILL.md")) {
+                Ok(m) if m.is_file() && !linked(&m) => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(false)
@@ -101,8 +108,8 @@ pub struct Skill {
     pub version: String,
     /// 与正在运行的二进制严格比较，包括预发布标记。
     pub matches_binary: bool,
-    /// 供有目录访问权限的读者使用的位置。
-    pub location: PathBuf,
+    /// 供人查看的绝对位置；非 Unicode 路径以替代字符显示，不能用来重新打开文件。
+    pub location: String,
     /// 按字节排序的文件相对路径。
     pub files: Vec<String>,
 }
@@ -128,7 +135,7 @@ pub fn list(home: &Path) -> io::Result<Listing> {
                 Listing::Absent
             });
         }
-        Err(_) => return Err(io::Error::other(DAMAGED)),
+        Err(_) => return Err(io::Error::other(Issue::Damaged)),
     };
     let mut skills = BTreeMap::new();
     for key in m.files.keys() {
@@ -139,7 +146,7 @@ pub fn list(home: &Path) -> io::Result<Listing> {
                 name: name.into(),
                 version: m.version.clone(),
                 matches_binary: m.version == env!("CARGO_PKG_VERSION"),
-                location: root.join(name),
+                location: root.join(name).display().to_string(),
                 files: Vec::new(),
             })
             .files
@@ -150,27 +157,35 @@ pub fn list(home: &Path) -> io::Result<Listing> {
 /// 名字和相对文件都必须精确命中；只有清单中的键才进入路径构造。
 pub fn show(home: &Path, name: &str, file: Option<&str>) -> io::Result<Vec<u8>> {
     let root = home.join("skills");
-    let m = load(&root).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::other(if legacy(&root).unwrap_or(false) {
-                LEGACY
+    let m = match load(&root) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(if e.kind() == io::ErrorKind::NotFound {
+                if legacy(&root)? {
+                    io::Error::other(Issue::Legacy)
+                } else {
+                    io::Error::new(io::ErrorKind::NotFound, Issue::Absent)
+                }
             } else {
-                ABSENT
-            })
-        } else {
-            io::Error::other(DAMAGED)
+                io::Error::other(Issue::Damaged)
+            });
         }
-    })?;
+    };
     let file = file.unwrap_or("SKILL.md");
     let (key, record) = m
         .files
         .get_key_value(&format!("{name}/{file}"))
         .filter(|(k, _)| k.split_once('/') == Some((name, file)))
-        .ok_or_else(|| io::Error::other("skill 名或文件名不在清单中"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, Issue::UnknownFile))?;
+    read_verified(&root, key, record)
+}
+
+/// 从清单已核定的路径读取同一份字节，避免本地替换绕过发布时的校验。
+pub(super) fn read_verified(root: &Path, key: &str, record: &FileRecord) -> io::Result<Vec<u8>> {
     let read = || -> io::Result<Vec<u8>> {
-        let f = open(&root, key)?;
+        let f = open(root, key)?;
         if f.metadata()?.len() != record.size {
-            return Err(io::Error::other(DAMAGED));
+            return Err(io::Error::other(Issue::Damaged));
         }
         let mut buf = Vec::new();
         f.take(record.size + 1).read_to_end(&mut buf)?;
@@ -178,11 +193,11 @@ pub fn show(home: &Path, name: &str, file: Option<&str>) -> io::Result<Vec<u8>> 
             || manifest::hex(&Sha256::digest(&buf)) != record.sha256
             || std::str::from_utf8(&buf).is_err()
         {
-            return Err(io::Error::other(DAMAGED));
+            return Err(io::Error::other(Issue::Damaged));
         }
         Ok(buf)
     };
-    read().map_err(|_| io::Error::other(DAMAGED))
+    read().map_err(|_| io::Error::other(Issue::Damaged))
 }
 
 /// 实际的链接类型由操作系统决定；没有建链接权限时测试要保留可见的原因。
@@ -213,6 +228,7 @@ mod link_tests {
             eprintln!("跳过符号链接检查：{e}");
             return;
         }
+        assert!(open_regular(&doc, fs::OpenOptions::new().read(true)).is_err());
         assert!(show(home, "aproxy-cli", None).is_err());
         fs::remove_file(&doc).unwrap();
         fs::rename(&target, &doc).unwrap();

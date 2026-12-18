@@ -90,7 +90,7 @@ async fn handle(
         tracing::warn!(
             code = %"upgrade_unsupported",
             upgrade = %upgrade,
-            "拒绝了连接升级请求（不支持，未转发上游）"
+            "Rejected an unsupported connection upgrade; request was not forwarded"
         );
         return Terminal::upgrade_unsupported(&upgrade).into_response(&trace);
     }
@@ -103,7 +103,7 @@ async fn handle(
     use crate::config::file::Stage;
     use axum::body::HttpBody as _;
     let forward = state.config.forward_only_enabled();
-    let formatted = !state.formats.is_empty();
+    let formatted = !state.formats.0.is_empty();
     let trigger = state.config.keepalive_trigger();
     // 不含 format 的直通请求沿用转发头取历史摘要；程序眼中的客户端元数据则始终来自入站头。
     let source = if forward && !formatted {
@@ -154,7 +154,7 @@ async fn handle(
     };
     if live && !state.has_format(Stage::Request) {
         delivery.arm_notify(&state, ctx.as_ref());
-        tracing::info!(method = %method, target = %state.history.redacted_url(&target_url), "代理请求（仅转发）");
+        tracing::info!(method = %method, target = %state.history.redacted_url(&target_url), "Proxy request (forward only)");
         trace.attempts = 1;
         return forward_only_proxy(
             state,
@@ -209,34 +209,38 @@ async fn handle(
     {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<Response>();
         let path_and_query = path_and_query.to_string();
+        // 保活响应体可能先被连接层丢弃，后台直到收到断开信号才结清尝试。
+        let join = delivery.join.get_or_insert_with(Default::default).clone();
+        trace.upstream_join = Arc::downgrade(&join);
         let task_trace = trace.clone();
-        tokio::spawn(
-            async move {
-                let mut r = Responder::keepalive(
-                    &state,
-                    resp_tx,
-                    task_trace.rec.clone(),
-                    keepalive_applies,
-                );
-                run_attempts(
-                    &state,
-                    req,
-                    pending,
-                    &path_and_query,
-                    max_spool_bytes,
-                    &mut r,
-                    task_trace,
-                )
-                .await;
-            }
-            // 后台任务的日志也挂在这个请求的 span 下，带同一个 request_id
-            .instrument(tracing::Span::current()),
-        );
+        let task = async move {
+            let _join = join;
+            let mut r =
+                Responder::keepalive(&state, resp_tx, task_trace.rec.clone(), keepalive_applies);
+            run_attempts(
+                &state,
+                req,
+                pending,
+                &path_and_query,
+                max_spool_bytes,
+                &mut r,
+                task_trace,
+            )
+            .await;
+        }
+        // 后台任务的日志也挂在这个请求的 span 下，带同一个 request_id
+        .instrument(tracing::Span::current());
+        // 当前 release 的重试任务略小于 Tokio 自动装箱的界线。64 位 Linux GNU 上，
+        // 把它和调度节点分开分配能降低并发转换后的驻留。Windows 实测多了约一次
+        // 申请，未见稳定的内存收益；其他目标也沿用运行时自己的分配策略。
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+        let task = Box::pin(task);
+        tokio::spawn(task);
         // 客户端在提交前断开时 hyper 会 drop 本 future（连同 resp_rx），后台任务经
         // resp_tx.closed() 感知并中止上游请求。Err 只在后台任务未交出响应就结束时
         // 出现（panic）——给客户端一个明确的 500 而不是让连接悬空
         return resp_rx.await.unwrap_or_else(|_| {
-            tracing::error!(code = %"internal", "保活通道后台任务未交出响应即结束");
+            tracing::error!(code = %"internal", "Keepalive task ended without delivering a response");
             Terminal::internal("the keepalive task ended without a response").into_response(&trace)
         });
     }

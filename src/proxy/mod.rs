@@ -13,8 +13,8 @@
 //!   2. 缓冲完成后，再做“是否可重试”的判定：
 //!      - HTTP 状态码可重试（4xx / 5xx，`is_retryable_status`）
 //!      - 非流式：`is_error_body` 命中（任意状态码下只要 body 语义为报错就重试）
-//!      - 流式：`is_stream_error_body` 命中（扫描 SSE data 行 / NDJSON）。
-//!        磁盘模式用增量行扫描（`StreamErrorScanner`，语义与行级判定一致）；
+//!      - 流式：`is_stream_error_body` 命中（扫描 SSE 事件 / NDJSON 行）。
+//!        磁盘模式用同一个 `StreamErrorScanner` 按传输块增量判定；
 //!        「整体 body 单 JSON 兜底」仅在内存模式执行——错误 JSON 均为 KB 级，
 //!        不会溢写到磁盘。
 //!   3. 仅当整轮缓冲成功且判定为不可重试时，才将缓冲体回放给客户端；
@@ -67,10 +67,10 @@ use futures_util::{Stream, StreamExt as _};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering as AtomicOrdering},
-    task::{Poll, ready},
+    task::Poll,
     time::Duration,
 };
-use tokio::io::{AsyncRead as _, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::{config::Config, retry, transform::ExchangeCtx};
@@ -80,6 +80,9 @@ mod body;
 mod decide;
 mod delivery;
 mod errors;
+/// 数据面和清点命令共享已脱敏的原因，不让终端语言进入代理协议。
+#[path = "../i18n/data.rs"]
+pub mod failure_text;
 mod forward_only;
 mod handler;
 mod headers;
@@ -118,6 +121,5 @@ pub use body::RequestBody;
 pub use handler::router;
 pub(crate) use headers::{is_hop_header, request_encoding};
 pub use spool::SpooledBody;
-pub(crate) use spool::{SpoolPath, unique_seq};
-use state::first_matching_rule;
+pub(crate) use spool::{SpillWriter, SpoolPath, unique_seq};
 pub use state::{AppState, CompiledRetryRule};

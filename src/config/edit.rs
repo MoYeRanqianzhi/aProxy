@@ -8,7 +8,7 @@
 //! 3. 落盘之前再读一次文件：与第 2 步读到的不一样，说明有不拿锁的外部写者（编辑器），重新
 //!    读入、重新应用，最多 [`MAX_ATTEMPTS`] 次。
 //! 4. 原子地写回（临时文件、`sync_all`、rename；unix 上 0600）。目标是符号链接时写到它指向
-//!    的真实文件。
+//!    的真实文件；Windows 上 home 内的配置与 settings.json 使用同样的私有权限。
 //!
 //! `set` 不需要一张「已知键」的表：不认识的键、类型不对的值，都会让第 2 步的校验多出一条
 //! 诊断，于是被拒绝。`unset` 则接受任何键路径——删除总是安全的，这也是清掉一个不认识的键
@@ -41,8 +41,18 @@ pub fn lock_path_in(home: &Path) -> PathBuf {
 /// 数组表（`format`、`retry.rules`）只能整体读写，路径里不能带下标。
 #[derive(Debug, Clone)]
 pub enum Change {
-    Set { key: String, value: Value },
-    Unset { key: String },
+    Set {
+        key: String,
+        value: Value,
+    },
+    /// 已有表的顺序或个别列变化时，保留原表的注释、引号与子表。空列表要显式写成 `[]`。
+    Tables {
+        key: String,
+        tables: ArrayOfTables,
+    },
+    Unset {
+        key: String,
+    },
 }
 
 impl Change {
@@ -145,7 +155,42 @@ pub(crate) fn rewrite_locked<E: From<EditError>>(
         if read_optional(&file).map_err(EditError::Io)? != before {
             continue;
         }
-        write_with_retry(&file, new.as_bytes(), private).map_err(EditError::Io)?;
+        #[cfg(windows)]
+        if !private {
+            // 用真实路径判断归属：不能把 home 下指向外部的链接当成 home 内的配置。
+            // 文件尚不存在时先建父目录（与原子写相同），再解析父目录的实际位置。
+            let target = if before.is_some() {
+                file.canonicalize().map_err(EditError::Io)?
+            } else {
+                let parent = file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let name = file
+                    .file_name()
+                    .ok_or_else(|| EditError::Io(std::io::ErrorKind::InvalidInput.into()))?;
+                std::fs::create_dir_all(parent).map_err(EditError::Io)?;
+                parent.canonicalize().map_err(EditError::Io)?.join(name)
+            };
+            let replace = if target.starts_with(home.canonicalize().map_err(EditError::Io)?) {
+                crate::fsx::write_atomic_private
+            } else if before.is_some() {
+                crate::fsx::write_atomic_preserving_acl
+            } else {
+                crate::fsx::write_atomic
+            };
+            write_with_retry(&target, new.as_bytes(), replace).map_err(EditError::Io)?;
+            return Ok(Applied {
+                file,
+                changed: true,
+            });
+        }
+        let replace = if private {
+            crate::fsx::write_atomic_private
+        } else {
+            crate::fsx::write_atomic
+        };
+        write_with_retry(&file, new.as_bytes(), replace).map_err(EditError::Io)?;
         return Ok(Applied {
             file,
             changed: true,
@@ -173,7 +218,15 @@ pub fn apply_to_text(
             Change::Set { key, value } => {
                 let segments = plain_path(key)?;
                 let value = keep_placeholders(value, before.as_ref(), key, path)?;
-                set(&mut document, &segments, value);
+                set(&mut document, &segments, into_item(one_line(value)));
+            }
+            Change::Tables { key, tables } => {
+                let item = if tables.is_empty() {
+                    Item::Value(Value::Array(toml_edit::Array::new()))
+                } else {
+                    Item::ArrayOfTables(tables.clone())
+                };
+                set(&mut document, &plain_path(key)?, item);
             }
             Change::Unset { key } => unset(&mut document, &plain_path(key)?),
         }
@@ -234,7 +287,7 @@ fn plain_path(key: &str) -> Result<Vec<KeySegment>, EditError> {
 }
 
 /// 设置一个键。路径上的表不管写成 `[x]`、点号键还是内联表都能走进去；缺的表新建成 `[x]`。
-fn set(document: &mut DocumentMut, path: &[KeySegment], value: Value) {
+fn set(document: &mut DocumentMut, path: &[KeySegment], item: Item) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
@@ -249,18 +302,17 @@ fn set(document: &mut DocumentMut, path: &[KeySegment], value: Value) {
         table = table
             .get_mut(&segment.name)
             .and_then(Item::as_table_like_mut)
-            .expect("上一步保证了这里是一张表");
+            .expect("the preceding step established a table");
     }
-    let value = one_line(value);
-    match table.get_mut(&last.name) {
+    match (table.get_mut(&last.name), item) {
         // 原来就是一个值：换掉值，留着它前后的空白与行尾注释
-        Some(Item::Value(existing)) if !is_table_array(&value) => {
+        (Some(Item::Value(existing)), Item::Value(value)) => {
             let decor = existing.decor().clone();
             *existing = value;
             *existing.decor_mut() = decor;
         }
-        _ => {
-            table.insert(&last.name, into_item(value));
+        (_, item) => {
+            table.insert(&last.name, item);
         }
     }
 }
@@ -318,7 +370,8 @@ fn unset(document: &mut DocumentMut, path: &[KeySegment]) {
 }
 
 /// 拿写锁，最多等 [`LOCK_WAIT`]。
-fn lock(home: &Path) -> Result<crate::install::InstallLock, EditError> {
+/// 在同一主目录内串行化配置和设置的写入，包括写前备份和写后复查。
+pub(crate) fn lock(home: &Path) -> Result<crate::install::InstallLock, EditError> {
     let path = lock_path_in(home);
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
@@ -356,14 +409,11 @@ fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
 
 /// 原子写。Windows 上目标被别的进程短暂开着（编辑器、杀毒软件）时 rename 会被拒绝，
 /// 退避着重试几次。
-fn write_with_retry(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
-    let write = |path: &Path, bytes: &[u8]| {
-        if private {
-            crate::fsx::write_atomic_private(path, bytes)
-        } else {
-            crate::fsx::write_atomic(path, bytes)
-        }
-    };
+fn write_with_retry(
+    path: &Path,
+    bytes: &[u8],
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut delay = Duration::from_millis(20);
     for _ in 0..5 {
         match write(path, bytes) {

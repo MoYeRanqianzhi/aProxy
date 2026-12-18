@@ -90,6 +90,9 @@ pub enum Liveness {
 /// 应答了的实例的实时状态：IPC 状态快照去掉 `instance`（它在 [`Enumerated::instance`]）。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LiveStatus {
+    /// 实例已脱敏的条目快照；没有条目时保持旧枚举文档的形状。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<serde_json::Value>,
     pub state: InstanceState,
     pub behavior: Behavior,
     pub activity: Activity,
@@ -149,57 +152,11 @@ pub struct ProcessView {
 /// [`ipc_probe_in`]）。
 pub async fn enumerate_in(home: &Path) -> Enumeration {
     let run_dir = home.join("run");
-    let mut unreadable = Vec::new();
-
-    // 每个端口在盘上有什么：实例记录、期望状态记录，各自读得懂与否
-    let mut ports: BTreeMap<u16, OnDisk> = BTreeMap::new();
-    let mut names: Vec<String> = std::fs::read_dir(&run_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    for name in &names {
-        let path = run_dir.join(name);
-        if let Some(port) = port_in_name(name, registry::INSTANCE_FILE_SUFFIX) {
-            // 读不懂的记录仍然占着这个端口：照样去问一次，上面也许有实例
-            let on_disk = ports.entry(port).or_default();
-            match registry::read_instance_record(&path) {
-                Ok(record) => on_disk.instance = Some(record),
-                Err(reason) => report_unreadable(&mut unreadable, &path, name, reason),
-            }
-        } else if let Some(port) = port_in_name(name, registry::RESTORE_SUFFIX) {
-            match registry::read_optional_record::<RestoreRecord>(&path, SCHEMA) {
-                Ok(Some(entry)) => {
-                    ports.entry(port).or_default().restore = Some(entry.spec.config_file())
-                }
-                Ok(None) => {}
-                Err(reason) => {
-                    // 读不懂的记录仍然占着这个端口：照样去问一次，上面也许有实例
-                    ports.entry(port).or_default();
-                    report_unreadable(&mut unreadable, &path, name, reason);
-                }
-            }
-        }
-    }
+    let (instances, mut unreadable) = membership_in(&run_dir).await.unwrap_or_default();
     // 读不懂的实例记录或期望状态记录让日志清理暂停（清理靠它们知道哪些日志还有人用）
     let gc_paused = (!unreadable.is_empty()).then(|| GcPaused {
         reason: GC_PAUSED_UNREADABLE_RECORDS.to_string(),
     });
-
-    let probes = ports.into_iter().map(|(port, on_disk)| {
-        let run_dir = &run_dir;
-        async move {
-            let answer = ipc_probe_in(run_dir, &port.to_string()).await;
-            classify(port, on_disk, answer)
-        }
-    });
-    let instances: Vec<Enumerated> = futures_util::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
 
     let watchdog = read_watchdog(&run_dir, &mut unreadable);
 
@@ -231,6 +188,89 @@ pub async fn enumerate_in(home: &Path) -> Enumeration {
         watchdog,
         processes,
     }
+}
+
+// Blocking jobs own only paths and record data, never a connection or view. A
+// cancelled scan releases its receiver; at most the current file read finishes.
+pub(crate) async fn discovery_io<T: Send + 'static>(
+    work: impl FnOnce(&tokio::sync::oneshot::Sender<T>) -> T + Send + 'static,
+) -> T {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        if !send.is_closed() {
+            let result = work(&send);
+            let _ = send.send(result);
+        }
+    });
+    recv.await.expect("discovery worker panicked")
+}
+
+pub(crate) async fn membership_in(
+    run_dir: &Path,
+) -> std::io::Result<(Vec<Enumerated>, Vec<UnreadableFile>)> {
+    let dir = run_dir.to_owned();
+    let (ports, unreadable) = discovery_io(move |job| {
+        let run_dir = dir;
+        let mut unreadable = Vec::new();
+
+        // 每个端口在盘上有什么：实例记录、期望状态记录，各自读得懂与否
+        let mut ports: BTreeMap<u16, OnDisk> = BTreeMap::new();
+        let mut names: Vec<String> = std::fs::read_dir(&run_dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<_>>()?;
+        names.sort();
+        for name in &names {
+            if job.is_closed() {
+                break;
+            }
+            let path = run_dir.join(name);
+            if let Some(port) = port_in_name(name, registry::INSTANCE_FILE_SUFFIX) {
+                // 读不懂的记录仍然占着这个端口：照样去问一次，上面也许有实例
+                let on_disk = ports.entry(port).or_default();
+                match registry::read_instance_record(&path) {
+                    Ok(record) => on_disk.instance = Some(record),
+                    Err(reason) => report_unreadable(&mut unreadable, &path, name, reason),
+                }
+            } else if let Some(port) = port_in_name(name, registry::RESTORE_SUFFIX) {
+                if *name != format!("{port}{}", registry::RESTORE_SUFFIX) {
+                    continue;
+                }
+                match registry::read_restore_presence_in(&run_dir, port) {
+                    Ok(Some(entry)) => {
+                        ports.entry(port).or_default().restore = Some(entry.config_path)
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        // 读不懂的记录仍然占着这个端口：照样去问一次，上面也许有实例
+                        ports.entry(port).or_default();
+                        report_unreadable(&mut unreadable, &path, name, reason);
+                    }
+                }
+            }
+        }
+        Ok::<_, std::io::Error>((ports, unreadable))
+    })
+    .await?;
+    let probes = ports.into_iter().map(|(port, on_disk)| async move {
+        let answer = ipc_probe_in(run_dir, &port.to_string()).await;
+        discovery_io(move |_| classify(port, on_disk, answer)).await
+    });
+    let instances: Vec<Enumerated> = futures_util::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+
+    Ok((instances, unreadable))
+}
+
+#[test]
+fn filesystem_discovery_does_not_execute_on_the_runtime_thread() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let worker = rt.block_on(discovery_io(|_| std::thread::current().id()));
+    assert_ne!(std::thread::current().id(), worker);
 }
 
 /// 一个端口在 `run/` 里留下的东西。
@@ -291,6 +331,7 @@ fn classify(
             liveness: Liveness::Live,
             instance: Some(status.instance),
             status: Some(LiveStatus {
+                formats: status.formats,
                 state: status.state,
                 behavior: status.behavior,
                 activity: status.activity,
@@ -305,24 +346,16 @@ fn classify(
         Err(IpcError::Remote { code, details, .. }) if code == error_code::UNSUPPORTED_VERSION => {
             Some(incompatible(on_disk.instance, Reason { code, details }))
         }
-        // 探测是最基本的请求，被拒绝只能是协议对不上
-        Err(IpcError::Remote { code, .. }) => Some(incompatible(
-            on_disk.instance,
-            Reason {
-                code: CODE_INSTANCE_INCOMPATIBLE.to_string(),
-                details: serde_json::json!({ "port": port, "reason": format!("ping rejected: {code}") }),
-            },
-        )),
-        Err(IpcError::Protocol(_) | IpcError::RunChanged | IpcError::LineTooLong) => {
-            Some(incompatible(
-                on_disk.instance,
-                Reason {
-                    code: CODE_INSTANCE_INCOMPATIBLE.to_string(),
-                    details: serde_json::json!({ "port": port, "reason": "the reply could not be trusted" }),
-                },
-            ))
-        }
-        Err(IpcError::Unreachable(_) | IpcError::Transient(_)) => {
+        Err(error) => {
+            if let Some(reason) = error.incompatible_ping_reason() {
+                return Some(incompatible(
+                    on_disk.instance,
+                    Reason {
+                        code: CODE_INSTANCE_INCOMPATIBLE.to_string(),
+                        details: serde_json::json!({"port": port, "reason": reason}),
+                    },
+                ));
+            }
             // 不应答不等于已死：记录里的进程经「pid + 启动标记」核验还在，就是挂死
             if let Some(record) = on_disk.instance.filter(|record| {
                 record_identity(record.pid, &record.start) == RecordIdentity::Alive
@@ -355,7 +388,10 @@ fn classify(
 
 /// 读看护者记录。属主进程已经不在的记录是上一个看护者留下的，等同于没有看护者；读不懂的
 /// 记录（损坏，或更新的版本写的）记进 `unreadable`，这里同样给不出看护者是谁。
-fn read_watchdog(run_dir: &Path, unreadable: &mut Vec<UnreadableFile>) -> Option<WatchdogView> {
+pub(crate) fn read_watchdog(
+    run_dir: &Path,
+    unreadable: &mut Vec<UnreadableFile>,
+) -> Option<WatchdogView> {
     let path = registry::record_path_in(run_dir);
     if !path.exists() {
         return None;
@@ -391,6 +427,8 @@ mod tests {
 
     fn record(port: u16, pid: u32, start: &str) -> InstanceRecord {
         InstanceRecord {
+            launch_reason: "unknown".into(),
+            launch_note: String::new(),
             pid,
             start: start.to_string(),
             instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -406,6 +444,7 @@ mod tests {
 
     fn live_status() -> LiveStatus {
         LiveStatus {
+            formats: vec![],
             state: InstanceState::Serving,
             behavior: Behavior {
                 delivery: "retry".into(),
@@ -509,11 +548,11 @@ mod tests {
             json,
             concat!(
                 r#"{"instances":["#,
-                r#"{"port":12346,"liveness":"live","instance":{"pid":4321,"start":"w:1","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12346","config_path":null,"base_url":"https://api.example.com","started_at":1760190000000,"log_path":null,"foreground":false},"#,
+                r#"{"port":12346,"liveness":"live","instance":{"pid":4321,"start":"w:1","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12346","config_path":null,"base_url":"https://api.example.com","started_at":1760190000000,"log_path":null,"foreground":false,"launch_reason":"unknown","launch_note":""},"#,
                 r#""status":{"state":"serving","behavior":{"delivery":"retry","disk_cache":true,"keepalive":{"trigger":"any","interval_secs":15},"retry_rules":1,"history":{"body_budget_mb":64}},"#,
                 r#""activity":{"last_request_at":1760190000000,"requests_total":3,"retries_total":1,"rescued_total":1,"upgraded_total":0,"in_flight":0,"retrying":0,"by_code":{},"buckets":{"width_secs":0,"requests":[],"retries":[],"failures":[]},"last_error":null},"#,
                 r#""ops":["ping"],"features":[]},"restore_pending":false},"#,
-                r#"{"port":12347,"liveness":"unresponsive","instance":{"pid":4400,"start":"w:2","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12347","config_path":null,"base_url":"https://api.example.com","started_at":1760190000000,"log_path":null,"foreground":false},"restore_pending":false},"#,
+                r#"{"port":12347,"liveness":"unresponsive","instance":{"pid":4400,"start":"w:2","instance_id":"19ac3f2e8b5d1a2b","version":"0.2.0","listen_addr":"127.0.0.1:12347","config_path":null,"base_url":"https://api.example.com","started_at":1760190000000,"log_path":null,"foreground":false,"launch_reason":"unknown","launch_note":""},"restore_pending":false},"#,
                 r#"{"port":12348,"liveness":"incompatible","instance":null,"reason":{"code":"unsupported_version","details":{"supported":[2]}},"restore_pending":false},"#,
                 r#"{"port":12349,"liveness":"down","instance":null,"restore_pending":true,"restore_reason":"config_missing"}],"#,
                 r#""unreadable":[{"file":"run/12350.instance.json","reason":{"code":"record_schema_too_new","details":{"schema":2}}}],"#,

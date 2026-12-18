@@ -14,6 +14,8 @@ pub(super) struct End {
     reason: Box<wire::Failure>,
     /// 已经转换到当前协议的中断结尾。
     tail: Option<Bytes>,
+    /// 本地回放故障不能用程序提供的尾帧伪装成正常的 HTTP 消息。
+    storage: Option<Box<Terminal>>,
 }
 impl End {
     /// 上游中断还没有客户端协议的收尾，由外层决定。
@@ -21,7 +23,13 @@ impl End {
         Self {
             reason: Box::new(wire::Failure::new("upstream_body_interrupted".into())),
             tail: None,
+            storage: None,
         }
+    }
+    /// 线程创建失败来自本机，不经过格式交换。只区分日志归因，外层仍用原中断路径收尾。
+    fn decoder_spawn_failed() -> Self {
+        tracing::error!("cannot spawn the decoder thread: local resources exhausted");
+        Self::upstream()
     }
     /// 转发期间的读空闲、断流等沿用尝试的失败码；程序不会把读超时误诊为传输中断。
     pub(super) fn attempt(f: AttemptFailure) -> Self {
@@ -30,6 +38,16 @@ impl End {
         Self {
             reason: Box::new(reason),
             tail: None,
+            storage: None,
+        }
+    }
+
+    fn storage(error: std::io::Error) -> Self {
+        let t = ReplayFailure::terminal(&error);
+        Self {
+            reason: Box::new(wire::Failure::new(t.code().into())),
+            tail: None,
+            storage: Some(Box::new(t)),
         }
     }
 }
@@ -44,14 +62,15 @@ pub(super) enum Content {
 }
 impl Content {
     /// 从内存或磁盘边回放边读；取消读者也会收走文件。
-    async fn flow(self) -> Flow {
+    async fn flow(self) -> Result<Flow, Terminal> {
         match self {
-            Self::Flow(f) => f,
-            Self::Saved(mut b) => b
+            Self::Flow(f) => Ok(f),
+            Self::Saved(mut b) => Ok(b
                 .into_stream()
                 .await
-                .map(|r| r.map_err(|_| End::upstream()))
-                .boxed(),
+                .map_err(|error| ReplayFailure::terminal(&error))?
+                .map(|r| r.map_err(End::storage))
+                .boxed()),
         }
     }
     /// 只有声明 response 的层才需要读到尾；沿用响应上限和磁盘溢写。
@@ -67,6 +86,9 @@ impl Content {
             let bytes = match item {
                 Ok(b) => b,
                 Err(end) => {
+                    if let Some(t) = end.storage {
+                        return Err(*t);
+                    }
                     interrupted = Some(end);
                     break;
                 }
@@ -181,7 +203,7 @@ fn decode(input: Flow, encoding: String, limit: usize) -> Flow {
             })
             .is_err()
         {
-            let _ = tx.send(Err(End::upstream())).await;
+            let _ = tx.send(Err(End::decoder_spawn_failed())).await;
         }
     });
     receive(rx)
@@ -323,6 +345,7 @@ impl Layer {
                                 .send(Err(End {
                                     reason: Box::new(reason),
                                     tail: Some(self.tail),
+                                    storage: None,
                                 }))
                                 .await;
                             return;
@@ -367,11 +390,14 @@ impl Layer {
                 }
             }
             Err(reason) => {
-                if self.required {
+                if end.as_ref().is_some_and(|e| e.storage.is_some()) {
+                    let _ = tx.send(Err(end.unwrap())).await;
+                } else if self.required {
                     let _ = tx
                         .send(Err(End {
                             reason: Box::new(reason),
                             tail: Some(self.tail),
+                            storage: None,
                         }))
                         .await;
                 } else if let Some(end) = end {
@@ -403,7 +429,7 @@ pub(super) async fn chain(
             let (body, interrupted) = content.gather(state).await?;
             if let Some(end) = interrupted {
                 // 整包层不处理半截响应；已收前缀和真实中断继续向外，逐块层仍须发 abort。
-                let prefix = Content::Saved(body).flow().await;
+                let prefix = Content::Saved(body).flow().await?;
                 content = Content::Flow(
                     prefix
                         .chain(futures_util::stream::once(async move { Err(end) }))
@@ -437,111 +463,121 @@ pub(super) async fn chain(
         }) {
             continue;
         }
-        let name = &p.entry.name;
-        let id = format!("{}/{attempt}", ctx.request_id);
-        let mut head = wire::Response::new(status.as_u16());
-        head.headers = transform::headers_to_btreemap(&headers);
-        head.headers.remove("content-encoding");
-        let mut start = wire::StreamOpen::new(ctx.context(name), meta.clone(), head);
-        start.client = Some(ctx.wire_client());
-        let open = wire::Stage::Stream(wire::StreamMessage::new(
-            id.clone(),
-            wire::StreamEvent::Open(start),
-        ));
-        let first = p
-            .open_stream(open.clone(), false, ctx.live_stream.clone())
-            .await;
-        let result = match first {
-            Err(f) if !matches!(f, Fault::Open { .. }) => {
-                p.open_stream(open, true, ctx.live_stream.clone()).await
-            }
-            other => other,
-        };
-        let (worker, (mut reply, prepared)) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(format=%state.history.secrets().replace(name),error=%e,"stream format layer skipped");
-                continue;
-            }
-        };
-        let layer = Layer {
-            worker,
-            ctx: ctx.clone(),
-            name: name.clone(),
-            index,
-            id,
-            required: p.entry.required,
-            tail: reply.abort_tail.take().unwrap_or_default().into(),
-        };
-        layer.absorb(&mut reply);
-        // 正常 open 补丁与拒绝替换共享同一提交点；等工作进程回信的时间也算在内。
-        let fixed = committed
-            .as_ref()
-            .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire));
-        if let Some(f) = reply.fail {
-            layer.worker.finish();
-            if let Some(replacement) = f.response {
-                let replacement_headers = prepared.unwrap_or_default();
-                if fixed {
-                    // 交付的头不可改，替换实体却可能自带编码；只传递解码所需的表示信息。
-                    headers.remove(http::header::CONTENT_ENCODING);
-                    headers.remove(http::header::CONTENT_LENGTH);
-                    if let Some(enc) = request_encoding(&replacement_headers, true) {
-                        headers.insert(http::header::CONTENT_ENCODING, enc.into_owned());
+        // 逐块会话和整包转换不会同时等待。将 open 的重发帧、回信和已借的进程留在
+        // 同一个子 future 内，它与整包层复用空间，不让每条在途请求同时为两支留位。
+        let next = async {
+            let name = &p.entry.name;
+            let id = format!("{}/{attempt}", ctx.request_id);
+            let mut head = wire::Response::new(status.as_u16());
+            head.headers = transform::headers_to_btreemap(&headers);
+            head.headers.remove("content-encoding");
+            let mut start = wire::StreamOpen::new(ctx.context(name), meta.clone(), head);
+            start.client = Some(ctx.wire_client());
+            let open = wire::Stage::Stream(wire::StreamMessage::new(
+                id.clone(),
+                wire::StreamEvent::Open(start),
+            ));
+            let first = p
+                .open_stream(open.clone(), false, ctx.live_stream.clone())
+                .await;
+            let result = match first {
+                Err(f) if !matches!(f, Fault::Open { .. }) => {
+                    p.open_stream(open, true, ctx.live_stream.clone()).await
+                }
+                other => other,
+            };
+            let (worker, (mut reply, prepared)) = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(format=%state.history.secrets().replace(name),error=%e,"stream format layer skipped");
+                    return Ok(Some(content));
+                }
+            };
+            let layer = Layer {
+                worker,
+                ctx: ctx.clone(),
+                name: name.clone(),
+                index,
+                id,
+                required: p.entry.required,
+                tail: reply.abort_tail.take().unwrap_or_default().into(),
+            };
+            layer.absorb(&mut reply);
+            // 正常 open 补丁与拒绝替换共享同一提交点；等工作进程回信的时间也算在内。
+            let fixed = committed
+                .as_ref()
+                .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire));
+            if let Some(f) = reply.fail {
+                layer.worker.finish();
+                if let Some(replacement) = f.response {
+                    let replacement_headers = prepared.unwrap_or_default();
+                    if fixed {
+                        // 交付的头不可改，替换实体却可能自带编码；只传递解码所需的表示信息。
+                        headers.remove(http::header::CONTENT_ENCODING);
+                        headers.remove(http::header::CONTENT_LENGTH);
+                        if let Some(enc) = request_encoding(&replacement_headers, true) {
+                            headers.insert(http::header::CONTENT_ENCODING, enc.into_owned());
+                        }
+                    } else {
+                        status = StatusCode::from_u16(replacement.status).expect("validated status");
+                        headers = replacement_headers;
                     }
-                } else {
-                    status = StatusCode::from_u16(replacement.status).expect("validated status");
-                    headers = replacement_headers;
+                    converted_stream = false;
+                    content = Content::Saved(
+                        transform::spool_response_body(
+                            replacement.body.as_bytes().unwrap_or_default(),
+                            state.spool_dir.as_deref(),
+                        )
+                        .await,
+                    );
                 }
-                converted_stream = false;
-                content = Content::Saved(
-                    transform::spool_response_body(
-                        replacement.body.as_bytes().unwrap_or_default(),
-                        state.spool_dir.as_deref(),
-                    )
-                    .await,
-                );
+                return Ok(Some(content));
             }
-            continue;
+            if !fixed {
+                if let Some(code) = reply.response.and_then(|p| p.status) {
+                    status = StatusCode::from_u16(code).expect("validated status");
+                }
+                if let Some(h) = prepared {
+                    headers = h;
+                }
+            }
+            headers.remove(http::header::CONTENT_ENCODING);
+            headers.remove(http::header::CONTENT_LENGTH);
+            if !delivery::delivers_body(ctx.client_head, status) {
+                // HTTP 不会轮询 204/304 的响应体；显式收尾，不经依赖消费正文的泵。
+                drop(content);
+                let mut layer = layer;
+                // HTTP 没有正文可等，立即交付头。只把历史和 notify 的结算留到 close 处理完毕。
+                let finalization = accounting.upgrade();
+                tokio::spawn(async move {
+                    if layer.send(wire::StreamEvent::Close).await.is_ok() {
+                        layer.worker.finish();
+                    }
+                    drop(finalization);
+                });
+                return Ok(None);
+            }
+            let mut f = content.flow().await?;
+            if let Some(encoding) = encoding
+                && encoding
+                    .split(',')
+                    .any(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"))
+            {
+                f = decode(f, encoding, spool_limit_bytes(&state.config));
+            }
+            let (tx, rx) = mpsc::channel(1);
+            let data = Bytes::copy_from_slice(reply.data.as_bytes().unwrap_or_default());
+            converted_stream = true;
+            tokio::spawn(layer.pump(f, data, tx, gone.clone()));
+            Ok::<_, Terminal>(Some(Content::Flow(receive(rx))))
         }
-        if !fixed {
-            if let Some(code) = reply.response.and_then(|p| p.status) {
-                status = StatusCode::from_u16(code).expect("validated status");
-            }
-            if let Some(h) = prepared {
-                headers = h;
-            }
-        }
-        headers.remove(http::header::CONTENT_ENCODING);
-        headers.remove(http::header::CONTENT_LENGTH);
-        if !delivery::delivers_body(ctx.client_head, status) {
-            // HTTP 不会轮询 204/304 的响应体；显式收尾，不经依赖消费正文的泵。
-            drop(content);
+        .await?;
+        let Some(next) = next else {
+            // open 把响应改成了无正文状态，close 已单独交给这个 worker，不再进入外层。
             content = Content::Saved(SpooledBody::Memory(Bytes::new()));
-            let mut layer = layer;
-            // HTTP 没有正文可等，立即交付头。只把历史和 notify 的结算留到 close 处理完毕。
-            let finalization = accounting.upgrade();
-            tokio::spawn(async move {
-                if layer.send(wire::StreamEvent::Close).await.is_ok() {
-                    layer.worker.finish();
-                }
-                drop(finalization);
-            });
             break;
-        }
-        let mut f = content.flow().await;
-        if let Some(encoding) = encoding
-            && encoding
-                .split(',')
-                .any(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"))
-        {
-            f = decode(f, encoding, spool_limit_bytes(&state.config));
-        }
-        let (tx, rx) = mpsc::channel(1);
-        let data = Bytes::copy_from_slice(reply.data.as_bytes().unwrap_or_default());
-        converted_stream = true;
-        tokio::spawn(layer.pump(f, data, tx, gone.clone()));
-        content = Content::Flow(receive(rx));
+        };
+        content = next;
     }
     Ok(Output {
         converted_stream,
@@ -574,6 +610,7 @@ impl Output {
         self,
         state: &AppState,
         committed: bool,
+        attempt: u32,
     ) -> Result<Response, Terminal> {
         let Self {
             converted_stream,
@@ -584,8 +621,7 @@ impl Output {
             rec,
         } = self;
         if committed && let Some(encoding) = encoding_to_undo(&headers) {
-            let decode_failure =
-                || Terminal::decode_failed(&state.history.secrets().replace(&encoding));
+            let decode_failure = || Terminal::decode_failed(&encoding, state.history.secrets());
             if !format_encoding_depth_allowed(&encoding) {
                 return Err(decode_failure());
             }
@@ -601,19 +637,30 @@ impl Output {
                     spool_limit_bytes(&state.config),
                 )
                 .await
-                .map_err(|_| decode_failure())?,
+                .map_err(|error| match error {
+                    ReplayDecodeError::Read(e) => ReplayFailure::terminal(&e),
+                    ReplayDecodeError::Decode(_) => decode_failure(),
+                })?,
             );
         }
-        let f = content.flow().await;
+        let f = content.flow().await?;
+        let replay = ReplayFailure::new(state, &rec, attempt);
         let out = futures_util::stream::unfold((client, f), move |mut output| {
             let rec = rec.clone();
+            let replay = replay.clone();
             async move {
                 let item = output.1.next().await?;
                 let b = match item {
                     Ok(b) => b,
                     Err(end) => {
+                        if let Some(t) = end.storage {
+                            replay.record(&t, true);
+                            return Some((Err(std::io::Error::other(t.code())), output));
+                        }
                         rec.stream_aborted();
-                        match end.tail {
+                        // 没有协议错误尾帧时，借由运输层报告中断；空字节会令 HTTP 正常收尾，
+                        // 把缺少后半段的实体误交付为完整响应。
+                        match end.tail.filter(|b| !b.is_empty()) {
                             Some(b) => b,
                             None => {
                                 return Some((Err(std::io::Error::other(end.reason.code)), output));
@@ -727,6 +774,21 @@ mod tests {
             pool.shutdown().await;
         }
     }
+    #[test]
+    fn decoder_spawn_failure_is_logged_as_local_without_changing_stream_end() {
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(logs.reopen().unwrap()))
+            .finish();
+        // 直接走创建失败分支，不消耗真实的进程或线程配额。
+        let end = tracing::subscriber::with_default(subscriber, End::decoder_spawn_failed);
+        assert_eq!(end.reason.code, "upstream_body_interrupted");
+        assert!(end.storage.is_none() && end.tail.is_none());
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(logs.contains("cannot spawn the decoder thread: local resources exhausted"));
+    }
+
     /// 回压中取消解码时，持有 HTTP 流的最后一张票会在专属线程析构；完成回调仍须能派发通知。
     #[tokio::test]
     async fn decoder_drops_backpressured_input_with_a_runtime_context() {

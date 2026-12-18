@@ -9,8 +9,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::io::AsyncWriteExt;
+#[path = "i18n/format_fault.rs"]
+pub(crate) mod fault_text;
 mod pool;
-pub(crate) use pool::{Fault, Pool, StreamWorker};
+mod response;
+pub(crate) use pool::{Fault, FormatSlot, Formats, Pool, StreamWorker};
+pub(crate) use response::decode_response_body;
 /// 头表 → 信封：键小写（HeaderMap 迭代即小写）、跳过 hop-by-hop 头（含
 /// content-length——由 aproxy 按实际字节回填，format 不该看到也不能改）。
 /// 编码头按顺序合并；**其余多值头仅保留首值**（set-cookie 的 Expires 含逗号，逗号合并不合法；拒绝
@@ -84,12 +88,12 @@ pub(crate) async fn spool_request_body(bytes: &[u8], spool_dir: Option<&Path>) -
     if bytes.len() > RESIDENT_LIMIT
         && let Some(dir) = spool_dir
     {
-        let path = SpoolPath(dir.join(format!(
+        let path = dir.join(format!(
             "req-{}-{}.spooltmp",
             std::process::id(),
             unique_seq()
-        )));
-        if let Ok(mut file) = tokio::fs::File::create(&path.0).await
+        ));
+        if let Ok((mut file, path)) = SpoolPath::create(path).await
             && file.write_all(bytes).await.is_ok()
             && file.flush().await.is_ok()
         {
@@ -108,12 +112,12 @@ pub(crate) async fn spool_response_body(bytes: &[u8], spool_dir: Option<&Path>) 
     if bytes.len() > RESIDENT_LIMIT
         && let Some(dir) = spool_dir
     {
-        let path = SpoolPath(dir.join(format!(
+        let path = dir.join(format!(
             "res-{}-{}.spooltmp",
             std::process::id(),
             unique_seq()
-        )));
-        if let Ok(mut file) = tokio::fs::File::create(&path.0).await
+        ));
+        if let Ok((mut file, path)) = SpoolPath::create(path).await
             && file.write_all(bytes).await.is_ok()
             && file.flush().await.is_ok()
         {
@@ -160,6 +164,10 @@ pub struct StartupError {
     pub(crate) fault: Fault,
 }
 impl StartupError {
+    /// 使用读者的语言解释此工作进程的握手故障；原分类与退出码保持不变。
+    pub fn render(&self, lang: aproxy_ipc::i18n::Lang) -> String {
+        fault_text::handshake(lang, &self.name, self.fault.render(lang), self.code())
+    }
     /// 稳定诊断码区分阶段与协议不匹配。
     pub fn code(&self) -> &'static str {
         if matches!(self.fault, Fault::Stages(_)) {
@@ -182,13 +190,7 @@ impl StartupError {
 }
 impl std::fmt::Display for StartupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "format {:?}: {} [{}]",
-            self.name,
-            self.fault,
-            self.code()
-        )
+        f.write_str(&self.render(aproxy_ipc::i18n::Lang::En))
     }
 }
 

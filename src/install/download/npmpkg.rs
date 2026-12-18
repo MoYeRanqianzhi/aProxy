@@ -2,8 +2,10 @@
 //! （计划定调）。关键机制：跟随 `~/.npmrc` 的 registry 配置——配了
 //! npmmirror 的用户自动走镜像，这是「npm 更大概率可用」的机制化落地。
 //!
-//! 数据流：拉包元数据（各版本 tarball URL 与 dist.integrity sha512）→
+//! 数据流：拉包元数据（各版本的 tarball URL、dist.integrity 或 dist.shasum）→
 //! 下载 tgz → tar.gz 解包提取产物（二进制在平台包 `bin/`，skill 在主包）。
+
+use super::issue::Issue;
 
 use super::{Artifact, DownloadCtx, Fetched, download_to};
 use std::path::Path;
@@ -73,16 +75,16 @@ fn registry_from_npmrc() -> String {
         .unwrap_or(default)
 }
 
-/// registry 元数据：指定版本的 tarball URL + integrity（base64 编码的
-/// sha512）。
+/// registry 元数据：tarball URL、首选的 base64 SHA-512 与旧镜像提供的十六进制 SHA-1。
 #[derive(Debug)]
 struct TarballMeta {
     url: String,
     integrity_sha512: Option<String>,
+    shasum: Option<String>,
 }
 
 /// 拉包元数据。`artifact` 决定查主包（skill）还是平台包（二进制）。
-async fn fetch_meta(ctx: &DownloadCtx, artifact: Artifact) -> Result<TarballMeta, String> {
+async fn fetch_meta(ctx: &DownloadCtx, artifact: Artifact) -> Result<TarballMeta, Issue> {
     let package = match artifact {
         Artifact::Binary => platform_package(ctx),
         Artifact::Skills => "@meowo/aproxy".to_string(),
@@ -95,33 +97,40 @@ async fn fetch_meta(ctx: &DownloadCtx, artifact: Artifact) -> Result<TarballMeta
         .header("Accept", "application/vnd.npm.install-v1+json")
         .send()
         .await
-        .map_err(|e| format!("registry 请求失败（{}）: {e}", registry))?
+        .map_err(|e| Issue::RegistryRequest {
+            registry: registry.to_string(),
+            e: e.to_string(),
+        })?
         .error_for_status()
-        .map_err(|e| format!("registry 无此包/版本（{}）: {e}", registry))?;
-    let meta: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("registry 元数据解析失败: {e}"))?;
+        .map_err(|e| Issue::RegistryVersion {
+            registry: registry.to_string(),
+            e: e.to_string(),
+        })?;
+    let bytes = super::response_bytes(resp, artifact.budget(super::MAX_ARCHIVE)).await?;
+    let meta: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| Issue::RegistryJson { e: e.to_string() })?;
     let version_meta = &meta["versions"][&ctx.version];
     if version_meta.is_null() {
-        return Err(format!(
-            "registry 上 {package} 无版本 {}（{}）",
-            ctx.version, registry
-        ));
+        return Err(Issue::RegistryMissing {
+            package: package.to_string(),
+            version: ctx.version.to_string(),
+            registry: registry.to_string(),
+        });
     }
     let tarball = version_meta["dist"]["tarball"]
         .as_str()
-        .ok_or("元数据缺 dist.tarball")?
+        .ok_or(Issue::Tarball)?
         .to_string();
     let integrity = version_meta["dist"]["integrity"].as_str().map(String::from);
     Ok(TarballMeta {
         url: tarball,
         integrity_sha512: integrity,
+        shasum: version_meta["dist"]["shasum"].as_str().map(String::from),
     })
 }
 
 /// base64 解码（integrity 是 `sha512-<base64>` 格式）。
-fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+fn b64_decode(s: &str) -> Result<Vec<u8>, Issue> {
     // 手写 base64：sha2 已有，避免引入 base64 依赖；integrity 字符集
     // 受控（npm registry 生成），非法输入按错误处理
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -133,7 +142,7 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
                 .iter()
                 .position(|a| *a == b)
                 .map(|p| p as u8)
-                .ok_or_else(|| "integrity 含非法 base64 字符".to_string())
+                .ok_or(Issue::Base64)
         })
         .collect::<Result<_, _>>()?;
     let mut out = Vec::with_capacity(vals.len() * 3 / 4);
@@ -154,31 +163,48 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// tgz 解包：提取 tgz 内的指定文件（tar.gz 内 `package/<路径>`）到 dest。
-fn extract_from_tgz(tgz: &Path, inner_path: &str, dest: &Path) -> Result<(), String> {
-    let f = std::fs::File::open(tgz).map_err(|e| format!("tgz 打开失败: {e}"))?;
+fn extract_from_tgz(
+    tgz: &Path,
+    inner_path: &str,
+    dest: &Path,
+    artifact: Artifact,
+) -> Result<(), Issue> {
+    let f = std::fs::File::open(tgz).map_err(|e| Issue::TgzOpen { e: e.to_string() })?;
     let gz = flate2::read::GzDecoder::new(f);
-    let mut archive = tar::Archive::new(gz);
+    use std::io::Read;
+    let mut archive = tar::Archive::new(super::TarBudget(
+        gz.take(artifact.budget(super::MAX_SKILL_TAR)),
+    ));
     for entry in archive
         .entries()
-        .map_err(|e| format!("tar 解包失败: {e}"))?
+        .map_err(|e| Issue::TarRead { e: e.to_string() })?
     {
-        let mut entry = entry.map_err(|e| format!("tar 条目读取失败: {e}"))?;
+        let entry = entry.map_err(|e| Issue::TarEntry { e: e.to_string() })?;
         let name = entry
             .path()
-            .map_err(|e| format!("tar 路径读取失败: {e}"))?
+            .map_err(|e| Issue::TarPath { e: e.to_string() })?
             .to_string_lossy()
             .to_string();
         // npm tarball 内部统一带 package/ 前缀（组包脚本同款）
         if name == format!("package/{inner_path}") || name == format!("package/{inner_path}/") {
             // **tar 路径穿越防护**：dest 是调用方指定的绝对路径，不拼接
             // entry 内路径——穿越无从谈起
-            let mut out = std::fs::File::create(dest)
-                .map_err(|e| format!("{} 创建失败: {e}", dest.display()))?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("tar 条目提取失败: {e}"))?;
+            let limit = artifact.budget(super::MAX_ARCHIVE);
+            if entry.size() > limit {
+                return Err(Issue::Limit);
+            }
+            let mut out = std::fs::File::create(dest).map_err(|e| Issue::Create {
+                path: dest.display().to_string(),
+                e: e.to_string(),
+            })?;
+            std::io::copy(&mut super::TarBudget(entry.take(limit)), &mut out)
+                .map_err(|e| Issue::Extract { e: e.to_string() })?;
             return Ok(());
         }
     }
-    Err(format!("tgz 内未找到 {inner_path}"))
+    Err(Issue::NotInTgz {
+        inner_path: inner_path.to_string(),
+    })
 }
 
 /// 纯函数选版：从主包 `dist-tags` 按通道取版本。
@@ -215,29 +241,43 @@ pub fn pick_from_dist_tags(
 pub async fn latest_version(
     ctx: &DownloadCtx,
     channel: super::Channel,
-) -> Result<Option<String>, String> {
-    let registry = registry_from_npmrc();
-    let url = format!("{registry}/@meowo/aproxy");
-    let resp = ctx
-        .client
-        .get(&url)
-        .header("Accept", "application/vnd.npm.install-v1+json")
-        .send()
-        .await
-        .map_err(|e| format!("registry 请求失败（{registry}）: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("registry 无主包（{registry}）: {e}"))?;
-    let meta: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("registry 元数据解析失败: {e}"))?;
-    if !meta["dist-tags"].is_object() {
-        return Err("元数据缺 dist-tags".to_string());
+) -> Result<Option<String>, Issue> {
+    // 选版早于 fetch_artifact，也可能向终端转交原始 registry 与请求诊断。
+    let result: Result<_, Issue> = async {
+        let registry = registry_from_npmrc();
+        let url = format!("{registry}/@meowo/aproxy");
+        let resp = ctx
+            .client
+            .get(&url)
+            .header("Accept", "application/vnd.npm.install-v1+json")
+            .send()
+            .await
+            .map_err(|e| Issue::RegistryRequest {
+                registry: registry.to_string(),
+                e: e.to_string(),
+            })?
+            .error_for_status()
+            .map_err(|e| Issue::RegistryMain {
+                registry: registry.to_string(),
+                e: e.to_string(),
+            })?;
+        let meta: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| Issue::RegistryJson { e: e.to_string() })?;
+        if !meta["dist-tags"].is_object() {
+            return Err(Issue::Tags);
+        }
+        Ok(pick_from_dist_tags(&meta["dist-tags"], channel))
     }
-    Ok(pick_from_dist_tags(&meta["dist-tags"], channel))
+    .await;
+    result.map_err(|mut issue| {
+        issue.scrub(&super::scrub_url);
+        issue
+    })
 }
 
-/// npm 通道获取：元数据 → tgz 下载 + integrity 强校验 → 解包提取产物。
+/// npm 通道获取：元数据 → 下载 tgz，按可用的摘要校验后再提取产物。
 pub async fn fetch(
     ctx: &DownloadCtx,
     artifact: Artifact,
@@ -246,24 +286,41 @@ pub async fn fetch(
     let meta = fetch_meta(ctx, artifact).await?;
     let tgz_dest = dest.with_extension("tgz");
     let result = async {
-        download_to(&ctx.client, &meta.url, &tgz_dest).await?;
-        // integrity（sha512）强校验
+        download_to(&ctx.client, &meta.url, &tgz_dest, artifact).await?;
+        // 有 integrity 就必须验它；字段坏了也不能悄悄降级到 SHA-1。
         if let Some(integrity) = &meta.integrity_sha512 {
             let Some(encoded) = integrity.strip_prefix("sha512-") else {
-                return Err(format!("不支持的 integrity 格式: {integrity}").into());
+                return Err(Issue::Integrity {
+                    integrity: integrity.clone(),
+                }
+                .into());
             };
             let expected = b64_decode(encoded)?;
-            let data = std::fs::read(&tgz_dest).map_err(|e| format!("tgz 读取失败: {e}"))?;
-            use sha2::Digest;
-            let mut h = sha2::Sha512::new();
-            h.update(&data);
-            let actual: Vec<u8> = h.finalize().iter().copied().collect();
-            if expected != actual {
-                return Err(crate::install::InstallFailure::new(
+            let data = std::fs::read(&tgz_dest).map_err(|e| Issue::TgzRead { e: e.to_string() })?;
+            let actual = ring::digest::digest(&ring::digest::SHA512, &data);
+            if expected != actual.as_ref() {
+                return Err(crate::install::InstallFailure::because(
                     "install_checksum_mismatch",
-                    "integrity sha512 不匹配（npm registry 校验失败）",
+                    Issue::Sha512.into(),
                 ));
             }
+        } else if let Some(expected) = &meta.shasum {
+            let data = std::fs::read(&tgz_dest).map_err(|e| Issue::TgzRead { e: e.to_string() })?;
+            // SHA-1 仅为旧 registry 的文件完整性证据，不是另一份信任锚。
+            let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &data);
+            let actual: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            if !expected.eq_ignore_ascii_case(&actual) {
+                return Err(crate::install::InstallFailure::because(
+                    "install_checksum_mismatch",
+                    Issue::Checksum {
+                        expected: expected.clone(),
+                        actual,
+                    }
+                    .into(),
+                ));
+            }
+        } else {
+            super::warn_unverified(ctx, artifact, "npm");
         }
         // 平台包只提供二进制；skill 从主包提取整个 zip，留给清单解包器核对。
         match artifact {
@@ -273,15 +330,15 @@ pub async fn fetch(
                 } else {
                     "bin/aproxy"
                 };
-                extract_from_tgz(&tgz_dest, inner, dest)?;
+                extract_from_tgz(&tgz_dest, inner, dest, artifact)?;
             }
             Artifact::Skills => {
                 // npm 路径沿用已发布的总包位置，不让旧安装器找不到它。
                 let inner = "skills/aproxy-skills.zip";
-                extract_from_tgz(&tgz_dest, inner, dest)?;
+                extract_from_tgz(&tgz_dest, inner, dest, artifact)?;
             }
         }
-        let sum = crate::install::staging::sha256_hex(dest)?;
+        let sum = crate::install::staging::hash_for_install(dest)?;
         Ok(Fetched {
             path: dest.to_path_buf(),
             sha256: sum,

@@ -25,6 +25,8 @@ use std::{
 use aproxy::{config::Config, proxy::AppState};
 
 mod common;
+use common::CopiedExecutable;
+use common::ReportExit as _;
 use common::{ChildGuard, TestHome, format_echo_path, free_port};
 
 // 本机环境常带 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY（指向外部代理），会把指向
@@ -158,10 +160,182 @@ fn proxy_config_with_bounded_paths(upstream: &str, patterns: &[&str]) -> Config 
         .map(|s| aproxy::config::RetryRule {
             path: Some(s.to_string()),
             status: None,
+            body: None,
             max_attempts: 3,
         })
         .collect();
     cfg
+}
+
+/// 按顺序给出一组上游响应，样本用完后返回成功，避免误把没有命中的规则跑成无限等待。
+/// 走真实 TOML 解析与代理回放路径，返回客户端所见的原始头和字节。
+async fn retry_body_case(
+    rules: &str,
+    target: &str,
+    responses: Vec<axum::response::Response>,
+) -> (usize, StatusCode, HeaderMap, Bytes) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let replies = Arc::new(Mutex::new(responses.into_iter()));
+    let upstream = Router::new().route(
+        "/v1/chat",
+        any(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = replies
+                .lock()
+                .unwrap()
+                .next()
+                .unwrap_or_else(|| "recovered".into_response());
+            async move { reply }
+        }),
+    );
+    let (url, server) = bind_random_router(upstream).await;
+    let mut cfg = proxy_config_for(&url);
+    let (file, diags) = aproxy::config::file::parse(rules, std::path::Path::new("config.toml"));
+    assert!(diags.is_empty(), "{diags:?}");
+    cfg.retry_rules = file.retry.rules.unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    cfg.spool_dir_override = Some(spool.path().to_owned());
+    let state = AppState::new(cfg);
+    assert!(state.spool_dir.is_some());
+    let (proxy, instance) = bind_random_router(aproxy::proxy::router(state)).await;
+    let response = local_client()
+        .get(format!("{proxy}{target}"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.bytes().await.unwrap();
+    instance.abort();
+    server.abort();
+    (count.load(Ordering::SeqCst), status, headers, body)
+}
+
+#[tokio::test]
+async fn retry_body_matches_each_failure_in_order_with_path_query_and_status() {
+    let rules = r#"
+        [[retry.rules]]
+        path = '/v1/chat\?q=1'
+        status = [503]
+        body = 'busy|overloaded'
+        max_attempts = 0
+        [[retry.rules]]
+        status = [400, 503]
+        max_attempts = 1
+    "#;
+    for (target, status, expected) in [
+        ("/v1/chat?q=1", StatusCode::SERVICE_UNAVAILABLE, 2),
+        ("/v1/chat?q=2", StatusCode::SERVICE_UNAVAILABLE, 1),
+        ("/v1/chat?q=1", StatusCode::BAD_REQUEST, 1),
+    ] {
+        let (count, actual, headers, body) = retry_body_case(
+            rules,
+            target,
+            vec![
+                (status, "temporarily overloaded").into_response(),
+                (status, "permanent failure").into_response(),
+            ],
+        )
+        .await;
+        assert_eq!(count, expected, "{target} {status}");
+        assert_eq!(actual, status);
+        assert_eq!(headers["x-aproxy-error"], "retry_exhausted");
+        assert_eq!(
+            body,
+            if expected == 1 {
+                "temporarily overloaded"
+            } else {
+                "permanent failure"
+            }
+        );
+    }
+}
+
+/// 第二次才命中：上限按整个请求的尝试序号计算，不为每条规则重新计数。
+#[tokio::test]
+async fn retry_body_caps_error_json_and_sse_but_not_success() {
+    let rules = "[[retry.rules]]\nstatus=[200]\nbody='blocked'\nmax_attempts=2";
+    for (mime, failure) in [
+        ("application/json", r#"{"error":{"message":"blocked"}}"#),
+        (
+            "text/event-stream",
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"blocked\"}}\n\n",
+        ),
+    ] {
+        let (count, status, headers, body) = retry_body_case(
+            rules,
+            "/v1/chat",
+            vec![
+                (StatusCode::BAD_GATEWAY, "busy").into_response(),
+                ([("content-type", mime)], failure).into_response(),
+            ],
+        )
+        .await;
+        assert_eq!(count, 2);
+        assert_eq!(status, 200);
+        assert_eq!(headers["x-aproxy-error"], "retry_exhausted");
+        assert_eq!(body, failure);
+    }
+    let (count, _, headers, body) =
+        retry_body_case(rules, "/v1/chat", vec!["blocked".into_response()]).await;
+    assert_eq!(count, 1);
+    assert!(!headers.contains_key("x-aproxy-error"));
+    assert_eq!(body, "blocked");
+}
+
+#[tokio::test]
+async fn retry_body_matches_the_middle_of_a_disk_spool_and_replays_the_original() {
+    // 标记既不在落盘扫描的头部快照，也不在 decide 的头尾预览里。
+    let pad = "x".repeat(1024 * 1024);
+    let original = Bytes::from(format!("{pad}中间的失败标记{pad}"));
+    let (count, status, headers, body) = retry_body_case(
+        "[[retry.rules]]\nbody='中间的失败标记'\nmax_attempts=1",
+        "/v1/chat",
+        vec![(StatusCode::BAD_REQUEST, original.clone()).into_response()],
+    )
+    .await;
+    assert_eq!(count, 1);
+    assert_eq!(status, 400);
+    assert_eq!(headers["x-aproxy-error"], "retry_exhausted");
+    assert_eq!(body, original);
+}
+
+#[tokio::test]
+async fn retry_body_decodes_strictly_and_never_skips_an_uncertain_exemption() {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"permanently blocked").unwrap();
+    let compressed = Bytes::from(enc.finish().unwrap());
+    let reply = |coding, bytes: Bytes| {
+        (StatusCode::FORBIDDEN, [("content-encoding", coding)], bytes).into_response()
+    };
+    let (count, status, headers, body) = retry_body_case(
+        "[[retry.rules]]\nbody='blocked$'\nmax_attempts=1",
+        "/v1/chat",
+        vec![reply("gzip", compressed.clone())],
+    )
+    .await;
+    assert_eq!(count, 1);
+    assert_eq!(status, 403);
+    assert_eq!(headers["content-encoding"], "gzip");
+    assert_eq!(body, compressed);
+
+    let rules = "[[retry.rules]]\nbody='busy'\nmax_attempts=0\n[[retry.rules]]\nmax_attempts=1";
+    for response in [
+        reply("gzip", compressed.slice(..compressed.len() - 1)),
+        reply("unknown", Bytes::from_static(b"blocked")),
+        reply("identity", Bytes::from_static(b"blocked\xff")),
+        reply("identity", Bytes::from(vec![b'x'; 8 * 1024 * 1024 + 1])),
+    ] {
+        let (count, status, headers, body) =
+            retry_body_case(rules, "/v1/chat", vec![response]).await;
+        assert_eq!(count, 2);
+        assert_eq!(status, 200);
+        assert!(!headers.contains_key("x-aproxy-error"));
+        assert_eq!(body, "recovered");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +572,7 @@ async fn bounded_retry_path_keepalive_channel_ends_with_error_event() {
 
     let (upstream_url, _h1) = bind_random_router(upstream).await;
     let mut cfg = proxy_config_with_bounded_paths(&upstream_url, &["/v1/messages/count_tokens"]);
+    cfg.retry_rules[0].body = Some("not found".into());
     cfg.keepalive_interval_secs = 1;
     let proxy_state = AppState::new(cfg);
     let (proxy_url, _h2) = bind_random_router(aproxy::proxy::router(proxy_state)).await;
@@ -438,6 +613,7 @@ async fn bounded_retry_path_keepalive_channel_ends_with_error_event() {
     assert_eq!(aproxy["code"], "retry_exhausted");
     assert_eq!(aproxy["attempts"], 3);
     assert_eq!(aproxy["upstream_status"], 404, "应携带上游状态码: {text}");
+    assert_eq!(aproxy["details"]["by"], "rule:1");
     assert_eq!(aproxy["details"]["last_code"], "upstream_status");
     assert!(
         aproxy["request_id"]
@@ -840,6 +1016,72 @@ async fn stream_error_data_triggers_retry() {
     let body = resp.text().await.unwrap();
     assert_eq!(body, good_sse);
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+/// HTTP 成功不等于生成成功。第一次只在事件里报错；第二次正常结束，
+/// 不得再重试，更不能把两次尝试的内容拼给客户端。
+#[tokio::test]
+async fn retry_failed_sse_events_in_memory_and_on_disk() {
+    const GOOD: &str = "data: {\"type\":\"response.completed\",\"response\":{\"error\":null}}\n\n";
+    let mut missed = Vec::new();
+    for (name, event) in [
+        ("bom", "\u{feff}data: {\"error\":\"busy\"}\n\n"),
+        ("cr", ": ping\r\rdata: {\"type\":\"error\"}\r\r"),
+        (
+            "multi",
+            "data: {\r\ndata: \"error\":\"busy\"\r\ndata: }\r\n\r\n",
+        ),
+        (
+            "failed",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}\n\n",
+        ),
+    ] {
+        for disk in [false, true] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            // 用注释把失败响应撑过落盘阈值，BOM 必须始终位于整个流开头。
+            let mut first = event.to_owned();
+            if disk {
+                first.push_str(&": padding\n".repeat(110_000));
+            }
+            let first = Bytes::from(first);
+            let upstream = Router::new().route(
+                "/stream",
+                any(move || {
+                    let body = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first.clone()
+                    } else {
+                        Bytes::from_static(GOOD.as_bytes())
+                    };
+                    async move { ([("content-type", "text/event-stream")], body) }
+                }),
+            );
+            let (url, server) = bind_random_router(upstream).await;
+            let spool = tempfile::tempdir().unwrap();
+            let mut cfg = proxy_config_for(&url);
+            cfg.spool_dir_override = Some(spool.path().to_owned());
+            let (proxy, instance) =
+                bind_random_router(aproxy::proxy::router(AppState::new(cfg))).await;
+            let reply = local_client()
+                .get(format!("{proxy}/stream"))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), 200);
+            let bytes = reply.bytes().await.unwrap();
+            let calls = attempts.load(Ordering::SeqCst);
+            if calls != 2 || bytes != GOOD {
+                missed.push((name, disk, calls, bytes.len()));
+            }
+            instance.abort();
+            server.abort();
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "事件、是否落盘、上游次数、收到字节：{missed:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3117,6 +3359,44 @@ async fn keepalive_ndjson_stream_true_passes_through_unaltered() {
     );
 }
 
+/// 心跳节拍已过，但已收到 200 JSON 头，决定是否还要重试之前不能抢先改成 SSE。
+#[tokio::test]
+async fn retry_body_preserves_paused_json_headers_when_the_rule_stops() {
+    const FAILURE: &str = r#"{"error":{"message":"not supported"}}"#;
+    let upstream = Router::new().route(
+        "/v1/messages",
+        any(|| async {
+            delayed_body_response(
+                StatusCode::OK,
+                "application/json",
+                Duration::from_millis(1500),
+                FAILURE,
+            )
+        }),
+    );
+    let (url, _server) = bind_random_router(upstream).await;
+    let mut cfg = proxy_config_for(&url);
+    cfg.keepalive_interval_secs = 1;
+    cfg.retry_rules.push(aproxy::config::RetryRule {
+        path: None,
+        status: Some(vec![200]),
+        body: Some("not supported".into()),
+        max_attempts: 1,
+    });
+    let (proxy, _instance) = bind_random_router(aproxy::proxy::router(AppState::new(cfg))).await;
+    let resp = local_client()
+        .post(format!("{proxy}/v1/messages"))
+        .json(&cc_stream_body())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.headers()["x-aproxy-error"], "retry_exhausted");
+    assert_eq!(resp.text().await.unwrap(), FAILURE);
+}
+
 // 暂停只限那一次尝试：stream:true 请求遇到「200 + error JSON」（Claude Code 的
 // 真实场景），每次的 2xx 头都先到、错误体 1.5s 后才到。第 1 次尝试期间暂停、
 // 跳过了 1s 时的骨架提交；它一判定需要重试，就必须立刻补提交骨架、之后照常
@@ -3631,6 +3911,40 @@ async fn forward_only_applies_header_overrides() {
     );
 }
 
+#[tokio::test]
+async fn forward_only_returns_502_when_upstream_body_never_starts() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert!(read_http_request(&mut sock).await);
+        // 上游正常发出响应头，随后在发送实体前丢失连接。
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            .await
+            .unwrap();
+        sock.shutdown().await.unwrap();
+        // 只关闭写端，仍排空读端，免得未读的上传分帧令 Windows 丢掉上面的响应。
+        let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+    });
+    let mut config = proxy_config_for(&format!("http://{addr}"));
+    config.forward_only = Some(true);
+    let state = AppState::new(config);
+    let (url, _proxy) = bind_random_router(aproxy::proxy::router(state.clone())).await;
+    let response = local_client().get(url).send().await.unwrap();
+    let aproxy = expect_aproxy_error(response, 502, "upstream_failed").await;
+    assert_eq!(aproxy["details"]["last_code"], "upstream_body_interrupted");
+    assert_eq!(state.stats.retries_total.load(Ordering::Relaxed), 0);
+    assert!(
+        recorded_error(&state)
+            .unwrap()
+            .0
+            .starts_with("upstream_failed:")
+    );
+    upstream.await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 22e. 仅转发模式：上游响应流中断 → 直接截断（不注入上游未发出的字节）、
 //      不重试、不挂起。裸 TCP 上游：axum 无法模拟「响应中途掐断」。
@@ -3929,10 +4243,7 @@ async fn forward_only_enforces_max_body_mb() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn forward_only_unreachable_upstream_returns_502() {
-    // 绑定但不 listen：连接会被拒绝，而端口在请求结束前不会被并行测试的监听器拿走。
-    let reservation = tokio::net::TcpSocket::new_v4().unwrap();
-    reservation.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let dead_addr = reservation.local_addr().unwrap();
+    let (_reservation, dead_addr) = common::refused_address();
 
     let mut cfg = proxy_config_for(&format!("http://{dead_addr}"));
     cfg.forward_only = Some(true);
@@ -4682,11 +4993,13 @@ async fn credentials_masked_in_logs_last_error_and_502() {
         assert!(!text.contains(secret), "日志泄露 {secret}:\n{text}");
     }
     assert!(
-        text.contains("代理请求") && text.contains("key=***") && text.contains("***@127.0.0.1"),
+        text.contains("Proxy request")
+            && text.contains("key=***")
+            && text.contains("***@127.0.0.1"),
         "日志应以脱敏形态记录请求（path 与 target）:\n{text}"
     );
     assert!(
-        text.contains("代理请求（仅转发）"),
+        text.contains("Proxy request (forward only)"),
         "仅转发路径的请求日志缺失:\n{text}"
     );
 }
@@ -4704,19 +5017,21 @@ fn cli_config_flag_rejects_missing_file_on_start() {
     let missing = home.path().join("nope.toml");
     let out = home
         .cmd()
-        .arg("start")
+        .args(["start", "--json"])
         .arg("--config")
         .arg(&missing)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         !out.status.success(),
         "显式指定的配置文件不存在时启动必须失败（而非静默回退默认配置）"
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("不存在"),
-        "stderr 应提示文件不存在，实际: {stderr}"
+    let result = common::output_document(&out);
+    assert_eq!(result["error"]["code"], "target_not_found");
+    assert_eq!(
+        std::path::Path::new(result["error"]["details"]["target"].as_str().unwrap()),
+        missing
     );
 }
 
@@ -4737,6 +5052,7 @@ fn cli_config_flag_scopes_config_subcommand() {
             .arg(&cfg_file)
             .args(["set", key, value])
             .output()
+            .report_exit()
             .unwrap();
         assert!(
             out.status.success(),
@@ -4760,6 +5076,7 @@ fn cli_config_flag_scopes_config_subcommand() {
         .args(["config", "show", "--config"])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -4784,13 +5101,14 @@ fn stale_default_config_blocks_only_commands_that_read_it() {
         .replace('\\', "/");
     let settings_path = home.path().join("settings.json");
     std::fs::write(&settings_path, format!(r#"{{"default_config": "{gone}"}}"#)).unwrap();
-    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
+    let run = |args: &[&str]| home.cmd().args(args).output().report_exit().unwrap();
 
     let show = run(&["config", "show"]);
     assert_eq!(show.status.code(), Some(4), "要读配置的命令应报错");
     let stderr = String::from_utf8_lossy(&show.stderr);
     assert!(
-        stderr.contains("默认配置文件不存在") && stderr.contains("settings unset default_config"),
+        stderr.contains("Default configuration file in settings.json does not exist")
+            && stderr.contains("settings unset default_config"),
         "{stderr}"
     );
 
@@ -4831,7 +5149,7 @@ fn corrupt_settings_json_is_never_overwritten() {
         vec!["settings", "set", "language", "en"],
         vec!["settings", "unset", "aliases.keep"],
     ] {
-        let out = home.cmd().args(&args).output().unwrap();
+        let out = home.cmd().args(&args).output().report_exit().unwrap();
         assert_eq!(out.status.code(), Some(3), "{args:?} 应拒绝修改");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -4867,6 +5185,8 @@ fn hung_instance_is_reported_and_only_force_stops_it() {
     let start = aproxy_ipc::ledger::start_marker(pid).expect("读不到哑进程的启动标记");
     let run_dir = home.path().join("run");
     let info = aproxy::daemon::InstanceRecord {
+        launch_reason: "unknown".into(),
+        launch_note: String::new(),
         pid,
         start,
         instance_id: "19ac3f2e8b5d1a2b".into(),
@@ -4880,13 +5200,13 @@ fn hung_instance_is_reported_and_only_force_stops_it() {
     };
     aproxy::daemon::write_instance_file_in(&run_dir, &info).unwrap();
     let record = aproxy::daemon::instance_file_path_in(&run_dir, &port.to_string());
-    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
+    let run = |args: &[&str]| home.cmd().args(args).output().report_exit().unwrap();
     let port_s = port.to_string();
 
     let status = run(&["status"]);
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(
-        stdout.contains("无响应") && stdout.contains(&port_s),
+        stdout.contains("Unresponsive") && stdout.contains(&port_s),
         "{stdout}"
     );
     assert!(record.exists(), "status 不得删掉进程仍在的记录");
@@ -4903,7 +5223,7 @@ fn hung_instance_is_reported_and_only_force_stops_it() {
         String::from_utf8_lossy(&graceful.stderr)
     );
     assert!(
-        dummy.0.try_wait().unwrap().is_none(),
+        dummy.0.try_wait().report_exit().unwrap().is_none(),
         "无 --force 不得终止进程"
     );
 
@@ -4916,7 +5236,7 @@ fn hung_instance_is_reported_and_only_force_stops_it() {
     );
     let mut exited = false;
     for _ in 0..50 {
-        if dummy.0.try_wait().unwrap().is_some() {
+        if dummy.0.try_wait().report_exit().unwrap().is_some() {
             exited = true;
             break;
         }
@@ -4944,7 +5264,8 @@ fn stop_from_another_home_does_not_reach_this_instance() {
         format!("base_url = \"https://home-a.example.com\"\nlisten_addr = \"127.0.0.1:{port}\"\n"),
     )
     .unwrap();
-    let run_in = |home: &TestHome, args: &[&str]| home.cmd().args(args).output().unwrap();
+    let run_in =
+        |home: &TestHome, args: &[&str]| home.cmd().args(args).output().report_exit().unwrap();
 
     let started = run_in(&home_a, &["start", "--config", cfg_file.to_str().unwrap()]);
     assert!(
@@ -4981,7 +5302,10 @@ fn stop_from_another_home_does_not_reach_this_instance() {
         format!("base_url = \"https://home-b.example.com\"\nlisten_addr = \"127.0.0.1:{port}\"\n"),
     )
     .unwrap();
-    let start_b = run_in(&home_b, &["start", "--config", cfg_b.to_str().unwrap()]);
+    let start_b = run_in(
+        &home_b,
+        &["start", "--json", "--config", cfg_b.to_str().unwrap()],
+    );
     assert_eq!(
         start_b.status.code(),
         Some(1),
@@ -4989,11 +5313,8 @@ fn stop_from_another_home_does_not_reach_this_instance() {
         String::from_utf8_lossy(&start_b.stdout),
         String::from_utf8_lossy(&start_b.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&start_b.stderr).contains("被其他程序占用"),
-        "{}",
-        String::from_utf8_lossy(&start_b.stderr)
-    );
+    let failure = common::output_document(&start_b);
+    assert_eq!(failure["error"]["code"], "port_in_use");
 
     let stop_a = run_in(&home_a, &["stop", &port_s]);
     assert!(
@@ -5005,30 +5326,38 @@ fn stop_from_another_home_does_not_reach_this_instance() {
 
 #[test]
 fn daemon_without_its_control_endpoint_exits_without_registering() {
-    // 同一 home 里已有实例占着端口 P 的控制端点；后来者监听 127.0.0.2:P，
-    // TCP 绑得上，控制端点却建不成。它必须启动失败、在 startup.log 说明原因，
-    // 不登记、不覆盖前者的注册与恢复记录。曾经它不带控制通道跑下去——stop、
-    // status 都找不到它，它的 .pid 还盖掉了前者的记录
+    // 前者占住同一 home、同一端口的控制端点。后来者能在另一个地址绑定 TCP，
+    // 却不能覆盖前者的注册与恢复记录，也不能在没有控制通道时继续运行。
     let home = TestHome::new();
     let run_dir = home.path().join("run");
-    let port = free_port();
-    let cfg = |name: &str, ip: &str| {
+    let cfg = |name: &str, addr: &str| {
         let path = home.path().join(name);
         std::fs::write(
             &path,
-            format!("base_url = \"https://{ip}.example.com\"\nlisten_addr = \"{ip}:{port}\"\n"),
+            format!("base_url = \"https://local.example.com\"\nlisten_addr = \"{addr}\"\n"),
         )
         .unwrap();
         path
     };
-    let cfg_a = cfg("a.toml", "127.0.0.1");
-    let cfg_b = cfg("b.toml", "127.0.0.2");
-    home.stop_on_drop(port);
-    let pid_a = spawn_daemon_in(&home, &cfg_a);
-    assert!(
-        wait_daemon_ready_in(&run_dir, port),
-        "守护 a 未就绪 (pid {pid_a})"
-    );
+    let cfg_a = cfg("a.toml", "127.0.0.1:0");
+    let out = home
+        .cmd()
+        .args(["start", "--json", "--config"])
+        .arg(cfg_a)
+        .output()
+        .report_exit()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let started = common::output_document(&out);
+    let port = home.track_started_port(&started);
+    let pid_a = u32::try_from(started["pid"].as_u64().unwrap()).unwrap();
+    // macOS 的 lo0 默认没有 127.0.0.2，用同一端口的 IPv6 回环地址，不修改网卡配置。
+    let second = if cfg!(target_os = "macos") {
+        "[::1]"
+    } else {
+        "127.0.0.2"
+    };
+    let cfg_b = cfg("b.toml", &format!("{second}:{port}"));
 
     let mut late = ChildGuard(
         home.serve_cmd(&cfg_b)
@@ -5040,7 +5369,7 @@ fn daemon_without_its_control_endpoint_exits_without_registering() {
     );
     let mut exit = None;
     for _ in 0..100 {
-        if let Some(status) = late.0.try_wait().unwrap() {
+        if let Some(status) = late.0.try_wait().report_exit().unwrap() {
             exit = Some(status);
             break;
         }
@@ -5050,7 +5379,10 @@ fn daemon_without_its_control_endpoint_exits_without_registering() {
     assert!(!exit.success());
     let startup =
         std::fs::read_to_string(home.path().join("logs").join("startup.log")).unwrap_or_default();
-    assert!(startup.contains("控制通道"), "startup.log: {startup}");
+    assert!(
+        startup.contains("Cannot create control channel"),
+        "startup.log: {startup}"
+    );
     let record = aproxy::daemon::read_instance_file_in(&run_dir, &port.to_string())
         .expect("前者的注册记录应还在");
     assert_eq!(record.pid, pid_a, "后来者不得覆盖前者的注册记录");
@@ -5083,17 +5415,20 @@ fn cli_config_show_rejects_missing_explicit_file() {
             .arg("--config")
             .arg(&missing)
             .args(args)
+            .arg("--json")
             .output()
+            .report_exit()
             .unwrap();
         assert_eq!(
             out.status.code(),
             Some(4),
             "{args:?} 对不存在的显式 --config 必须报错（而非静默展示默认值）"
         );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("不存在"),
-            "stderr 应提示文件不存在，实际: {stderr}"
+        let failure = common::output_document(&out);
+        assert_eq!(failure["error"]["code"], "target_not_found");
+        assert_eq!(
+            std::path::Path::new(failure["error"]["details"]["target"].as_str().unwrap()),
+            missing
         );
     }
 }
@@ -5161,6 +5496,7 @@ fn process_alive(pid: u32) -> bool {
     let out = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}")])
         .output()
+        .report_exit()
         .expect("tasklist 执行失败");
     String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
 }
@@ -5173,6 +5509,7 @@ fn process_alive(pid: u32) -> bool {
     Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])
         .output()
+        .report_exit()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -5200,7 +5537,7 @@ fn daemon_lifecycle_start_status_stop() {
         ),
     )
     .unwrap();
-    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
+    let run = |args: &[&str]| home.cmd().args(args).output().report_exit().unwrap();
     home.stop_on_drop(port);
 
     let pid = spawn_daemon_in(&home, &cfg_file);
@@ -5213,7 +5550,7 @@ fn daemon_lifecycle_start_status_stop() {
 
     // 身份判定：守护登记的启动标记必须与现算的一致（看门狗收养/选举/
     // 处决关卡与 stop --force 的全部前置；pid + 启动标记，与二进制名无关）
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let rec = aproxy::daemon::read_instance_file_in(&run_dir, &port.to_string())
             .expect("守护应已写注册表");
@@ -5239,10 +5576,10 @@ fn daemon_lifecycle_start_status_stop() {
     );
 
     // stop 指定端口：经 IPC 优雅停止并确认退出
-    let out = run(&["stop", &port.to_string()]);
+    let out = run(&["stop", &port.to_string(), "--json"]);
     assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("已停止"), "实际: {stdout}");
+    let result = common::output_document(&out);
+    assert_eq!(result["results"][0]["outcome"], "stopped");
 
     // status 不再列出本实例
     let out = run(&["status"]);
@@ -5298,7 +5635,7 @@ fn daemon_second_instance_on_same_port_exits() {
         wait_daemon_ready_in(&run_dir, port),
         "原实例应仍在运行 (pid {pid1})"
     );
-    let out = home.cmd().arg("status").output().unwrap();
+    let out = home.cmd().arg("status").output().report_exit().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains(&port.to_string()),
@@ -5335,20 +5672,20 @@ fn start_parent_command_output_returns() {
     let out = home
         .cmd()
         .arg("start")
+        .arg("--json")
         .arg("--config")
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .expect("start 父进程执行失败");
     assert!(
         out.status.success(),
         "start 应成功，stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("已在后台启动"),
-        "start 父进程应报告后台启动，实际: {stdout}"
-    );
+    let result = common::output_document(&out);
+    assert_eq!(result["outcome"], "started");
+    assert_eq!(result["port"], port);
 }
 
 // ---------------------------------------------------------------------------
@@ -5405,11 +5742,11 @@ fn logs_follows_daemon_and_exits_on_stop() {
     // 首屏应包含守护的启动日志行（tracing 写入日志文件，logs 回读输出）
     let mut saw_startup = false;
     for _ in 0..100 {
-        if collected.lock().unwrap().contains("启动 aProxy") {
+        if collected.lock().unwrap().contains("Starting aProxy") {
             saw_startup = true;
             break;
         }
-        if child.try_wait().ok().flatten().is_some() {
+        if child.try_wait().report_exit().ok().flatten().is_some() {
             break; // logs 进程提前退出：断言时以已收集内容为准
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -5421,10 +5758,14 @@ fn logs_follows_daemon_and_exits_on_stop() {
     );
 
     // stop 实例 → logs 感知实例死亡后自动退出（IPC 探活），不挂死
-    let _ = home.cmd().args(["stop", &port.to_string()]).output();
+    let _ = home
+        .cmd()
+        .args(["stop", &port.to_string()])
+        .output()
+        .report_exit();
     let mut exited = false;
     for _ in 0..150 {
-        if child.try_wait().ok().flatten().is_some() {
+        if child.try_wait().report_exit().ok().flatten().is_some() {
             exited = true;
             break;
         }
@@ -5433,14 +5774,14 @@ fn logs_follows_daemon_and_exits_on_stop() {
     if !exited {
         // 兜底清理（断言仍会失败，但不能泄漏挂死的 logs 进程）
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.wait().report_exit();
     }
     assert!(exited, "实例停止后 aproxy logs 应自动退出");
     let _ = reader.join();
     let _ = notes.join();
     let out = collected.lock().unwrap();
     assert!(
-        out.contains("实例已停止，日志跟踪结束"),
+        out.contains("The instance stopped. Log following has ended."),
         "logs 退出前应说明原因，实际: {out}"
     );
 }
@@ -5454,7 +5795,7 @@ fn logs_requires_port_when_multiple_instances() {
     let port_b = free_port();
     let home = TestHome::new();
     let run_dir = home.path().join("run");
-    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
+    let run = |args: &[&str]| home.cmd().args(args).output().report_exit().unwrap();
     let start_daemon = |port: u16, name: &str| {
         let cfg_file = home.path().join(name);
         std::fs::write(
@@ -5491,7 +5832,7 @@ fn logs_requires_port_when_multiple_instances() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("必须指定端口号"), "实际: {text}");
+    assert!(text.contains("Specify a port"), "实际: {text}");
     assert!(text.contains(&port_a.to_string()), "应列出端口 a: {text}");
     assert!(text.contains(&port_b.to_string()), "应列出端口 b: {text}");
 
@@ -5503,7 +5844,7 @@ fn logs_requires_port_when_multiple_instances() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("不支持 all"), "实际: {text}");
+    assert!(text.contains("does not support all"), "实际: {text}");
 }
 
 // ---------------------------------------------------------------------------
@@ -5517,6 +5858,7 @@ fn logs_reports_missing_instance() {
         .cmd()
         .args(["logs", &port.to_string()])
         .output()
+        .report_exit()
         .unwrap();
     assert_eq!(
         out.status.code(),
@@ -5525,7 +5867,7 @@ fn logs_reports_missing_instance() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("没有运行中的 aProxy 实例"),
+        stderr.contains("No running aProxy instance"),
         "实际: {stderr}"
     );
 }
@@ -5568,6 +5910,7 @@ fn restore_recovers_crashed_daemon_and_is_idempotent() {
         .args(["start", "--config"])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -5603,38 +5946,51 @@ fn restore_recovers_crashed_daemon_and_is_idempotent() {
     assert!(restore_path.exists(), "崩溃后恢复记录应保留");
 
     // restore：一键拉起崩溃实例
-    let out = home.cmd().arg("restore").output().unwrap();
+    let out = home
+        .cmd()
+        .args(["restore", "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(out.status.success(), "restore 应成功");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("已恢复") && stdout.contains(&port_str),
-        "restore 应恢复实例: {stdout}"
-    );
+    let result = common::output_document(&out);
+    assert_eq!(result["results"][0]["outcome"], "restored");
+    assert_eq!(result["results"][0]["port"], port);
     // 就绪等待必须按隔离 home 的 run 目录寻址（unix 的 UDS 在其中），见
     // wait_daemon_ready_in 的说明
     assert!(wait_daemon_ready_in(&run_dir, port), "恢复后的实例应就绪");
 
     // 幂等：再次 restore 时已在运行 → 跳过而非报错/重复启动（隔离目录内
     // 只有本测试实例，断言确定性成立）
-    let out = home.cmd().arg("restore").output().unwrap();
+    let out = home
+        .cmd()
+        .args(["restore", "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(&format!("端口 {port} 已在运行，跳过")),
-        "幂等跳过本端口: {stdout}"
-    );
+    let result = common::output_document(&out);
+    assert_eq!(result["results"][0]["outcome"], "already_running");
+    assert_eq!(result["results"][0]["port"], port);
 
     // 优雅停止：恢复记录被删除，此后 restore 不再恢复本端口
-    let out = home.cmd().args(["stop", &port_str]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["stop", &port_str])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(out.status.success(), "stop 恢复实例应成功");
     assert!(!restore_path.exists(), "优雅停止后恢复记录应被删除");
-    let out = home.cmd().arg("restore").output().unwrap();
+    let out = home
+        .cmd()
+        .args(["restore", "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(out.status.success(), "restore 应静默成功（空目录）");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("已恢复") || !stdout.contains(&port_str),
-        "本端口已无记录，不应再被恢复: {stdout}"
-    );
+    let result = common::output_document(&out);
+    assert_eq!(result["results"], serde_json::json!([]));
 }
 
 /// 端口 0（系统分配端口）的恢复记录必须按**实际端口**命名（与 .pid 同键）。
@@ -5658,6 +6014,7 @@ fn port_zero_restore_record_uses_actual_port() {
         .args(["start", "--config"])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -5719,10 +6076,19 @@ fn port_zero_restore_record_uses_actual_port() {
     home.stop_on_drop(port.parse().unwrap());
 
     // 优雅停止后记录必须消失——「残留 + 复活」缺陷的回归断言
-    let out = home.cmd().args(["stop", &port]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["stop", &port])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(
         out.status.success(),
-        "stop 应成功: stdout {:?} stderr {:?}",
+        "stop 应成功: status {} (code {:?}) daemon pid {} port {} stdout {:?} stderr {:?}",
+        out.status,
+        out.status.code(),
+        info.pid,
+        port,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -5758,6 +6124,7 @@ fn alias_start_and_stop_roundtrip() {
         .args(["alias", "add", &alias])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -5766,7 +6133,12 @@ fn alias_start_and_stop_roundtrip() {
     );
 
     // list 包含该别名
-    let out = home.cmd().args(["alias", "list"]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["alias", "list"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -5775,14 +6147,19 @@ fn alias_start_and_stop_roundtrip() {
     );
 
     // start <别名>：后台启动别名指向的配置
-    let out = home.cmd().args(["start", &alias]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["start", &alias, "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(
         out.status.success(),
         "start 别名应成功: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("已在后台启动"), "实际: {stdout}");
+    let result = common::output_document(&out);
+    assert_eq!(result["outcome"], "started");
     // 就绪：隔离 home 的 IPC 寻址（unix UDS 在 home/run/ 下）
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5801,7 +6178,7 @@ fn alias_start_and_stop_roundtrip() {
     assert!(ready, "别名启动的守护应就绪 (端口 {port})");
 
     // 别名启动的实例 config_path 应指向别名配置（status 可见）
-    let out = home.cmd().arg("status").output().unwrap();
+    let out = home.cmd().arg("status").output().report_exit().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("alias-test.example.com"),
@@ -5809,31 +6186,41 @@ fn alias_start_and_stop_roundtrip() {
     );
 
     // stop <别名>：按 config_path 匹配并停止
-    let out = home.cmd().args(["stop", &alias]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["stop", &alias, "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(
         out.status.success(),
         "stop 别名应成功: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("已停止"), "实际: {stdout}");
+    let result = common::output_document(&out);
+    assert_eq!(result["results"][0]["outcome"], "stopped");
 
     // 已停止后再 stop 别名：说明「未在运行」，stop 要的状态已经达成，以 0 退出
-    let out = home.cmd().args(["stop", &alias]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["stop", &alias, "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
         "别名配置未运行时 stop 是 already_stopped"
     );
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(text.contains("未在运行"), "实际: {text}");
+    let result = common::output_document(&out);
+    assert_eq!(result["results"][0]["outcome"], "already_stopped");
 
     // 清理别名（无论如何执行，不留测试残留——隔离 home 内本就随 tempdir 删除）
-    let _ = home.cmd().args(["alias", "remove", &alias]).output();
+    let _ = home
+        .cmd()
+        .args(["alias", "remove", &alias])
+        .output()
+        .report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -5846,24 +6233,28 @@ fn alias_errors_on_unknown_names() {
     let home = TestHome::new();
 
     // start 未知别名：报错并列出管理方式
-    let out = home.cmd().args(["start", &unknown]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["start", &unknown, "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(!out.status.success(), "start 未知别名应失败");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(text.contains("未知的别名或配置文件"), "实际: {text}");
+    let result = common::output_document(&out);
+    assert_eq!(result["error"]["code"], "target_not_found");
+    assert_eq!(result["error"]["details"]["target"], unknown);
 
     // stop 未知别名：报错
-    let out = home.cmd().args(["stop", &unknown]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["stop", &unknown, "--json"])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(!out.status.success(), "stop 未知别名应失败");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(text.contains("未知的别名或端口号"), "实际: {text}");
+    let result = common::output_document(&out);
+    assert_eq!(result["error"]["code"], "target_not_found");
+    assert_eq!(result["error"]["details"]["target"], unknown);
 
     // add 保留字：all / 纯数字被拒绝
     for bad in ["all", "12345"] {
@@ -5872,6 +6263,7 @@ fn alias_errors_on_unknown_names() {
             .args(["alias", "add", bad])
             .arg("x.toml")
             .output()
+            .report_exit()
             .unwrap();
         assert!(!out.status.success(), "别名 {bad} 应被拒绝");
         let text = format!(
@@ -5879,7 +6271,7 @@ fn alias_errors_on_unknown_names() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(text.contains("别名无效"), "实际: {text}");
+        assert!(text.contains("Invalid alias"), "实际: {text}");
     }
 
     // add 不存在的配置路径：报错
@@ -5888,6 +6280,7 @@ fn alias_errors_on_unknown_names() {
         .args(["alias", "add", &format!("bad-{}", std::process::id())])
         .arg("Z:/no/such/file.toml")
         .output()
+        .report_exit()
         .unwrap();
     assert!(!out.status.success(), "add 不存在的路径应失败");
     let text = format!(
@@ -5895,13 +6288,17 @@ fn alias_errors_on_unknown_names() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("配置文件不存在"), "实际: {text}");
+    assert!(
+        text.contains("Configuration file not found"),
+        "实际: {text}"
+    );
 
     // remove 不存在的别名：报错
     let out = home
         .cmd()
         .args(["alias", "remove", &unknown])
         .output()
+        .report_exit()
         .unwrap();
     assert!(!out.status.success(), "remove 不存在的别名应失败");
     let text = format!(
@@ -5909,7 +6306,7 @@ fn alias_errors_on_unknown_names() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("不存在"), "实际: {text}");
+    assert!(text.contains("does not exist"), "实际: {text}");
 }
 
 // ---------------------------------------------------------------------------
@@ -5926,12 +6323,16 @@ fn tilde_expands_to_the_c1_user_dir() {
         .args(["alias", "add", "tilde", "~/no-such-config.toml"])
         .env(aproxy_ipc::home::USER_DIR_ENV, user.path())
         .output()
+        .report_exit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     let expected = user.path().join("no-such-config.toml");
     assert!(
-        stderr.contains(&format!("配置文件不存在: {}", expected.display())),
+        stderr.contains(&format!(
+            "Configuration file not found: {}",
+            expected.display()
+        )),
         "实际: {stderr}"
     );
 }
@@ -5961,6 +6362,7 @@ fn logs_via_alias_connects_and_follows() {
         .cmd()
         .args(["logs", &format!("no-such-logs-{}", std::process::id())])
         .output()
+        .report_exit()
         .unwrap();
     assert!(!out.status.success(), "logs 未知别名应失败");
     let text = format!(
@@ -5968,7 +6370,7 @@ fn logs_via_alias_connects_and_follows() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("未知的别名或端口号"), "实际: {text}");
+    assert!(text.contains("Unknown alias or port"), "实际: {text}");
 
     // add 别名 → start <别名> → IPC 就绪
     let out = home
@@ -5976,13 +6378,19 @@ fn logs_via_alias_connects_and_follows() {
         .args(["alias", "add", &alias])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
         "alias add 应成功: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let out = home.cmd().args(["start", &alias]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["start", &alias])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(
         out.status.success(),
         "start 别名应成功: {}",
@@ -6036,13 +6444,13 @@ fn logs_via_alias_connects_and_follows() {
     for _ in 0..100 {
         let hit = {
             let c = collected.lock().unwrap();
-            c.contains("正在连接 pid") && c.contains("启动 aProxy")
+            c.contains("Following pid") && c.contains("Starting aProxy")
         };
         if hit {
             saw_startup = true;
             break;
         }
-        if child.try_wait().ok().flatten().is_some() {
+        if child.try_wait().report_exit().ok().flatten().is_some() {
             break; // logs 进程提前退出：断言时以已收集内容为准
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -6054,7 +6462,12 @@ fn logs_via_alias_connects_and_follows() {
     );
 
     // stop <别名> → logs 感知实例死亡后自动退出（IPC 探活），不挂死
-    let out = home.cmd().args(["stop", &alias]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["stop", &alias])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(
         out.status.success(),
         "stop 别名应成功: {}",
@@ -6062,7 +6475,7 @@ fn logs_via_alias_connects_and_follows() {
     );
     let mut exited = false;
     for _ in 0..150 {
-        if child.try_wait().ok().flatten().is_some() {
+        if child.try_wait().report_exit().ok().flatten().is_some() {
             exited = true;
             break;
         }
@@ -6071,29 +6484,38 @@ fn logs_via_alias_connects_and_follows() {
     if !exited {
         // 兜底清理（断言仍会失败，但不能泄漏挂死的 logs 进程）
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.wait().report_exit();
     }
     assert!(exited, "实例停止后 aproxy logs 应自动退出");
     let _ = reader.join();
     let _ = notes.join();
     let out = collected.lock().unwrap();
     assert!(
-        out.contains("实例已停止，日志跟踪结束"),
+        out.contains("The instance stopped. Log following has ended."),
         "logs 退出前应说明原因，实际: {out}"
     );
 
     // 已停止后再 logs 别名：按配置匹配不到运行实例，报「未在运行」
-    let out = home.cmd().args(["logs", &alias]).output().unwrap();
+    let out = home
+        .cmd()
+        .args(["logs", &alias])
+        .output()
+        .report_exit()
+        .unwrap();
     assert!(!out.status.success(), "别名配置未运行时 logs 应失败");
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("当前未在运行"), "实际: {text}");
+    assert!(text.contains("has no running instance"), "实际: {text}");
 
     // 清理别名（隔离 home 内本就随 tempdir 删除，此处对齐既有别名测试的收尾）
-    let _ = home.cmd().args(["alias", "remove", &alias]).output();
+    let _ = home
+        .cmd()
+        .args(["alias", "remove", &alias])
+        .output()
+        .report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -6154,7 +6576,7 @@ fn watchdog_respawns_killed_daemon() {
     // 强杀守护（模拟崩溃——.restore 残留 = 异常死亡信号）。守护是本测试的直接子进程：
     // 经句柄结束并立即回收，unix 上不回收它就一直是僵尸
     let _ = daemon_child.kill();
-    let _ = daemon_child.wait();
+    let _ = daemon_child.wait().report_exit();
     let new_ready = {
         let mut ok = false;
         for _ in 0..150 {
@@ -6173,11 +6595,18 @@ fn watchdog_respawns_killed_daemon() {
     let live = ipc_ping_in_dir(&rt, port, home.path()).unwrap();
     assert_ne!(live.instance.pid, orig_pid, "应是被重拉的新进程");
     // 看护者仍在运行（收养新实例继续看护）
-    assert!(wd_child.try_wait().unwrap().is_none(), "看护者不应退出");
+    assert!(
+        wd_child.try_wait().report_exit().unwrap().is_none(),
+        "看护者不应退出"
+    );
 
     // 清理：优雅 stop（.restore 删除）→ 看护者不得复活它；随后闲置自灭前
     // 先杀看护者防泄漏。stop 须带同一 APROXY_HOME（unix 的 UDS socket 在其中）
-    let _ = home.cmd().args(["stop", &port.to_string()]).output();
+    let _ = home
+        .cmd()
+        .args(["stop", &port.to_string()])
+        .output()
+        .report_exit();
     std::thread::sleep(Duration::from_secs(3));
     assert!(
         ipc_ping_in_dir(&rt, port, home.path()).is_err(),
@@ -6225,7 +6654,7 @@ fn watchdog_readiness_does_not_accept_a_starting_ping() {
         .unwrap();
     let _daemon = ChildGuard(
         home.serve_cmd_with(common::start_clock_path(), &cfg)
-            .spawn()
+            .spawn_ready()
             .unwrap(),
     );
     let end = std::time::Instant::now() + Duration::from_secs(5);
@@ -6249,6 +6678,7 @@ fn watchdog_readiness_does_not_accept_a_starting_ping() {
         home.cmd()
             .args(["stop", &port.to_string()])
             .output()
+            .report_exit()
             .unwrap()
             .status
             .success()
@@ -6323,7 +6753,7 @@ fn watchdog_respawns_on_death_event_and_force_stop_stays_stopped() {
     let adopted = std::time::Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(&watchdog_out)
         .unwrap_or_default()
-        .contains("看护者收养实例")
+        .contains("Watchdog adopted instance")
     {
         assert!(
             std::time::Instant::now() < adopted,
@@ -6336,7 +6766,7 @@ fn watchdog_respawns_on_death_event_and_force_stop_stays_stopped() {
     // 模拟崩溃。守护是本测试的直接子进程：unix 上不 wait 就是僵尸，看护者
     // 的死亡等待要到收割后才触发——kill 后立即 wait
     let _ = daemon_child.kill();
-    let _ = daemon_child.wait();
+    let _ = daemon_child.wait().report_exit();
     let respawned = wait_ping(15).unwrap_or_else(|last| {
         panic!(
             "看护者应在扫描周期之前（死亡事件到达即）重拉守护；last ping: {last:?}\n{}",
@@ -6350,6 +6780,7 @@ fn watchdog_respawns_on_death_event_and_force_stop_stays_stopped() {
         .cmd()
         .args(["stop", &port.to_string(), "--force"])
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -6370,7 +6801,10 @@ fn watchdog_respawns_on_death_event_and_force_stop_stays_stopped() {
             .exists(),
         "强停后不应留下恢复记录"
     );
-    assert!(wd_child.0.try_wait().unwrap().is_none(), "看护者不应退出");
+    assert!(
+        wd_child.0.try_wait().report_exit().unwrap().is_none(),
+        "看护者不应退出"
+    );
     drop(wd_child);
     let _ = std::fs::remove_file(home.path().join("run").join("watchdog.json"));
 }
@@ -6409,7 +6843,7 @@ fn identity_check_tolerates_swapped_binary() {
 
     let mut daemon_child = home
         .serve_cmd_with(&bin, &cfg_file)
-        .spawn()
+        .spawn_ready()
         .expect("spawn 副本守护失败");
     let pid = daemon_child.id();
     let mut ready = false;
@@ -6450,8 +6884,12 @@ fn identity_check_tolerates_swapped_binary() {
     // 经 IPC 优雅停掉守护（不等 TestHome 析构：下一步要等它退出）；守护是本测试
     // 直接 spawn 的子进程，退出后必须 wait 回收，否则在 unix 上留下僵尸
     // （clippy::zombie_processes 即为此）
-    let _ = home.cmd().args(["stop", &port.to_string()]).output();
-    let _ = daemon_child.wait();
+    let _ = home
+        .cmd()
+        .args(["stop", &port.to_string()])
+        .output()
+        .report_exit();
+    let _ = daemon_child.wait().report_exit();
 }
 
 #[test]
@@ -6471,9 +6909,12 @@ fn watchdog_lease_prevents_duplicate_watchdogs() {
     std::thread::sleep(Duration::from_secs(2));
     let mut c2 = watchdog();
     std::thread::sleep(Duration::from_secs(3));
-    assert!(c1.try_wait().unwrap().is_none(), "先任看护者应持续在任");
     assert!(
-        c2.try_wait().unwrap().is_some(),
+        c1.try_wait().report_exit().unwrap().is_none(),
+        "先任看护者应持续在任"
+    );
+    assert!(
+        c2.try_wait().report_exit().unwrap().is_some(),
         "后任看护者应因看护者记录已被占而退出"
     );
     let _ = c1.kill();
@@ -6499,12 +6940,16 @@ fn ipc_ping_in_dir(
 fn kill_pid(pid: u32) {
     let _ = Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
-        .output();
+        .output()
+        .report_exit();
 }
 
 #[cfg(unix)]
 fn kill_pid(pid: u32) {
-    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .output()
+        .report_exit();
 }
 
 // ---------------------------------------------------------------------------
@@ -6568,6 +7013,7 @@ fn ipc_stats_reflect_real_traffic() {
         .arg("--config")
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -6658,7 +7104,6 @@ fn ipc_stats_reflect_real_traffic() {
 fn ipc_stats_reflect_forward_only_traffic() {
     const REQUESTS: u64 = 4;
 
-    let port = free_port();
     let home = TestHome::new();
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -6681,24 +7126,25 @@ fn ipc_stats_reflect_forward_only_traffic() {
     std::fs::write(
         &cfg_file,
         format!(
-            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:{port}\"\ndelivery = \"forward\"\n"
+            "base_url = \"{upstream}\"\nlisten_addr = \"127.0.0.1:0\"\ndelivery = \"forward\"\n"
         ),
     )
     .unwrap();
-    home.stop_on_drop(port);
 
     let out = home
         .cmd()
-        .arg("start")
-        .arg("--config")
+        .args(["start", "--json", "--config"])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     assert!(
         out.status.success(),
-        "start 应成功，stderr: {}",
+        "start 应成功，stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let port = home.track_started_port(&common::output_document(&out));
 
     let run_dir = home.path().join("run");
     let port_str = port.to_string();
@@ -6824,6 +7270,7 @@ fn credentials_masked_in_start_output_registry_and_daemon_log() {
         .args(["start", "--config"])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
@@ -6836,7 +7283,7 @@ fn credentials_masked_in_start_output_registry_and_daemon_log() {
         "start 输出泄露 base_url 凭据:\n{stdout}"
     );
     assert!(
-        stdout.contains("完整透传到 http://***@127.0.0.1"),
+        stdout.contains("forwarded unchanged to http://***@127.0.0.1"),
         "透传提示行应以脱敏形态展示 base_url:\n{stdout}"
     );
 
@@ -6922,7 +7369,7 @@ fn config_show_masks_url_credentials_and_transform_secrets() {
                 "https://***@api.example.com/v1",
                 "http://***@127.0.0.1:7890?token=***",
                 "--api-key, <secret>, --token=<secret>",
-                "env              = KEYS（值不显示）",
+                "env              = KEYS (values hidden)",
             ],
         ),
         (
@@ -6950,6 +7397,7 @@ fn config_show_masks_url_credentials_and_transform_secrets() {
             .arg(&cfg_file)
             .args(args)
             .output()
+            .report_exit()
             .unwrap();
         assert!(
             out.status.success(),
@@ -7002,11 +7450,12 @@ fn non_loopback_listen_warns_on_start_and_in_startup_log() {
         .args(["start", "--config"])
         .arg(&cfg_file)
         .output()
+        .report_exit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(!out.status.success(), "192.0.2.1 不可绑定，start 应失败");
     assert!(
-        stderr.contains("不是回环地址") && stderr.contains("共享给整个局域网"),
+        stderr.contains("not a loopback address") && stderr.contains("at your expense"),
         "配了 api_key 的非回环监听应以重措辞告警:\n{stderr}"
     );
     assert!(!stderr.contains("sk-LANSECRET"), "告警不得带出 key");
@@ -7022,7 +7471,7 @@ fn non_loopback_listen_warns_on_start_and_in_startup_log() {
         .unwrap();
     let mut exited = false;
     for _ in 0..150 {
-        if child.try_wait().unwrap().is_some() {
+        if child.try_wait().report_exit().unwrap().is_some() {
             exited = true;
             break;
         }
@@ -7030,13 +7479,14 @@ fn non_loopback_listen_warns_on_start_and_in_startup_log() {
     }
     if !exited {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.wait().report_exit();
         panic!("守护子进程绑定 192.0.2.1 竟未失败，测试前提不成立");
     }
     let startup_log =
         std::fs::read_to_string(home.path().join("logs").join("startup.log")).unwrap();
     assert!(
-        startup_log.contains("警告: 监听地址 192.0.2.1:46123 不是回环地址"),
+        startup_log
+            .contains("Warning: Listening address 192.0.2.1:46123 is not a loopback address"),
         "startup.log 应留下非回环告警:\n{startup_log}"
     );
     assert!(!startup_log.contains("sk-LANSECRET"));
@@ -7088,6 +7538,52 @@ async fn websocket_upgrade_is_refused_and_other_upgrades_are_ignored() {
     assert_eq!(resp.status(), 200, "h2c 升级被忽略，请求照常代理");
     assert!(resp.headers().get("x-aproxy-error").is_none());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unsolicited_protocol_switch_is_an_upstream_failure() {
+    for forward_only in [false, true] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = Router::new().route(
+            "/v1/x",
+            post({
+                let hits = hits.clone();
+                move |body: Bytes| {
+                    let hits = hits.clone();
+                    async move {
+                        assert_eq!(body, "payload");
+                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::SWITCHING_PROTOCOLS, "")
+                        } else {
+                            (StatusCode::OK, "success")
+                        }
+                    }
+                }
+            }),
+        );
+        let (upstream_url, _upstream) = bind_random_router(upstream).await;
+        let mut config = proxy_config_for(&upstream_url);
+        config.forward_only = Some(forward_only);
+        let (proxy_url, _proxy) =
+            bind_random_router(aproxy::proxy::router(AppState::new(config))).await;
+        let response = local_client()
+            .post(format!("{proxy_url}/v1/x"))
+            .body("payload")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap();
+        if forward_only {
+            let error = expect_aproxy_error(response, 502, "upstream_failed").await;
+            assert_eq!(error["upstream_status"], 101);
+            assert_eq!(error["details"]["last_code"], "upstream_status");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), "success");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        }
+    }
 }
 
 // 缓冲路径：客户端声明了请求体却没发完就断开 → 400 client_body_aborted，不记「最近错误」
@@ -7295,6 +7791,7 @@ fn unknown_config_keys_fail_start_naming_file_and_key() {
             .arg("--config")
             .arg(&cfg_file)
             .output()
+            .report_exit()
             .unwrap();
         assert!(!out.status.success(), "{key}: 应启动失败");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -7306,7 +7803,7 @@ fn unknown_config_keys_fail_start_naming_file_and_key() {
             "{key}: 报错应指出文件、行与键，实际:\n{stderr}"
         );
     }
-    let status = home.cmd().arg("status").output().unwrap();
+    let status = home.cmd().arg("status").output().report_exit().unwrap();
     assert!(
         !String::from_utf8_lossy(&status.stdout).contains("127.0.0.1:"),
         "不应有实例被拉起"
@@ -7328,6 +7825,7 @@ fn config_command_edits_in_place_and_unsets_unknown_keys() {
             .arg(&cfg_file)
             .args(args)
             .output()
+            .report_exit()
             .unwrap()
     };
 
@@ -7377,8 +7875,8 @@ fn config_command_edits_in_place_and_unsets_unknown_keys() {
     );
     let stdout = String::from_utf8_lossy(&show.stdout);
     assert!(
-        stdout.contains("timeouts.connect_secs      = 5  （config.toml）")
-            && stdout.contains("timeouts.read_idle_secs    = 300  （内置默认）"),
+        stdout.contains("timeouts.connect_secs      = 5  (config.toml)")
+            && stdout.contains("timeouts.read_idle_secs    = 300  (built-in default)"),
         "每个值后面注明来源:\n{stdout}"
     );
 
@@ -7447,7 +7945,7 @@ fn concurrent_config_writers_do_not_lose_updates() {
         })
         .collect();
     for child in children {
-        let out = child.wait_with_output().unwrap();
+        let out = child.wait_with_output().report_exit().unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -7752,7 +8250,7 @@ fn invalid_settings_block_start_but_not_stop_status_or_repair() {
         format!("base_url = \"https://api.example.com\"\nlisten_addr = \"127.0.0.1:{port}\"\n"),
     )
     .unwrap();
-    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
+    let run = |args: &[&str]| home.cmd().args(args).output().report_exit().unwrap();
     let cfg_arg = cfg_file.to_str().unwrap();
 
     // 先在有效的 settings 下起一个实例
@@ -7793,7 +8291,7 @@ fn invalid_settings_block_start_but_not_stop_status_or_repair() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("[WARN] settings.json 有错误"),
+        String::from_utf8_lossy(&out.stderr).contains("[WARN] settings.json has errors"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -7852,7 +8350,14 @@ fn invalid_settings_block_start_but_not_stop_status_or_repair() {
 fn settings_command_reads_writes_and_never_shows_secrets() {
     let home = TestHome::unborn();
     let settings_path = home.path().join("settings.json");
-    let run = |args: &[&str]| home.cmd().arg("settings").args(args).output().unwrap();
+    let run = |args: &[&str]| {
+        home.cmd()
+            .arg("settings")
+            .args(args)
+            .output()
+            .report_exit()
+            .unwrap()
+    };
     let ok = |args: &[&str]| {
         let out = run(args);
         assert!(
@@ -7914,7 +8419,7 @@ fn settings_command_reads_writes_and_never_shows_secrets() {
             .write_all(b"sk-SETTINGSSECRET-0123456789abcdef\n")
             .unwrap();
     }
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output().report_exit().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -8000,6 +8505,7 @@ fn settings_defaults_reach_config_and_credentials_follow_their_target() {
             .arg(&cfg_file)
             .args(["show", "--effective"])
             .output()
+            .report_exit()
             .unwrap();
         assert!(
             out.status.success(),
@@ -8012,11 +8518,11 @@ fn settings_defaults_reach_config_and_credentials_follow_their_target() {
     // 没写 base_url：整套默认都继承
     let stdout = show("same.toml", "");
     assert!(
-        stdout.contains("\"https://api.example.com\"  （settings.json 全局默认）"),
+        stdout.contains("\"https://api.example.com\"  (settings.json global default)"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("max_request_mb             = 7  （settings.json 全局默认）"),
+        stdout.contains("max_request_mb             = 7  (settings.json global default)"),
         "{stdout}"
     );
     assert!(
@@ -8027,18 +8533,18 @@ fn settings_defaults_reach_config_and_credentials_follow_their_target() {
         stdout.contains("x-api-key") && stdout.contains("x-team"),
         "{stdout}"
     );
-    assert!(!stdout.contains("没有继承"), "{stdout}");
+    assert!(!stdout.contains("were not inherited"), "{stdout}");
 
     // 指向别家上游：默认的 key 与密钥头不继承，列出来；不是密钥的头照常继承
     let stdout = show("other.toml", "base_url = \"https://relay.b.example\"\n");
     assert!(
-        stdout.contains("api_key                    = (未设置)"),
+        stdout.contains("api_key                    = (not set)"),
         "{stdout}"
     );
     assert!(!stdout.contains("x-api-key = "), "{stdout}");
     assert!(stdout.contains("x-team"), "{stdout}");
     assert!(
-        stdout.contains("没有继承")
+        stdout.contains("were not inherited")
             && stdout.contains("api_key")
             && stdout.contains("https://api.example.com")
             && stdout.contains("https://relay.b.example"),

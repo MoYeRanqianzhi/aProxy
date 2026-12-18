@@ -1,15 +1,12 @@
 [package]
 name = "aproxy-format"
-version = "0.1.1"
-# 官方示例 format 二进制：协议转换（switchyard-translation）+ apikey 轮询/
-# 加权轮询 + 多模型多渠道聚合。版本独立于 aproxy 的 alpha 线——它稳定后
-# 几乎不更新（只是示例，别的功能用户直接让 agent 配置），单独发 Release
-# （独立 tag 触发 release-format workflow）。
+version = "0.2.0"
+# 协议 1 的官方角色和离线工具。版本独立于 aproxy，format-v* 标签触发独立发布。
 edition = "2024"
 # 依赖树实际下限：switchyard 0.3 要求 rustc 1.96.1（声明须真实，1.88 会
 # 误导旧工具链用户撞上看不懂的依赖编译错误）
 rust-version = "1.96.1"
-description = "Official example format program for aproxy: protocol conversion, key rotation, and multi-channel aggregation"
+description = "Official aProxy format roles and tools: protocol conversion, key rotation, routing, retry policies, and request rewriting"
 license = "MIT"
 authors = ["aProxy Contributors"]
 repository = "https://github.com/MoYeRanqianzhi/aProxy"
@@ -22,12 +19,11 @@ categories = ["command-line-utilities", "network-programming"]
 switchyard-translation = "0.3"
 # 信封契约：与 aproxy 二进制共同类型单源维护。version + path 双写——
 # 纯 path 依赖会被 cargo publish 硬性拒绝（crates.io 发布链必需 version）。
-# envelope 在 0.2.0 正式版之前随 aproxy 主线发预发布版：这里写与它同号的普通（caret）
-# 要求，工作区才解析得了，将来的 0.2.0 正式版也满足；发布前 .github/scripts/align-version.py
-# 按正则把它与 envelope 的版本一起改，改这一行的写法要同步改那个脚本。
-aproxy-envelope = { version = "0.2.0-alpha.4", path = "../aproxy-envelope" }
+# 两个共享 crate 随主线发布。普通（caret）要求既接受工作区的同号预发布版，
+# 也接受之后的兼容正式版；改依赖行的写法要同步改 .github/scripts/align-version.py。
+aproxy-envelope = { version = "0.2.1-alpha.1", path = "../aproxy-envelope" }
 # 跨 origin 与回程的凭据边界复用代理记录所用的头名判定，不能分别枚举。
-aproxy-ipc = { version = "0.2.0-alpha.4", path = "../aproxy-ipc", features = ["config-file", "body-inspection"] }
+aproxy-ipc = { version = "0.2.1-alpha.1", path = "../aproxy-ipc", features = ["config-file", "body-inspection"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 serde_path_to_error = "0.1"

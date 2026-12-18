@@ -1444,23 +1444,47 @@ fn secrets_never_reach_the_instance_or_watchdog_command_line() {
         "实例的命令行: {cmdline}"
     );
 
-    // 看护者：从台账里找到它
-    let mut watchdog_pid = None;
+    // 台账登记早于收养扫描。先核对在任记录和台账指的是同一代看护者，
+    // 不能把刚启动、还未挂上死亡等待的进程当成已在看护。
+    let run = home.join("run");
+    let mut holder = None;
     assert!(
         wait_for(Duration::from_secs(10), || {
-            watchdog_pid = aproxy_ipc::ledger::read_all_in(home)
+            let aproxy::watchdog::RecordRead::Readable(record) =
+                aproxy::watchdog::read_record_in(&run)
+            else {
+                return false;
+            };
+            let registered = aproxy_ipc::ledger::read_all_in(home)
                 .into_iter()
-                .find(|found| found.entry.role == aproxy_ipc::ledger::ROLE_WATCHDOG)
-                .map(|found| found.entry.pid);
-            watchdog_pid.is_some()
+                .any(|found| {
+                    found.entry.role == aproxy_ipc::ledger::ROLE_WATCHDOG
+                        && found.entry.pid == record.pid
+                        && found.entry.start == record.start
+                });
+            holder = registered.then_some(record);
+            holder.is_some()
         }),
-        "start 应拉起看护者"
+        "start 应拉起并登记在任看护者"
     );
-    let cmdline = process_command_line(watchdog_pid.unwrap());
+    let holder = holder.unwrap();
+    let cmdline = process_command_line(holder.pid);
     assert!(cmdline.contains("__watchdog"), "看护者的命令行: {cmdline}");
     assert!(
         !cmdline.contains("CMDLINESECRET"),
         "看护者的命令行: {cmdline}"
+    );
+
+    // 每次步进先收养再更新扫描时间。等这一代看护者在实例就绪后完成一次扫描，
+    // 否则模拟崩溃可能抢在收养之前，根本没有死亡事件可触发重拉。
+    assert!(
+        wait_for(Duration::from_secs(15), || matches!(
+            aproxy::watchdog::read_record_in(&run),
+            aproxy::watchdog::RecordRead::Readable(now)
+                if now.same_owner(&holder) && now.last_scan_at > holder.last_scan_at
+        )),
+        "在任看护者未完成下一次扫描：{:?}",
+        aproxy::watchdog::read_record_in(&run)
     );
 
     // 看护者重拉出来的实例同样没有：崩溃一次再看

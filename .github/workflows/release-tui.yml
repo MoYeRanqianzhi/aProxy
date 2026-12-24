@@ -181,7 +181,7 @@ jobs:
               printf '| `%s` | `%s` |\n' "$(basename "$f" .sha256)" "$(cut -d' ' -f1 "$f")"
             done
           } > release.md
-      - uses: softprops/action-gh-release@v3.0.6
+      - uses: softprops/action-gh-release@v3.1.0
         with:
           files: artifacts/aproxy-tui-*
           fail_on_unmatched_files: true

@@ -102,7 +102,7 @@ windows = { version = "0.62", features = [
 window-vibrancy = "=0.8.1"
 # 系统 build 号（经 RtlGetVersion，不受清单里兼容性声明的影响）。window-vibrancy 用它决定
 # 走哪条 Mica 接口，本包按同一个数判定支持与否；它已经在依赖树里，不多出 crate。
-windows-version = "0.1"
+windows-version = "0.101"
 
 [build-dependencies]
 # 独立解析已提交的授权文件，再让 tauri-build 生成平台资源。
